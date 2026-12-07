@@ -81,7 +81,7 @@ func (b *brokerCell) Dial(ctx context.Context, n string) error {
 		return e
 	}
 	if r.Final != "OK" {
-		return errors.New("dial not accepted")
+		return errors.Join(ErrBrokerOutcomeUncertain, errors.New("dial not confirmed"))
 	}
 	return nil
 }
@@ -125,7 +125,7 @@ func (b *brokerCell) Hangup(ctx context.Context) error {
 		return e
 	}
 	if r.Final != "OK" {
-		return errors.New("hangup final not OK")
+		return errors.Join(ErrBrokerOutcomeUncertain, errors.New("hangup not confirmed"))
 	}
 	return nil
 }

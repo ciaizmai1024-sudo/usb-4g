@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,8 +55,8 @@ func TestBrokerClientStructuredAndMismatchedID(t *testing.T) {
 	}
 	path2 := fakeBroker(t, func(r brokerRequest) string { return `{"id":99,"result":{"final":"OK","calls":[]}}` })
 	b, _ = NewBrokerClient(path2, time.Second)
-	if _, e = b.request(context.Background(), "call.status", ""); e == nil {
-		t.Fatal("mismatched response")
+	if _, e = b.request(context.Background(), "call.status", ""); !errors.Is(e, ErrBrokerOutcomeUncertain) {
+		t.Fatal("mismatched response must be uncertain", e)
 	}
 }
 func TestBrokerClientRefusesWrongPeerBeforeSending(t *testing.T) {
@@ -64,8 +66,8 @@ func TestBrokerClientRefusesWrongPeerBeforeSending(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = b.request(context.Background(), "call.dial", "10010"); e == nil {
-		t.Fatal("wrong UID accepted")
+	if _, e = b.request(context.Background(), "call.dial", "10010"); e == nil || errors.Is(e, ErrBrokerOutcomeUncertain) {
+		t.Fatal("wrong UID must fail before request", e)
 	}
 	time.Sleep(30 * time.Millisecond)
 	if received.Load() {
@@ -114,13 +116,21 @@ func TestBrokerStatusRequiresCompleteBooleans(t *testing.T) {
 		})
 	}
 }
+func TestBrokerErrorDoesNotLeakUntrustedText(t *testing.T) {
+	path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"error":"private data"}`, r.ID) })
+	b, _ := NewBrokerClient(path, time.Second)
+	_, e := b.request(context.Background(), "call.dial", "10010")
+	if !errors.Is(e, ErrBrokerOutcomeUncertain) || strings.Contains(e.Error(), "private data") {
+		t.Fatal("unsafe broker error", e)
+	}
+}
 func TestBrokerClientCancel(t *testing.T) {
 	path := fakeBroker(t, func(r brokerRequest) string { time.Sleep(time.Second); return `{}` })
 	b, _ := NewBrokerClient(path, 2*time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, e := b.request(ctx, "call.status", ""); e == nil || time.Since(start) > 500*time.Millisecond {
-		t.Fatal("cancellation failed")
+	if _, e := b.request(ctx, "call.status", ""); !errors.Is(e, ErrBrokerOutcomeUncertain) || time.Since(start) > 500*time.Millisecond {
+		t.Fatal("cancellation must leave outcome uncertain", e)
 	}
 }

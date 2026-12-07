@@ -83,8 +83,14 @@ type brokerResponse struct {
 	Error  string        `json:"error"`
 }
 
+// ErrBrokerOutcomeUncertain means a request may have reached the broker but
+// no trustworthy result was obtained. Never retry a side-effecting operation
+// solely because of this error; reconcile against an authenticated lease.
+var ErrBrokerOutcomeUncertain = errors.New("broker operation outcome uncertain")
+
 func (b *BrokerClient) request(ctx context.Context, method, number string) (brokerResult, error) {
 	var empty brokerResult
+	uncertain := func(err error) (brokerResult, error) { return empty, errors.Join(ErrBrokerOutcomeUncertain, err) }
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
 	var d net.Dialer
@@ -112,33 +118,37 @@ func (b *BrokerClient) request(ctx context.Context, method, number string) (brok
 		if writeErr == nil {
 			writeErr = io.ErrShortWrite
 		}
-		return empty, fmt.Errorf("broker request uncertain: %w", writeErr)
+		return uncertain(fmt.Errorf("broker request write: %w", writeErr))
 	}
 	reader := bufio.NewReaderSize(conn, 4096)
 	line, prefix, err := reader.ReadLine()
 	if err != nil {
-		return empty, fmt.Errorf("broker reply uncertain: %w", err)
+		return uncertain(fmt.Errorf("broker reply: %w", err))
 	}
 	if prefix || len(line) > 4096 {
-		return empty, errors.New("broker reply oversized")
+		return uncertain(errors.New("broker reply oversized"))
 	}
 	var res brokerResponse
 	dec := json.NewDecoder(strings.NewReader(string(line)))
 	dec.DisallowUnknownFields()
 	if err = dec.Decode(&res); err != nil {
-		return empty, err
+		return uncertain(fmt.Errorf("malformed broker response: %w", err))
 	}
 	if err = dec.Decode(new(any)); err != io.EOF {
-		return empty, errors.New("broker response trailing data")
+		return uncertain(errors.New("broker response trailing data"))
 	}
 	if res.ID != id {
-		return empty, errors.New("broker response id mismatch")
+		return uncertain(errors.New("broker response id mismatch"))
 	}
 	if res.Error != "" {
-		return empty, errors.New("broker: " + res.Error)
+		if res.Result != nil {
+			return uncertain(errors.New("broker response has both result and error"))
+		}
+		// A generic broker error does not state whether an AT write occurred.
+		return uncertain(errors.New("broker rejected or failed request"))
 	}
 	if res.Result == nil {
-		return empty, errors.New("broker result missing")
+		return uncertain(errors.New("broker result missing"))
 	}
 	return *res.Result, nil
 }

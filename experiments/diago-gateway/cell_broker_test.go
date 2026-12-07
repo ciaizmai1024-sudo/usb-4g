@@ -2,8 +2,8 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 )
@@ -43,7 +43,7 @@ func TestBrokerCellStateAndSafety(t *testing.T) {
 	if e := cell.Dial(context.Background(), "123;AT+CMGD=1"); e == nil {
 		t.Fatal("unsafe number")
 	}
-	if e := cell.Dial(context.Background(), "10010"); e == nil || !strings.Contains(e.Error(), "disabled") {
+	if e := cell.Dial(context.Background(), "10010"); !errors.Is(e, ErrBrokerOutcomeUncertain) {
 		t.Fatal("fake broker allowed dial", e)
 	}
 }

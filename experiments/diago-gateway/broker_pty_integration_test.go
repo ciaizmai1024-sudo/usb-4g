@@ -214,8 +214,12 @@ while True:
 	}
 	select {
 	case e = <-finished:
-		if e != nil && !errors.Is(e, context.Canceled) {
-			t.Fatal(e)
+		if !errors.Is(e, ErrBrokerOutcomeUncertain) {
+			t.Fatalf("cleanup must remain uncertain without lease acknowledgement: %v", e)
+		}
+		phase, _ := c.machine.State()
+		if phase != CallUncertain {
+			t.Fatalf("unconfirmed idle marked %v", phase)
 		}
 	case <-ctx.Done():
 		t.Fatal("call cleanup timeout")

@@ -198,6 +198,36 @@ class BrokerTest(unittest.TestCase):
         self.client.sendall(b'{"id":91,"method":[]}\n')
         self.assertIn('invalid',json.loads(self.client.recv(4096))['error'])
         self.request(92,'modem.status');self.assertTrue(json.loads(self.client.recv(4096))['result']['connected'])
+    def test_canceled_preflight_never_dials(self):
+        self.request(100,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        self.client.close();time.sleep(.1);os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'ATD',.2),b'');self.assertFalse(self.b.dial_started)
+    def test_late_final_after_timeout_does_not_complete_next(self):
+        import atbroker
+        old_timeout=atbroker.TIMEOUT;atbroker.TIMEOUT=.2;self.addCleanup(setattr,atbroker,'TIMEOUT',old_timeout)
+        self.request(101,'call.status');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        self.assertIn('timeout',json.loads(self.client.recv(4096))['error'])
+        os.write(self.master,b'\r\nOK\r\n');self.request(102,'call.status')
+        self.assertIn('unavailable',json.loads(self.client.recv(4096))['error'])
+        self.assertEqual(self.read(self.master,b'AT+CLCC',.1),b'')
+    def test_hangup_status_never_releases_lease_without_ack(self):
+        self.request(103,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
+        self.request(104,'call.hangup');self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r')
+        os.write(self.master,b'\r\nNO CARRIER\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
+        self.request(105,'call.status');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CEND: 0\r\nOK\r\n');self.assertIn('unconfirmed',json.loads(self.client.recv(4096))['error'])
+        self.assertTrue(self.b.dial_started);self.assertTrue(self.b.hangup_confirming)
+    def test_disconnect_after_dial_response_retains_call(self):
+        self.request(106,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        self.client.close();os.write(self.master,b'\r\nOK\r\n');time.sleep(.1)
+        self.assertTrue(self.b.dial_started);self.assertTrue(self.b.dial_used)
+        self.b.call_deadline=time.monotonic()-1
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r');os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r');os.write(self.master,b'\r\nOK\r\n')
+        time.sleep(.1);self.assertFalse(self.b.dial_started)
     def test_real_serial_path_refused(self):
         with self.assertRaises(ValueError):Broker('/dev/ttyUSB2',self.path)
 if __name__=='__main__':unittest.main()

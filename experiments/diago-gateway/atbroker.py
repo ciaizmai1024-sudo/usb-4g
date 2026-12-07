@@ -58,6 +58,7 @@ class Broker:
             raise ValueError('invalid test number')
         self.port=port;self.sockpath=sock;self.ready=ready;self.authorized_number=authorized_number
         self.dial_used=False;self.dial_pending=False;self.dial_started=False;self.call_urc_epoch=0;self.hangup_confirming=False
+        self.call_activity_epoch=0
         self.call_owner_pid=None;self.call_owner_start=None;self.call_max=60;self.call_deadline=None;self.cleanup_pending=False
         self.cleanup_deadline=None
         self.sel=selectors.DefaultSelector();self.clients={};self.queue=deque();self.active=None
@@ -102,7 +103,7 @@ class Broker:
         removed=[x for x in self.queue if x.client is client]
         self.queue=deque(x for x in self.queue if x.client is not client)
         if any(x.method=='call.dial' for x in removed):self.dial_pending=False
-        if self.active and self.active.client is client and self.active.method=='call.dial':
+        if self.active and self.active.client is client and self.active.owner=='ipc':
             self.active.abandoned=True
         # Do not abandon a command already written: drain final or fail closed.
     def accept(self):
@@ -161,7 +162,7 @@ class Broker:
             if tx.method=='call.dial':self.dial_pending=False
             if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'error':'queue timeout'})
             self.pump();return
-        self.active=tx;tx.urc_epoch=self.call_urc_epoch;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command)
+        self.active=tx;tx.urc_epoch=self.call_activity_epoch;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command)
     def from_app(self,data):
         if self.active and self.active.owner=='ipc' and self.appbuf:
             self.fail('partial app command raced IPC');return
@@ -205,6 +206,7 @@ class Broker:
             final=line in FINAL or line.startswith((b'+CME ERROR',b'+CMS ERROR'))
             if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CEND:',b'+CCWA:')) or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'):
                 self.call_urc_epoch+=1
+                if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CCWA:')):self.call_activity_epoch+=1
                 if self.active and self.active.method=='call.dial' and self.active.stage=='preflight':
                     self.active.stage='preflight_dirty'
             if self.sms_continuation:
@@ -237,8 +239,8 @@ class Broker:
                 if tx.method=='owner.cleanup':
                     if line!=b'OK':self.fail('owner cleanup hangup unconfirmed');continue
                     if tx.stage=='hangup':
-                        tx.stage='idle';tx.command=b'AT+CLCC\r';tx.lines=[];tx.urc_epoch=self.call_urc_epoch;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
-                    if tx.lines or tx.urc_epoch!=self.call_urc_epoch:self.fail('owner cleanup idle unconfirmed');continue
+                        tx.stage='idle';tx.command=b'AT+CLCC\r';tx.lines=[];tx.urc_epoch=self.call_activity_epoch;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
+                    if tx.lines or tx.urc_epoch!=self.call_activity_epoch:self.fail('owner cleanup idle unconfirmed');continue
                     self.dial_started=False;self.call_deadline=None;self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_confirming=False;self.active=None;self.pump();continue
                 if tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty'):
                     self.dial_pending=False
@@ -247,12 +249,15 @@ class Broker:
                     # Entire check-and-dial is serialized relative to app and
                     # other IPC, but it cannot atomically exclude a network
                     # arrival after CLCC. This remains PTY-only simulation.
-                    self.dial_used=True;self.dial_started=True;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_urc_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
-                if tx.method=='call.status' and tx.urc_epoch!=self.call_urc_epoch:
+                    self.dial_used=True;self.dial_started=True;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_activity_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
+                if tx.method=='call.status' and tx.urc_epoch!=self.call_activity_epoch:
                     self.reply(tx.client,{'id':tx.ident,'error':'call state changed during query'});self.active=None;self.pump();continue
                 if tx.method=='call.hangup' and line==b'OK':self.hangup_confirming=True
-                if tx.method=='call.status' and self.hangup_confirming and line==b'OK' and not tx.lines and tx.urc_epoch==self.call_urc_epoch and tx.client in self.clients and (self.clients[tx.client]['pid'],self.clients[tx.client]['start'])==(self.call_owner_pid,self.call_owner_start):
-                    self.dial_started=False;self.call_deadline=None;self.hangup_confirming=False
+                if tx.method=='call.status' and self.hangup_confirming:
+                    # No lease-bound acknowledgement yet. Never present a
+                    # definitive idle result or release ownership solely from
+                    # a response whose delivery cannot be established.
+                    self.reply(tx.client,{'id':tx.ident,'error':'idle unconfirmed; lease ack unavailable'});self.active=None;self.pump();continue
                 if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines}})
                 self.active=None;self.pump()
     def owner_alive(self):

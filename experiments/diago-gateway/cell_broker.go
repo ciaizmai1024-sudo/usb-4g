@@ -41,9 +41,9 @@ func parseCalls(lines []string) ([]cellCall, error) {
 }
 
 // brokerCell is currently usable only with the isolated PTY broker. The broker
-// intentionally lacks call.dial/hangup, so Run cannot start real calls.
-// Integration requires an atomic call lease; without it CLCC-to-Dial races
-// incoming calls and must never be deployed on a live device.
+// simulates dial/hangup but cannot release a post-hangup lease, so cleanup
+// remains uncertain. Integration requires a generation-bound call lease;
+// CLCC-to-Dial races incoming calls and must never run on a live device.
 type brokerCell struct {
 	client *BrokerClient
 	poll   time.Duration

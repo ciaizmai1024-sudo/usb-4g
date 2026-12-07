@@ -16,7 +16,8 @@
 | Diago v0.42.2 协商与 `DialogMedia` 编码 I/O | sim+host | 回环 INVITE/SDP/ACK/RTP/BYE;API 契约测试 |
 | AudioBridge:PCMU↔PCM、16k→8k→4k、限长抖动缓冲 | sim | 500 帧双向假设备压力测试 |
 | 私有诊断音频**上行**(4kHz 单声道注入) | hw | 真机通话中对方听到注入音(`ml307a-volte-lab/reports/15`) |
-| 私有诊断音频**下行**(16kHz 双声道采集) | hw(单向) | 录音可懂(`reports/16`);**声道方向未确定**,有跳变 |
+| 私有诊断音频**下行**(16kHz 采集) | hw(单向) | 录音可懂(`reports/16`);**声道方向未确定**,有跳变。smspub 文档显示设备会回报 `channels:1|2`,所以不能把双声道当成常量 |
+| 注入采样率能否高于 4kHz | 证据不足 | pinned 代码只允许向 HAL 采样率地址写 4000 或固件默认 8000,其他值直接拒绝;16k 注入需要重新核算帧几何与缓冲(`docs/diago/35-audio-rate-evidence.md`) |
 | SIP↔蜂窝实时全双工 + 可懂度 + 时延 + 丢包统计 | — | 从未在同一通真实通话中同时建立两方向 |
 | 采集声道选择正确性 | impl | `capture_channel` 必须显式指定,但 0/1 语义未实测 |
 | 呼入(RING/CRING/CLIP/CLCC → SIP INVITE → ATA) | — | 只有事件解析与模拟协调,无真实呼入 |

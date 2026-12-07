@@ -44,6 +44,8 @@ class Transaction:
     method: str=''
     number: str=''
     stage: str=''
+    abandoned: bool=False
+    urc_epoch: int=0
 
 class Broker:
     def __init__(self,port,sock,ready=None,authorized_number=None):
@@ -55,7 +57,8 @@ class Broker:
         if authorized_number is not None and not re.fullmatch(r'\+?[0-9]{3,15}',authorized_number):
             raise ValueError('invalid test number')
         self.port=port;self.sockpath=sock;self.ready=ready;self.authorized_number=authorized_number
-        self.dial_used=False;self.dial_pending=False;self.dial_started=False;self.call_urc_epoch=0
+        self.dial_used=False;self.dial_pending=False;self.dial_started=False;self.call_urc_epoch=0;self.hangup_confirming=False
+        self.call_owner_pid=None;self.call_owner_start=None;self.call_max=60;self.call_deadline=None;self.cleanup_pending=False
         self.sel=selectors.DefaultSelector();self.clients={};self.queue=deque();self.active=None
         self.appbuf=bytearray();self.modbuf=bytearray();self.appout=bytearray();self.modout=bytearray()
         self.ambiguous=False;self.failed=None;self.closed=False;self.sms_continuation=False;self.app_deadline=None
@@ -71,7 +74,7 @@ class Broker:
         self.sel.register(self.modem,selectors.EVENT_READ,'modem');self.sel.register(self.master,selectors.EVENT_READ,'app');self.sel.register(self.server,selectors.EVENT_READ,'listen')
         if self.ready:self.ready(os.ttyname(self.slave))
     def fail(self,reason):
-        self.failed=reason
+        self.failed=reason;self.modout.clear()
         # Response ambiguity must not produce a simulated OK or a retry/dial.
         if self.active and self.active.owner=='ipc':self.reply(self.active.client,{'id':self.active.ident,'error':reason})
         self.active=None
@@ -84,19 +87,29 @@ class Broker:
         state=self.clients[client];state['busy']=False;state['out'].extend(data)
         if len(state['out'])>8192:self.drop(client);return
         self.sel.modify(client,selectors.EVENT_READ|selectors.EVENT_WRITE,'client')
+    @staticmethod
+    def process_start(pid):
+        try:
+            with open('/proc/%d/stat' % pid,encoding='ascii') as f: data=f.read()
+            # comm is parenthesized and may itself contain spaces or ')'.
+            fields=data[data.rfind(')')+2:].split()
+            return fields[19]  # field 22 starttime; fields[0] is field 3
+        except (OSError,IndexError):return None
     def drop(self,client):
         if client not in self.clients:return
         self.sel.unregister(client);client.close();del self.clients[client]
         removed=[x for x in self.queue if x.client is client]
         self.queue=deque(x for x in self.queue if x.client is not client)
         if any(x.method=='call.dial' for x in removed):self.dial_pending=False
+        if self.active and self.active.client is client and self.active.method=='call.dial':
+            self.active.abandoned=True
         # Do not abandon a command already written: drain final or fail closed.
     def accept(self):
         c,_=self.server.accept();c.setblocking(False)
         if len(self.clients)>=MAX_CLIENTS:c.close();return
-        _,uid,_=struct.unpack('3i',c.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+        pid,uid,_=struct.unpack('3i',c.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
         if uid!=os.geteuid():c.close();return
-        self.clients[c]={'in':bytearray(),'out':bytearray(),'busy':False};self.sel.register(c,selectors.EVENT_READ,'client')
+        self.clients[c]={'in':bytearray(),'out':bytearray(),'busy':False,'pid':pid,'start':self.process_start(pid)};self.sel.register(c,selectors.EVENT_READ,'client')
     def request(self,c,line):
         try:
             obj=json.loads(line)
@@ -114,13 +127,17 @@ class Broker:
             if method not in ('call.status','call.dial','call.hangup'):
                 self.reply(c,{'id':ident,'error':'method disabled in isolated prototype'});return
             if method=='call.dial':
-                if not self.authorized_number or number!=self.authorized_number or self.dial_used or self.dial_pending:
+                if not self.authorized_number or number!=self.authorized_number or self.dial_used or self.dial_pending or self.clients[c]['start'] is None:
                     self.reply(c,{'id':ident,'error':'test dial denied'});return
+                self.call_owner_pid=self.clients[c]['pid'];self.call_owner_start=self.clients[c]['start']
             elif number:
                 self.reply(c,{'id':ident,'error':'unexpected number'});return
             if method=='call.hangup' and not self.dial_started:
                 self.reply(c,{'id':ident,'error':'no test call to hang up'});return
+            if method=='call.hangup' and (self.clients[c]['pid'],self.clients[c]['start'])!=(self.call_owner_pid,self.call_owner_start):
+                self.reply(c,{'id':ident,'error':'not call owner'});return
             if self.failed or self.ambiguous:self.reply(c,{'id':ident,'error':'serial state unavailable'});return
+            if self.hangup_confirming and method!='call.status':self.reply(c,{'id':ident,'error':'hangup awaiting idle confirmation'});return
             # CLCC can expose caller numbers. Do not inspect calls while the
             # app may be processing direct SMS continuation lines.
             if self.sms_continuation and self.active:self.reply(c,{'id':ident,'error':'SMS continuation in progress'});return
@@ -131,13 +148,13 @@ class Broker:
             self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method=method,number=number,stage='preflight' if method=='call.dial' else ''));self.pump()
         except (ValueError,TypeError,json.JSONDecodeError):self.reply(c,{'error':'invalid request'})
     def pump(self):
-        if self.active or self.failed or self.ambiguous or self.appbuf or self.modbuf or self.sms_continuation or getattr(self,'_feeding_app',False) or not self.queue:return
+        if self.active or self.failed or self.ambiguous or self.cleanup_pending or self.appbuf or self.modbuf or self.sms_continuation or getattr(self,'_feeding_app',False) or not self.queue:return
         tx=self.queue.popleft()
         if tx.deadline<time.monotonic():
             if tx.method=='call.dial':self.dial_pending=False
             if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'error':'queue timeout'})
             self.pump();return
-        self.active=tx;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command)
+        self.active=tx;tx.urc_epoch=self.call_urc_epoch;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command)
     def from_app(self,data):
         if self.active and self.active.owner=='ipc' and self.appbuf:
             self.fail('partial app command raced IPC');return
@@ -200,26 +217,55 @@ class Broker:
                 # Unknown data could be SMS or an unmodeled URC; never leak it
                 # through IPC or use its following line as a command final.
                 self.appout.extend(wire);self.fail('unclassified modem response');return
-            if tx and tx.owner=='ipc' and line.startswith(b'+CLCC:'):
+            if tx and (tx.owner=='ipc' or tx.method=='owner.cleanup') and line.startswith(b'+CLCC:'):
                 if len(tx.lines)>=16:self.fail('too many call records');return
                 tx.lines.append(bytes(raw).strip().decode('ascii','replace'))
             if tx and tx.owner=='app' and tx.command.startswith(b'AT+CMGS=') and line.startswith(b'+CMGS:'):
                 # no safe point until a final arrives; even an arbitrarily late
                 # OK must not be misattributed to a following transaction.
                 self.active=None;self.ambiguous=True;continue
-            if tx and tx.method=='call.hangup' and line==b'NO CARRIER':
+            if tx and tx.method in ('call.hangup','owner.cleanup') and line==b'NO CARRIER':
                 self.appout.extend(wire);continue
             if tx and final:
+                if tx.method=='owner.cleanup':
+                    if line!=b'OK':self.fail('owner cleanup hangup unconfirmed');continue
+                    if tx.stage=='hangup':
+                        tx.stage='idle';tx.command=b'AT+CLCC\r';tx.lines=[];tx.urc_epoch=self.call_urc_epoch;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
+                    if tx.lines or tx.urc_epoch!=self.call_urc_epoch:self.fail('owner cleanup idle unconfirmed');continue
+                    self.dial_started=False;self.call_deadline=None;self.cleanup_pending=False;self.hangup_confirming=False;self.active=None;self.pump();continue
                 if tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty'):
                     self.dial_pending=False
-                    if line!=b'OK' or tx.lines or tx.stage!='preflight':
+                    if line!=b'OK' or tx.lines or tx.stage!='preflight' or tx.abandoned or tx.client not in self.clients:
                         self.reply(tx.client,{'id':tx.ident,'error':'call not confirmed idle'});self.active=None;self.pump();continue
                     # Entire check-and-dial is serialized relative to app and
                     # other IPC, but it cannot atomically exclude a network
                     # arrival after CLCC. This remains PTY-only simulation.
-                    self.dial_used=True;self.dial_started=True;tx.stage='dial';tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
+                    self.dial_used=True;self.dial_started=True;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_urc_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
+                if tx.method=='call.status' and tx.urc_epoch!=self.call_urc_epoch:
+                    self.reply(tx.client,{'id':tx.ident,'error':'call state changed during query'});self.active=None;self.pump();continue
+                if tx.method=='call.hangup' and line==b'OK':self.hangup_confirming=True
+                if tx.method=='call.status' and self.hangup_confirming and line==b'OK' and not tx.lines and tx.urc_epoch==self.call_urc_epoch and tx.client in self.clients and (self.clients[tx.client]['pid'],self.clients[tx.client]['start'])==(self.call_owner_pid,self.call_owner_start):
+                    self.dial_started=False;self.call_deadline=None;self.hangup_confirming=False
                 if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines}})
                 self.active=None;self.pump()
+    def owner_alive(self):
+        return self.call_owner_pid is not None and self.process_start(self.call_owner_pid)==self.call_owner_start
+    def guard_owner(self):
+        if not self.dial_started:return
+        if self.owner_alive() and time.monotonic()<self.call_deadline:return
+        if self.failed or self.ambiguous:
+            if not self.failed:self.fail('owner death or deadline in ambiguous state; cleanup unconfirmed')
+            return
+        self.cleanup_pending=True
+        if self.active and self.active.method=='owner.cleanup':return
+        if self.active or self.modout:
+            # Never interrupt an in-flight SMS or AT command. Its timeout or
+            # CMGS ambiguity can make cleanup unconfirmed instead.
+            return
+        # Simulation only: automatic bounded cleanup upon verified owner death.
+        # Never synthesize success; wait for CHUP final and CLCC empty.
+        self.active=Transaction('internal',b'AT+CHUP\r',deadline=time.monotonic()+TIMEOUT,lines=[],method='owner.cleanup',stage='hangup')
+        self.modout.extend(self.active.command)
     def flush_fd(self,fd,buf):
         if not buf:return
         try:n=os.write(fd,buf);del buf[:n]
@@ -253,6 +299,7 @@ class Broker:
                         else:self.fail(kind+' disconnected');self.closed=True;break
                 if self.app_deadline and time.monotonic()>self.app_deadline:self.fail('partial app command timeout');self.app_deadline=None
                 if self.active and time.monotonic()>self.active.deadline:self.fail('transaction timeout')
+                self.guard_owner()
                 if len(self.appout)>65536 or len(self.modout)>65536:self.fail('output queue overflow');self.closed=True;continue
                 self.flush_fd(self.master,self.appout);self.flush_fd(self.modem,self.modout)
                 self.pump()

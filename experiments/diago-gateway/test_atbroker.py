@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import subprocess
 import os
 import pty
 import select
@@ -90,6 +91,32 @@ class BrokerTest(unittest.TestCase):
         self.assertIn(b'AT+CLCC',self.read(self.master,b'\r'))
         os.write(self.master,b'\r\nOK\r\n')
         self.assertEqual(self.read(self.master,b'AT+CLCC',.15),b'')
+    def test_deadline_owner_cleanup_waits_for_idle(self):
+        self.request(21,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
+        self.b.call_deadline=time.monotonic()-1
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r')
+        os.write(self.master,b'\r\nNO CARRIER\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        time.sleep(.1);self.assertFalse(self.b.dial_started);self.assertFalse(self.b.failed)
+    def test_actual_owner_process_death(self):
+        code='''import socket,json,sys,time\ns=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);s.sendall(b'{"id":1,"method":"call.dial","number":"10010"}\\n');print(s.recv(4096).decode(),flush=True);time.sleep(30)'''
+        p=subprocess.Popen(['python3','-c',code,self.path],stdout=subprocess.PIPE,text=True)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r');os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r');os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(json.loads(p.stdout.readline())['result']['final'],'OK')
+        self.request(55,'call.hangup');self.assertIn('owner',json.loads(self.client.recv(4096))['error'])
+        p.kill();p.wait(timeout=2);p.stdout.close()
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r');os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r');os.write(self.master,b'\r\nOK\r\n')
+        time.sleep(.1);self.assertFalse(self.b.dial_started)
+    def test_call_status_refuses_concurrent_ring(self):
+        self.request(30,'call.status');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nRING\r\nOK\r\n')
+        self.assertIn('changed',json.loads(self.client.recv(4096))['error'])
     def test_real_serial_path_refused(self):
         with self.assertRaises(ValueError):Broker('/dev/ttyUSB2',self.path)
 if __name__=='__main__':unittest.main()

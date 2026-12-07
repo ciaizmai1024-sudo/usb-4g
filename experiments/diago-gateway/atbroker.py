@@ -46,6 +46,8 @@ class Transaction:
     stage: str=''
     abandoned: bool=False
     urc_epoch: int=0
+    send_epoch: int=0
+    trailing_boundary: bool=False
 
 class Broker:
     def __init__(self,port,sock,ready=None,authorized_number=None):
@@ -123,12 +125,12 @@ class Broker:
                 # One outstanding request per connection; concurrent pipelining
                 # could scramble response ownership after disconnect/reconnect.
                 self.drop(c);return
+            if not isinstance(method,str):raise ValueError()
             if method=='modem.status':
                 if 'number' in obj:raise ValueError()
                 self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous}});return
             number=obj.get('number','')
             if not isinstance(number,str):raise ValueError()
-            if not isinstance(method,str):raise ValueError()
             if method not in ('call.status','call.dial','call.hangup'):
                 self.reply(c,{'id':ident,'error':'method disabled in isolated prototype'});return
             if method=='call.dial':
@@ -204,6 +206,10 @@ class Broker:
         while b'\n' in self.modbuf:
             raw,_,tail=self.modbuf.partition(b'\n');self.modbuf=bytearray(tail);line=bytes(raw).strip().upper();wire=bytes(raw)+b'\n'
             final=line in FINAL or line.startswith((b'+CME ERROR',b'+CMS ERROR'))
+            if self.active and self.active.method=='call.dial' and self.active.stage=='preflight_tail':
+                if self.sms_continuation:self.sms_continuation=False
+                elif line.startswith((b'+CMT:',b'+CDS:',b'+CBM:')):self.sms_continuation=True
+                self.appout.extend(wire);continue
             if self.sms_continuation:
                 self.sms_continuation=False;self.appout.extend(wire);self.pump();continue
             if line.startswith((b'+CMT:',b'+CDS:',b'+CBM:')):
@@ -225,6 +231,10 @@ class Broker:
                 # the next command. NO CARRIER etc. are also URCs, but without
                 # a synchronization proof the harness must conservatively stop.
                 self.appout.extend(wire);self.fail('orphan modem final');return
+            if tx and tx.owner=='ipc' and tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty') and final and (self.modbuf or self.sms_continuation):
+                # Drain the rest of the serial batch into the application,
+                # never emit ATD after a trailing byte or unfinished SMS URC.
+                tx.trailing_boundary=True
             if tx is None or tx.owner=='app':self.appout.extend(wire)
             elif line in (b'RING',b'NO CARRIER') or line.startswith(URC_PREFIX):self.appout.extend(wire)
             elif tx and tx.owner=='ipc' and line and not final:
@@ -249,12 +259,14 @@ class Broker:
                     self.dial_started=False;self.call_deadline=None;self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_confirming=False;self.active=None;self.pump();continue
                 if tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty'):
                     self.dial_pending=False
+                    if tx.trailing_boundary:
+                        tx.stage='preflight_tail';continue
                     if line!=b'OK' or tx.lines or tx.stage!='preflight' or tx.abandoned or tx.client not in self.clients:
                         self.reply(tx.client,{'id':tx.ident,'error':'call not confirmed idle'});self.active=None;self.pump();continue
                     # Entire check-and-dial is serialized relative to app and
                     # other IPC, but it cannot atomically exclude a network
                     # arrival after CLCC. This remains PTY-only simulation.
-                    self.dial_used=True;self.dial_started=True;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_activity_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
+                    self.dial_used=True;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_activity_epoch;tx.send_epoch=self.call_urc_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
                 if tx.method=='call.status' and tx.urc_epoch!=self.call_activity_epoch:
                     self.reply(tx.client,{'id':tx.ident,'error':'call state changed during query'});self.active=None;self.pump();continue
                 if tx.method=='call.hangup' and line==b'OK':self.hangup_confirming=True
@@ -265,6 +277,8 @@ class Broker:
                     self.reply(tx.client,{'id':tx.ident,'error':'idle unconfirmed; lease ack unavailable'});self.active=None;self.pump();continue
                 if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines}})
                 self.active=None;self.pump()
+        if self.active and self.active.method=='call.dial' and self.active.stage=='preflight_tail':
+            self.fail('dial preflight boundary unconfirmed')
     def owner_alive(self):
         return self.call_owner_pid is not None and self.process_start(self.call_owner_pid)==self.call_owner_start
     def guard_owner(self):
@@ -321,6 +335,14 @@ class Broker:
                 if self.active and time.monotonic()>self.active.deadline:self.fail('transaction timeout')
                 self.guard_owner()
                 if len(self.appout)>65536 or len(self.modout)>65536:self.fail('output queue overflow');self.closed=True;continue
+                if self.active and self.active.method=='call.dial' and self.active.stage=='dial' and not self.dial_started:
+                    tx=self.active
+                    if tx.abandoned or tx.client not in self.clients or tx.send_epoch!=self.call_urc_epoch or self.modbuf or self.sms_continuation:
+                        self.fail('dial send boundary unconfirmed')
+                    else:
+                        # Set before nonblocking write: partial/error outcomes
+                        # are uncertain and watchdog cleanup is mandatory.
+                        self.dial_started=True
                 self.flush_fd(self.master,self.appout);self.flush_fd(self.modem,self.modout)
                 self.pump()
         finally:self.close()

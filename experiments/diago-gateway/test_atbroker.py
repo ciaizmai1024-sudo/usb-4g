@@ -239,6 +239,17 @@ class BrokerTest(unittest.TestCase):
         os.write(self.master,b'\r\n+CMT: 4\r\nRING\r\nOK\r\n')
         result=json.loads(self.client.recv(4096));self.assertEqual(result['result']['final'],'OK')
         self.assertEqual(self.b.call_activity_epoch,0);self.assertIn(b'RING',self.read(self.app,b'RING'))
+    def test_preflight_final_with_partial_following_urc_never_dials(self):
+        self.request(120,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n+CR')
+        self.assertIn('boundary',json.loads(self.client.recv(4096))['error'])
+        self.assertEqual(self.read(self.master,b'ATD',.15),b'');self.assertFalse(self.b.dial_started)
+    def test_preflight_final_with_following_ring_never_dials(self):
+        self.request(121,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\nRING\r\n')
+        self.assertIn('boundary',json.loads(self.client.recv(4096))['error'])
+        self.assertIn(b'RING',self.read(self.app,b'RING'))
+        self.assertEqual(self.read(self.master,b'ATD',.15),b'');self.assertFalse(self.b.dial_started)
     def test_real_serial_path_refused(self):
         with self.assertRaises(ValueError):Broker('/dev/ttyUSB2',self.path)
 if __name__=='__main__':unittest.main()

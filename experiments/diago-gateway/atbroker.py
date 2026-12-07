@@ -59,6 +59,7 @@ class Broker:
         self.port=port;self.sockpath=sock;self.ready=ready;self.authorized_number=authorized_number
         self.dial_used=False;self.dial_pending=False;self.dial_started=False;self.call_urc_epoch=0;self.hangup_confirming=False
         self.call_owner_pid=None;self.call_owner_start=None;self.call_max=60;self.call_deadline=None;self.cleanup_pending=False
+        self.cleanup_deadline=None
         self.sel=selectors.DefaultSelector();self.clients={};self.queue=deque();self.active=None
         self.appbuf=bytearray();self.modbuf=bytearray();self.appout=bytearray();self.modout=bytearray()
         self.ambiguous=False;self.failed=None;self.closed=False;self.sms_continuation=False;self.app_deadline=None
@@ -232,7 +233,7 @@ class Broker:
                     if tx.stage=='hangup':
                         tx.stage='idle';tx.command=b'AT+CLCC\r';tx.lines=[];tx.urc_epoch=self.call_urc_epoch;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
                     if tx.lines or tx.urc_epoch!=self.call_urc_epoch:self.fail('owner cleanup idle unconfirmed');continue
-                    self.dial_started=False;self.call_deadline=None;self.cleanup_pending=False;self.hangup_confirming=False;self.active=None;self.pump();continue
+                    self.dial_started=False;self.call_deadline=None;self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_confirming=False;self.active=None;self.pump();continue
                 if tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty'):
                     self.dial_pending=False
                     if line!=b'OK' or tx.lines or tx.stage!='preflight' or tx.abandoned or tx.client not in self.clients:
@@ -256,11 +257,14 @@ class Broker:
         if self.failed or self.ambiguous:
             if not self.failed:self.fail('owner death or deadline in ambiguous state; cleanup unconfirmed')
             return
-        self.cleanup_pending=True
+        if not self.cleanup_pending:
+            self.cleanup_pending=True;self.cleanup_deadline=time.monotonic()+TIMEOUT
+        if time.monotonic()>self.cleanup_deadline:
+            self.fail('owner cleanup timeout; cleanup unconfirmed');return
         if self.active and self.active.method=='owner.cleanup':return
-        if self.active or self.modout:
-            # Never interrupt an in-flight SMS or AT command. Its timeout or
-            # CMGS ambiguity can make cleanup unconfirmed instead.
+        if self.active or self.modout or self.modbuf or self.appbuf or self.sms_continuation:
+            # Never interrupt an in-flight or partial command/URC. Its timeout
+            # or CMGS ambiguity can make cleanup unconfirmed instead.
             return
         # Simulation only: automatic bounded cleanup upon verified owner death.
         # Never synthesize success; wait for CHUP final and CLCC empty.

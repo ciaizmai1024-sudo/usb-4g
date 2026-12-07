@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-var clccPrefix = regexp.MustCompile(`^\+CLCC:\s*([0-9]+)\s*,\s*([01])\s*,\s*([0-5])\s*,\s*([0-9]+)\s*,\s*([01])(?:\s*,|\s*$)`)
+var clccPrefix = regexp.MustCompile(`^\+CLCC:\s*([0-9]+)\s*,\s*([01])\s*,\s*([0-5])\s*,\s*([0-9]+)\s*,\s*([01])\s*$`)
 
 type cellCall struct{ id, dir, state, mode, multiparty int }
 

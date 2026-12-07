@@ -29,6 +29,7 @@ TIMEOUT=10.0
 FINAL={b'OK',b'ERROR',b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'}
 SAFE_APP=re.compile(rb'AT(?:[+*][A-Z0-9_]+(?:\?|=\?|=[0-9A-Z,?" _.-]+)?|E[01]|V[01]|Q[01])?\Z')
 URC_PREFIX=(b'+CMTI:',b'+CMT:',b'+CDS:',b'+CBM:',b'+CLIP:',b'+CRING:',b'+CEND:',b'+CCWA:',b'+CREG:',b'+CEREG:',b'+CGEV:',b'+CLCC:')
+CLCC_CORE=re.compile(rb'^\+CLCC:\s*([0-9]{1,3})\s*,\s*([01])\s*,\s*([0-5])\s*,\s*([0-9]{1,2})\s*,\s*([01])(?:\s*,|\s*$)')
 
 @dataclass
 class Transaction:
@@ -243,7 +244,12 @@ class Broker:
                 self.appout.extend(wire);self.fail('unclassified modem response');return
             if tx and (tx.owner=='ipc' or tx.method=='owner.cleanup') and line.startswith(b'+CLCC:'):
                 if len(tx.lines)>=16:self.fail('too many call records');return
-                tx.lines.append(bytes(raw).strip().decode('ascii','replace'))
+                # IPC consumers only need call index/state/type. Extract only
+                # numeric fields; never echo optional or malformed identifiers.
+                match=CLCC_CORE.match(line)
+                if not match or int(match.group(1)) not in range(1,256):
+                    self.fail('malformed call record');return
+                tx.lines.append('+CLCC: '+','.join(x.decode('ascii') for x in match.groups()))
             if tx and tx.owner=='app' and tx.command.startswith(b'AT+CMGS=') and line.startswith(b'+CMGS:'):
                 # no safe point until a final arrives; even an arbitrarily late
                 # OK must not be misattributed to a following transaction.

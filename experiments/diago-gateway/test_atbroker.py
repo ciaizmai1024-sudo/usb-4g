@@ -48,6 +48,16 @@ class BrokerTest(unittest.TestCase):
         os.write(self.app,b'ABCD\x1a');self.assertIn(b'ABCD\x1a',self.read(self.master,b'\x1a'))
         os.write(self.master,b'\r\n+CMGS: 8\r\n');self.assertIn(b'+CMGS',self.read(self.app,b'+CMGS'))
         self.request(2,'call.status');answer=json.loads(self.client.recv(4096));self.assertEqual(answer['error'],'serial state unavailable');self.assertEqual(self.read(self.master,b'\r',.1),b'')
+    def test_call_status_strips_number_from_ipc(self):
+        self.request(140,'call.status');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 1,1,4,0,0,"123456789",129\r\nOK\r\n')
+        raw=self.client.recv(4096);self.assertNotIn(b'123456789',raw)
+        self.assertEqual(json.loads(raw)['result']['calls'],['+CLCC: 1,1,4,0,0'])
+        self.assertIn(b'123456789',self.read(self.app,b'123456789'))
+    def test_malformed_call_record_never_echoes_ipc(self):
+        self.request(141,'call.status');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 1,1,4,0,secret123\r\nOK\r\n')
+        raw=self.client.recv(4096);self.assertNotIn(b'secret123',raw);self.assertIn('malformed',json.loads(raw)['error'])
     def test_sms_continuation_not_ipc_response(self):
         self.request(1,'call.status');self.read(self.master,b'\r')
         os.write(self.master,b'\r\n+CMT: 2\r\nOK\r\n+CLCC: 1,1,4,0,0\r\nOK\r\n')

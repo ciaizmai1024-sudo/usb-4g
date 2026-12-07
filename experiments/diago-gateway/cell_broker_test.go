@@ -12,7 +12,7 @@ func TestParseCLCCStrict(t *testing.T) {
 	cases := []struct {
 		line string
 		ok   bool
-	}{{"+CLCC: 1,0,0,0,0", true}, {"+CLCC: 2,1,4,0,0,\"123456\",129", true}, {"+CLCC: 1,0,9,0,0", false}, {"+CLCC: 0,0,0,0,0", false}, {"+CLCC: 1,0,0,0,0 EVIL", false}, {"secret SMS", false}}
+	}{{"+CLCC: 1,0,0,0,0", true}, {"+CLCC: 2,1,4,0,0,\"123456\",129", false}, {"+CLCC: 1,0,9,0,0", false}, {"+CLCC: 0,0,0,0,0", false}, {"+CLCC: 1,0,0,0,0 EVIL", false}, {"secret SMS", false}}
 	for _, x := range cases {
 		_, e := parseCalls([]string{x.line})
 		if (e == nil) != x.ok {

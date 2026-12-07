@@ -60,8 +60,8 @@ func (b *BrokerClient) Status(ctx context.Context) (BrokerStatus, error) {
 	if err != nil {
 		return BrokerStatus{}, err
 	}
-	if res.Connected == nil || res.Ambiguous == nil {
-		return BrokerStatus{}, errors.New("incomplete broker status")
+	if res.Connected == nil || res.Ambiguous == nil || res.Final != "" || res.Calls != nil {
+		return BrokerStatus{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid broker status"))
 	}
 	return BrokerStatus{Connected: *res.Connected, Ambiguous: *res.Ambiguous}, nil
 }

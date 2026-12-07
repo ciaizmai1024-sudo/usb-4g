@@ -23,6 +23,26 @@ func TestParseCLCCStrict(t *testing.T) {
 		t.Fatal("duplicate")
 	}
 }
+func TestBrokerCellRejectsMissingOrConflictingCallList(t *testing.T) {
+	for _, result := range []string{`{"final":"OK"}`, `{"final":"OK","calls":null}`, `{"final":"OK","calls":[],"connected":true}`} {
+		t.Run(result, func(t *testing.T) {
+			path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":%s}`, r.ID, result) })
+			client, _ := NewBrokerClient(path, time.Second)
+			cell := newBrokerCell(client)
+			if e := cell.ConfirmIdle(context.Background()); !errors.Is(e, ErrBrokerOutcomeUncertain) {
+				t.Fatalf("malformed result accepted as idle: %v", e)
+			}
+		})
+	}
+}
+func TestBrokerCellRejectsMissingDialResultList(t *testing.T) {
+	path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":{"final":"OK"}}`, r.ID) })
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	if e := cell.Dial(context.Background(), "10010"); !errors.Is(e, ErrBrokerOutcomeUncertain) {
+		t.Fatal("missing result list accepted", e)
+	}
+}
 func TestBrokerCellStateAndSafety(t *testing.T) {
 	path := fakeBroker(t, func(r brokerRequest) string {
 		switch r.Method {

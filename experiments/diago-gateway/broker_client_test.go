@@ -99,7 +99,7 @@ func TestBrokerStatusRequiresCompleteBooleans(t *testing.T) {
 	for _, tc := range []struct {
 		result  string
 		wantErr bool
-	}{{`{"connected":true,"ambiguous":false}`, false}, {`{"connected":true}`, true}, {`{"ambiguous":false}`, true}, {`{}`, true}} {
+	}{{`{"connected":true,"ambiguous":false}`, false}, {`{"connected":true}`, true}, {`{"ambiguous":false}`, true}, {`{}`, true}, {`{"connected":true,"ambiguous":false,"calls":[]}`, true}} {
 		t.Run(tc.result, func(t *testing.T) {
 			path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":%s}`, r.ID, tc.result) })
 			b, e := NewBrokerClient(path, time.Second)

@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"errors"
-	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -57,10 +56,14 @@ func (b *brokerCell) calls(ctx context.Context) ([]cellCall, error) {
 	if e != nil {
 		return nil, e
 	}
-	if r.Final != "OK" {
-		return nil, fmt.Errorf("CLCC final %q", r.Final)
+	if r.Final != "OK" || r.Calls == nil || r.Connected != nil || r.Ambiguous != nil {
+		return nil, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid CLCC result"))
 	}
-	return parseCalls(r.Calls)
+	calls, err := parseCalls(r.Calls)
+	if err != nil {
+		return nil, errors.Join(ErrBrokerOutcomeUncertain, err)
+	}
+	return calls, nil
 }
 func (b *brokerCell) ConfirmIdle(ctx context.Context) error {
 	c, e := b.calls(ctx)
@@ -80,7 +83,7 @@ func (b *brokerCell) Dial(ctx context.Context, n string) error {
 	if e != nil {
 		return e
 	}
-	if r.Final != "OK" {
+	if r.Final != "OK" || r.Calls == nil || len(r.Calls) != 0 || r.Connected != nil || r.Ambiguous != nil {
 		return errors.Join(ErrBrokerOutcomeUncertain, errors.New("dial not confirmed"))
 	}
 	return nil
@@ -124,7 +127,7 @@ func (b *brokerCell) Hangup(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	if r.Final != "OK" {
+	if r.Final != "OK" || r.Calls == nil || len(r.Calls) != 0 || r.Connected != nil || r.Ambiguous != nil {
 		return errors.Join(ErrBrokerOutcomeUncertain, errors.New("hangup not confirmed"))
 	}
 	return nil

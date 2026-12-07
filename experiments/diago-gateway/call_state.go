@@ -8,7 +8,8 @@ import (
 
 // CallMachine is a single-line, hardware-independent lifecycle guard. It never
 // issues AT or SIP commands. The caller must use generation tokens when
-// mapping actual events; unknown/ambiguous states lock the line until recovery.
+// mapping actual events; unknown/ambiguous states lock the line. No verified
+// recovery path is implemented, and an in-memory generation is not a lease.
 type CallPhase string
 
 const (
@@ -27,6 +28,7 @@ type CallMachine struct {
 	phase      CallPhase
 	generation uint64
 	deadline   time.Time
+	exhausted  bool
 }
 
 func NewCallMachine() *CallMachine { return &CallMachine{phase: CallIdle} }
@@ -38,6 +40,10 @@ func (c *CallMachine) Begin(incoming bool, now time.Time, max time.Duration) (ui
 	}
 	if max < 15*time.Second || max > 2*time.Minute {
 		return 0, errors.New("invalid maximum call duration")
+	}
+	if c.exhausted || c.generation == ^uint64(0) {
+		c.exhausted = true
+		return 0, errors.New("call generation exhausted")
 	}
 	c.generation++
 	c.deadline = now.Add(max)
@@ -69,7 +75,8 @@ func (c *CallMachine) Transition(token uint64, next CallPhase) error {
 	case CallEnding:
 		valid = next == CallIdle || next == CallUncertain
 	case CallUncertain:
-		valid = next == CallIdle // only after independent recovery verification
+		// No recovery transition exists until independent, generation-bound
+		// device and idle verification is implemented.
 	}
 	if !valid {
 		return errors.New("invalid call transition")

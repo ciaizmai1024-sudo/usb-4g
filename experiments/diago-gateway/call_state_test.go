@@ -47,7 +47,17 @@ func TestCallMachineUncertainLocksLine(t *testing.T) {
 	if _, e := c.Begin(false, now, 30*time.Second); e == nil {
 		t.Fatal("unsafe reuse")
 	}
-	if c.Transition(id, CallIdle) != nil {
-		t.Fatal("recovery")
+	if c.Transition(id, CallIdle) == nil {
+		t.Fatal("uncertain line cleared without verified recovery")
+	}
+}
+func TestCallMachineGenerationExhaustionFailsClosed(t *testing.T) {
+	c := NewCallMachine()
+	c.generation = ^uint64(0)
+	if _, err := c.Begin(false, time.Now(), 30*time.Second); err == nil {
+		t.Fatal("wrapped generation")
+	}
+	if _, err := c.Begin(false, time.Now(), 30*time.Second); err == nil {
+		t.Fatal("exhaustion not latched")
 	}
 }

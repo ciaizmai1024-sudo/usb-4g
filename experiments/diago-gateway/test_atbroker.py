@@ -250,6 +250,28 @@ class BrokerTest(unittest.TestCase):
         self.assertIn('boundary',json.loads(self.client.recv(4096))['error'])
         self.assertIn(b'RING',self.read(self.app,b'RING'))
         self.assertEqual(self.read(self.master,b'ATD',.15),b'');self.assertFalse(self.b.dial_started)
+    def test_simultaneous_fake_dial_requests_only_one_preflight(self):
+        second=socket.socket(socket.AF_UNIX);second.settimeout(2);second.connect(self.path);self.addCleanup(second.close)
+        start=threading.Barrier(3)
+        def send(s,i):
+            start.wait();s.sendall(json.dumps({'id':i,'method':'call.dial','number':'10010'}).encode()+b'\n')
+        a=threading.Thread(target=send,args=(self.client,130));b=threading.Thread(target=send,args=(second,131));a.start();b.start();start.wait();a.join();b.join()
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        ready,_,_=select.select([self.client,second],[],[],1);self.assertEqual(len(ready),1)
+        denied=json.loads(ready[0].recv(4096));self.assertIn('denied',denied['error'])
+        accepted=second if ready[0] is self.client else self.client
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(json.loads(accepted.recv(4096))['result']['final'],'OK')
+        self.assertEqual(self.read(self.master,b'ATD',.1),b'')
+    def test_second_call_during_hangup_idle_check_not_accepted(self):
+        self.request(132,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
+        self.request(133,'call.hangup');self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
+        self.request(134,'call.status');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CCWA: "12345",129\r\nOK\r\n')
+        self.assertIn('changed',json.loads(self.client.recv(4096))['error']);self.assertTrue(self.b.dial_started)
     def test_real_serial_path_refused(self):
         with self.assertRaises(ValueError):Broker('/dev/ttyUSB2',self.path)
 if __name__=='__main__':unittest.main()

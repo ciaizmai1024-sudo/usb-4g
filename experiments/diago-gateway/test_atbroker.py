@@ -117,6 +117,37 @@ class BrokerTest(unittest.TestCase):
         self.request(30,'call.status');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
         os.write(self.master,b'\r\nRING\r\nOK\r\n')
         self.assertIn('changed',json.loads(self.client.recv(4096))['error'])
+    def test_deadline_during_cmgs_refuses_unsafe_hangup(self):
+        self.request(31,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
+        os.write(self.app,b'AT+CMGS=3\r');self.assertEqual(self.read(self.master,b'\r'),b'AT+CMGS=3\r')
+        os.write(self.master,b'\r\n> ');self.assertIn(b'>',self.read(self.app,b'>'));os.write(self.app,b'ABC\x1a');self.assertEqual(self.read(self.master,b'\x1a'),b'ABC\x1a')
+        self.b.call_deadline=time.monotonic()-1
+        self.assertEqual(self.read(self.master,b'AT+CHUP',.15),b'')
+        os.write(self.master,b'\r\n+CMGS: 42\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'AT+CHUP',.2),b'')
+        time.sleep(.1);self.assertTrue(self.b.dial_started);self.assertTrue(self.b.ambiguous);self.assertIn('cleanup unconfirmed',self.b.failed)
+    def test_deadline_with_incomplete_cmgs_times_out_without_hangup(self):
+        import atbroker
+        old_timeout=atbroker.TIMEOUT;atbroker.TIMEOUT=.3;self.addCleanup(setattr,atbroker,'TIMEOUT',old_timeout)
+        self.request(33,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
+        os.write(self.app,b'AT+CMGS=3\r');self.assertEqual(self.read(self.master,b'\r'),b'AT+CMGS=3\r')
+        os.write(self.master,b'\r\n> ');self.assertIn(b'>',self.read(self.app,b'>'));os.write(self.app,b'ABC\x1a');self.assertEqual(self.read(self.master,b'\x1a'),b'ABC\x1a')
+        self.b.call_deadline=time.monotonic()-1;self.assertEqual(self.read(self.master,b'AT+CHUP',.5),b'')
+        self.assertEqual(self.b.failed,'transaction timeout');self.assertTrue(self.b.dial_started)
+    def test_deadline_waits_for_non_sms_transaction(self):
+        self.request(32,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
+        os.write(self.app,b'AT+CSQ\r');self.assertEqual(self.read(self.master,b'\r'),b'AT+CSQ\r')
+        self.b.call_deadline=time.monotonic()-1;self.assertEqual(self.read(self.master,b'AT+CHUP',.15),b'')
+        os.write(self.master,b'\r\n+CSQ: 10,99\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r');os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r');os.write(self.master,b'\r\nOK\r\n')
+        time.sleep(.1);self.assertFalse(self.b.dial_started);self.assertFalse(self.b.failed)
     def test_real_serial_path_refused(self):
         with self.assertRaises(ValueError):Broker('/dev/ttyUSB2',self.path)
 if __name__=='__main__':unittest.main()

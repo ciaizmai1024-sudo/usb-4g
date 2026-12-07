@@ -76,6 +76,68 @@ func TestCoordinatorIdleUnknownLocksLine(t *testing.T) {
 		t.Fatal("unknown state incorrectly cleared", phase)
 	}
 }
+
+type cancelController struct {
+	entered       chan struct{}
+	hangs         int
+	cleanupCtxErr error
+}
+
+func (f *cancelController) ConfirmIdle(context.Context) error { return nil }
+func (f *cancelController) Dial(ctx context.Context, _ string) error {
+	close(f.entered)
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (f *cancelController) WaitActive(context.Context) error { return errors.New("unexpected") }
+func (f *cancelController) Hangup(ctx context.Context) error {
+	f.hangs++
+	f.cleanupCtxErr = ctx.Err()
+	return nil
+}
+func (f *cancelController) ConfirmIdleAfterHangup(ctx context.Context) error { return ctx.Err() }
+func TestCoordinatorCancellationDuringDialStillCleansUp(t *testing.T) {
+	f := &cancelController{entered: make(chan struct{})}
+	c, _ := NewOutboundCoordinator("123456789", 30*time.Second, f)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Run(ctx, "123456789", func(context.Context) error { t.Error("media started"); return nil })
+	}()
+	<-f.entered
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil || f.hangs != 1 || f.cleanupCtxErr != nil {
+			t.Fatal(err, f.hangs, f.cleanupCtxErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cleanup did not finish")
+	}
+	phase, _ := c.machine.State()
+	if phase != CallIdle {
+		t.Fatal("confirmed cleanup not idle", phase)
+	}
+}
+
+type blockingCleanupController struct{ fakeController }
+
+func (*blockingCleanupController) Hangup(ctx context.Context) error                 { <-ctx.Done(); return ctx.Err() }
+func (*blockingCleanupController) ConfirmIdleAfterHangup(ctx context.Context) error { return ctx.Err() }
+func TestCoordinatorCleanupDeadlineLocksUncertain(t *testing.T) {
+	f := &blockingCleanupController{}
+	c, _ := NewOutboundCoordinator("123456789", 30*time.Second, f)
+	c.cleanupTimeout = 25 * time.Millisecond
+	start := time.Now()
+	err := c.Run(context.Background(), "123456789", func(context.Context) error { return nil })
+	if err == nil || time.Since(start) > time.Second {
+		t.Fatal("cleanup timeout not enforced", err)
+	}
+	phase, _ := c.machine.State()
+	if phase != CallUncertain {
+		t.Fatal("timed out cleanup marked idle", phase)
+	}
+}
 func TestCoordinatorConcurrentCallDenied(t *testing.T) {
 	f := &fakeController{}
 	c, _ := NewOutboundCoordinator("123456789", 30*time.Second, f)

@@ -44,11 +44,12 @@ func (p *oneShotPolicy) consume(n string) error {
 }
 
 type OutboundCoordinator struct {
-	machine *CallMachine
-	policy  *oneShotPolicy
-	cell    CellController
-	max     time.Duration
-	runMu   sync.Mutex
+	machine        *CallMachine
+	policy         *oneShotPolicy
+	cell           CellController
+	max            time.Duration
+	runMu          sync.Mutex
+	cleanupTimeout time.Duration
 }
 
 func NewOutboundCoordinator(number string, max time.Duration, cell CellController) (*OutboundCoordinator, error) {
@@ -59,7 +60,7 @@ func NewOutboundCoordinator(number string, max time.Duration, cell CellControlle
 	if e != nil {
 		return nil, e
 	}
-	return &OutboundCoordinator{machine: NewCallMachine(), policy: p, cell: cell, max: max}, nil
+	return &OutboundCoordinator{machine: NewCallMachine(), policy: p, cell: cell, max: max, cleanupTimeout: 5 * time.Second}, nil
 }
 
 // Run controls a single outgoing call. media is invoked only after the cell
@@ -100,7 +101,7 @@ func (c *OutboundCoordinator) Run(ctx context.Context, number string, media func
 			return
 		}
 		_ = c.machine.Transition(token, CallEnding)
-		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanup, stop := context.WithTimeout(context.Background(), c.cleanupTimeout)
 		defer stop()
 		h := c.cell.Hangup(cleanup)
 		idle := c.cell.ConfirmIdleAfterHangup(cleanup)

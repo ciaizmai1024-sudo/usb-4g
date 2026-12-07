@@ -1,4 +1,7 @@
 import importlib.util
+import atbroker
+import contextlib
+import io
 import json
 import subprocess
 import os
@@ -310,4 +313,36 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(self.read(self.master,b'AT+CHUP',.1),b'')
     def test_real_serial_path_refused(self):
         with self.assertRaises(ValueError):Broker('/dev/ttyUSB2',self.path)
+    def test_real_mode_requires_number_and_rejects_bad_paths(self):
+        with self.assertRaises(ValueError):Broker('/dev/ttyUSB2',self.path,real=True)
+        regular=os.path.join(self.tmp.name,'regular');open(regular,'w').close()
+        with self.assertRaises(ValueError):Broker(regular,self.path,real=True,authorized_number='10010')
+        with self.assertRaises(ValueError):Broker(self.appname,self.path,real=True,authorized_number='10010')
+    def test_real_mode_over_pty_locks_and_checks_generation(self):
+        master,slave=pty.openpty();tty.setraw(slave);self.addCleanup(os.close,master);self.addCleanup(os.close,slave)
+        held=Broker(os.ttyname(slave),self.path+'.held',ready=lambda name:None,authorized_number='10010',real=True,allow_pty_for_real_tests=True)
+        held.start();self.addCleanup(held.close)
+        second=Broker(os.ttyname(slave),self.path+'.second',ready=lambda name:None,authorized_number='10010',real=True,allow_pty_for_real_tests=True)
+        try:
+            second.start();self.fail('second open allowed while lock held')
+        except RuntimeError as exc:self.assertIn('busy',str(exc))
+        second.close()
+        # Pretending the recorded identity differs must stop call work; a real
+        # reconnect changes rdev/USB slot through the same comparison.
+        held.identity={'path':os.ttyname(slave),'rdev':0,'usb':None}
+        self.assertFalse(held.identity_ok());self.assertEqual(held.failed,'device generation changed')
+    def test_real_mode_cli_reports_busy_without_traceback(self):
+        master,slave=pty.openpty();tty.setraw(slave);self.addCleanup(os.close,master);self.addCleanup(os.close,slave)
+        held=Broker(os.ttyname(slave),self.path+'.cli-held',ready=lambda name:None,authorized_number='10010',real=True,allow_pty_for_real_tests=True)
+        held.start();self.addCleanup(held.close)
+        err=io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code=atbroker.main(['--socket',self.path+'.cli-busy','--real-device',os.ttyname(slave),'--authorized-test-number','10010','--acknowledge-real-device','--test-allow-pty-as-real-device'])
+        self.assertEqual(code,3);self.assertIn('device busy',err.getvalue());self.assertNotIn('Traceback',err.getvalue())
+    def test_real_mode_cli_requires_explicit_flags(self):
+        here=os.path.dirname(os.path.abspath(__file__))
+        out=subprocess.run(['python3','atbroker.py','--socket',self.path+'.cli','--real-device','/dev/ttyUSB2','--authorized-test-number','10010'],capture_output=True,text=True,timeout=8,cwd=here)
+        self.assertNotEqual(out.returncode,0);self.assertIn('acknowledge-real-device',out.stderr)
+        out=subprocess.run(['python3','atbroker.py','--socket',self.path+'.cli2','--fake-pty','/dev/pts/999','--real-device','/dev/ttyUSB2'],capture_output=True,text=True,timeout=8,cwd=here)
+        self.assertNotEqual(out.returncode,0);self.assertIn('exactly one',out.stderr)
 if __name__=='__main__':unittest.main()

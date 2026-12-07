@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""ISOLATED PTY-ONLY AT broker prototype. Never opens a real character device.
+"""Isolated AT broker prototype. Fake mode opens only a PTY; real device mode
+is opt-in, takes an exclusive lock and refuses to run if another AT owner
+holds the port. Call support is one configured number only; there is no SMS
+application protocol or configuration sequence in real mode yet, so it is not
+a production replacement for the running SMSATBOX bridge.
 
-Optional dial/hangup simulation is restricted to fake PTYs and one configured
-number. There is no real device mode, answer, SIM delete or general AT API. The
-broker exposes a PTY for a fake app and a root/current-UID Unix socket. It is
-intentionally fail-closed after ambiguous CMGS, timeout, or USB disconnect.
-Do not replace the running SMSATBOX bridge with this test harness.
+Optional dial/hangup is restricted to one configured number. Answer, SIM delete
+and general AT APIs are absent. The broker exposes a PTY for a fake app and a
+root/current-UID Unix socket. It is intentionally fail-closed after ambiguous
+CMGS, timeout, or device generation change. Do not replace the running
+SMSATBOX bridge with this harness: real mode performs no SMS initialization or
+SMS application protocol and has no production cutover story yet.
 """
 import argparse
 import errno
@@ -15,7 +20,9 @@ import os
 import re
 import selectors
 import socket
+import stat
 import struct
+import sys
 import termios
 import time
 import tty
@@ -50,13 +57,34 @@ class Transaction:
     send_epoch: int=0
     trailing_boundary: bool=False
 
+def device_identity(path, allow_pty=False):
+    """Stable identity for an AT device path: resolved char device plus, when
+    present, its USB topology. A reconnect usually changes both rdev and slot.
+    This is a change detector, not an authentication of the modem itself."""
+    real=os.path.realpath(path)
+    try: info=os.stat(real)
+    except OSError as exc: raise ValueError('device unavailable: %s' % exc.strerror)
+    if not stat.S_ISCHR(info.st_mode): raise ValueError('path is not a character device')
+    if re.fullmatch(r'/dev/pts/[0-9]+', real) and not allow_pty: raise ValueError('pseudo terminal is not a real device')
+    sysfs=os.path.realpath('/sys/class/tty/%s/device' % os.path.basename(real))
+    usb=None
+    if not sysfs.endswith('/device') and '/usb' in sysfs:
+        usb=sysfs[sysfs.index('/usb')+1:]
+    return {'path':real,'rdev':info.st_rdev,'usb':usb}
+
 class Broker:
-    def __init__(self,port,sock,ready=None,authorized_number=None):
-        # Only accept a pseudo terminal. This is a deliberate deployment guard,
-        # not a serial-owner implementation and not a symlink race defense for
-        # hostile users. The harness runs in a private directory.
-        if not re.fullmatch(r'/dev/pts/[0-9]+',port):
+    def __init__(self,port,sock,ready=None,authorized_number=None,real=False,allow_pty_for_real_tests=False):
+        # Fake mode only accepts a pseudo terminal. Real mode is a separate,
+        # opt-in path: it still refuses /dev/pts (except an explicit test-only
+        # override) and takes an exclusive advisory lock, so it cannot silently
+        # share the port with an existing AT owner.
+        self.real=real;self.allow_pty_for_real_tests=allow_pty_for_real_tests
+        if not real and not re.fullmatch(r'/dev/pts/[0-9]+',port):
             raise ValueError('prototype requires /dev/pts/N fake modem')
+        if real:
+            if authorized_number is None: raise ValueError('real device requires an explicit one-shot number')
+            identity=device_identity(port, allow_pty_for_real_tests)
+            port=identity['path']
         if authorized_number is not None and not re.fullmatch(r'\+?[0-9]{3,15}',authorized_number):
             raise ValueError('invalid test number')
         self.port=port;self.sockpath=sock;self.ready=ready;self.authorized_number=authorized_number
@@ -69,16 +97,34 @@ class Broker:
         self.appbuf=bytearray();self.modbuf=bytearray();self.appout=bytearray();self.modout=bytearray()
         self.ambiguous=False;self.failed=None;self.closed=False;self.sms_continuation=False;self.app_deadline=None
         self.socket_owned=False
+        self.identity=None
         self.modem=-1;self.master=-1;self.slave=-1;self.server=None
     def start(self):
+        if self.real: self.identity=device_identity(self.port, self.allow_pty_for_real_tests)
         self.modem=os.open(self.port,os.O_RDWR|os.O_NOCTTY|os.O_NONBLOCK|os.O_CLOEXEC)
-        fcntl.flock(self.modem,fcntl.LOCK_EX|fcntl.LOCK_NB);tty.setraw(self.modem)
+        try: fcntl.flock(self.modem,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self.modem);self.modem=-1
+            raise RuntimeError('device busy: an existing AT owner still holds it')
+        if self.real:
+            after=device_identity(self.port, self.allow_pty_for_real_tests)
+            if after!=self.identity:
+                os.close(self.modem);self.modem=-1
+                raise RuntimeError('device generation changed while opening')
+        tty.setraw(self.modem)
         self.master,self.slave=os.openpty();tty.setraw(self.slave);os.set_blocking(self.master,False)
         self.server=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);self.server.setblocking(False)
         # Never unlink a pre-existing path, which could belong to another owner.
         self.server.bind(self.sockpath);self.socket_owned=True;os.chmod(self.sockpath,0o600);self.server.listen(MAX_CLIENTS)
         self.sel.register(self.modem,selectors.EVENT_READ,'modem');self.sel.register(self.master,selectors.EVENT_READ,'app');self.sel.register(self.server,selectors.EVENT_READ,'listen')
         if self.ready:self.ready(os.ttyname(self.slave))
+    def identity_ok(self):
+        if not self.real: return True
+        try: current=device_identity(self.port, self.allow_pty_for_real_tests)
+        except ValueError: return False
+        if current!=self.identity:
+            self.fail('device generation changed');return False
+        return True
     def fail(self,reason):
         self.failed=reason;self.modout.clear()
         # Response ambiguity must not produce a simulated OK or a retry/dial.
@@ -149,6 +195,7 @@ class Broker:
             if method=='call.hangup' and (self.clients[c]['pid'],self.clients[c]['start'])!=(self.call_owner_pid,self.call_owner_start):
                 self.reply(c,{'id':ident,'error':'not call owner'});return
             if self.failed or self.ambiguous:self.reply(c,{'id':ident,'error':'serial state unavailable'});return
+            if not self.identity_ok():self.reply(c,{'id':ident,'error':'serial state unavailable'});return
             if self.hangup_confirming and method!='call.status':self.reply(c,{'id':ident,'error':'hangup awaiting idle confirmation'});return
             # CLCC can expose caller numbers. Do not inspect calls while the
             # app may be processing direct SMS continuation lines.
@@ -311,6 +358,7 @@ class Broker:
         if self.active and self.active.method=='owner.cleanup':
             if time.monotonic()>self.cleanup_deadline:self.fail('owner cleanup timeout; cleanup unconfirmed')
             return
+        if not self.identity_ok():return
         if self.call_foreign or self.call_identity_uncertain:
             self.fail('foreign or unbound call; cleanup unconfirmed');return
         if not self.cleanup_pending:
@@ -362,7 +410,9 @@ class Broker:
                 if len(self.appout)>65536 or len(self.modout)>65536:self.fail('output queue overflow');self.closed=True;continue
                 if self.active and self.active.method=='call.dial' and self.active.stage=='dial' and not self.dial_started:
                     tx=self.active
-                    if tx.abandoned or tx.client not in self.clients or tx.send_epoch!=self.call_urc_epoch or self.modbuf or self.sms_continuation:
+                    if not self.identity_ok():
+                        self.fail('dial send boundary unconfirmed')
+                    elif tx.abandoned or tx.client not in self.clients or tx.send_epoch!=self.call_urc_epoch or self.modbuf or self.sms_continuation:
                         self.fail('dial send boundary unconfirmed')
                     else:
                         # Set before nonblocking write: partial/error outcomes
@@ -388,9 +438,24 @@ class Broker:
                 except OSError:pass
         self.modem=-1;self.sel.close()
 
-def main():
-    parser=argparse.ArgumentParser(description='PTY-only offline AT broker test harness; no real modem support')
-    parser.add_argument('--fake-pty',required=True);parser.add_argument('--socket',required=True)
-    parser.add_argument('--authorized-test-number',default=None,help='optional exact one-shot fake-PTY-only number')
-    a=parser.parse_args();b=Broker(a.fake_pty,a.socket,lambda p:print('FAKE_APP_PTY='+p,flush=True),a.authorized_test_number);b.run()
-if __name__=='__main__':main()
+def main(argv=None):
+    argv=sys.argv[1:] if argv is None else argv
+    parser=argparse.ArgumentParser(prog='atbroker.py',description='offline AT broker test harness; real device mode is separate and opt-in')
+    parser.add_argument('--fake-pty');parser.add_argument('--socket',required=True)
+    parser.add_argument('--authorized-test-number',default=None,help='exact one-shot number; required in real mode')
+    parser.add_argument('--real-device',default=None,help='real AT device path (exclusive with --fake-pty)')
+    parser.add_argument('--acknowledge-real-device',action='store_true',help='required to open a real device')
+    parser.add_argument('--test-allow-pty-as-real-device',action='store_true',help=argparse.SUPPRESS)
+    a=parser.parse_args(argv)
+    if bool(a.fake_pty)==bool(a.real_device):parser.error('exactly one of --fake-pty or --real-device is required')
+    if a.real_device and not a.acknowledge_real_device:parser.error('--acknowledge-real-device is required')
+    port=a.real_device or a.fake_pty
+    b=Broker(port,a.socket,lambda p:print('FAKE_APP_PTY='+p,flush=True),a.authorized_test_number,real=bool(a.real_device),allow_pty_for_real_tests=a.test_allow_pty_as_real_device)
+    try:
+        b.run()
+    except (RuntimeError,OSError) as exc:
+        # Never open a real port twice and never pretend an unavailable device
+        # is usable: report plainly and exit non-zero without a traceback.
+        print('device unavailable: %s' % exc,file=sys.stderr);return 3
+    return 0
+if __name__=='__main__':sys.exit(main())

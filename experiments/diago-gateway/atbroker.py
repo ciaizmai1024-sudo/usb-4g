@@ -64,6 +64,7 @@ class Broker:
         self.call_activity_epoch=0
         self.call_owner_pid=None;self.call_owner_start=None;self.call_max=60;self.call_deadline=None;self.cleanup_pending=False
         self.cleanup_deadline=None
+        self.call_foreign=False;self.call_identity_uncertain=False;self.call_index=None
         self.sel=selectors.DefaultSelector();self.clients={};self.queue=deque();self.active=None
         self.appbuf=bytearray();self.modbuf=bytearray();self.appout=bytearray();self.modout=bytearray()
         self.ambiguous=False;self.failed=None;self.closed=False;self.sms_continuation=False;self.app_deadline=None
@@ -143,6 +144,8 @@ class Broker:
                 self.reply(c,{'id':ident,'error':'call cleanup in progress'});return
             if method=='call.hangup' and not self.dial_started:
                 self.reply(c,{'id':ident,'error':'no test call to hang up'});return
+            if method=='call.hangup' and (self.call_foreign or self.call_identity_uncertain):
+                self.reply(c,{'id':ident,'error':'foreign or unbound call state; hangup unconfirmed'});return
             if method=='call.hangup' and (self.clients[c]['pid'],self.clients[c]['start'])!=(self.call_owner_pid,self.call_owner_start):
                 self.reply(c,{'id':ident,'error':'not call owner'});return
             if self.failed or self.ambiguous:self.reply(c,{'id':ident,'error':'serial state unavailable'});return
@@ -217,7 +220,11 @@ class Broker:
                 self.sms_continuation=True;self.appout.extend(wire);continue
             if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CEND:',b'+CCWA:')) or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'):
                 self.call_urc_epoch+=1
-                if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CCWA:')):self.call_activity_epoch+=1
+                if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CCWA:')):
+                    self.call_activity_epoch+=1
+                    if self.dial_started:self.call_foreign=True
+                if self.dial_started and (line.startswith(b'+CEND:') or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE')):
+                    self.call_identity_uncertain=True
                 if self.active and self.active.method=='call.dial' and self.active.stage=='preflight':
                     self.active.stage='preflight_dirty'
             if self.ambiguous:
@@ -249,6 +256,11 @@ class Broker:
                 match=CLCC_CORE.match(line)
                 if not match or int(match.group(1)) not in range(1,256):
                     self.fail('malformed call record');return
+                if self.dial_started and tx.method=='call.status':
+                    idx,direction,state,mode,multi=(int(x) for x in match.groups())
+                    if direction!=0 or state not in (0,2,3) or mode!=0 or multi!=0 or tx.lines or (self.call_index is not None and idx!=self.call_index):
+                        self.call_identity_uncertain=True
+                    elif self.call_index is None:self.call_index=idx
                 tx.lines.append('+CLCC: '+','.join(x.decode('ascii') for x in match.groups()))
             if tx and tx.owner=='app' and tx.command.startswith(b'AT+CMGS=') and line.startswith(b'+CMGS:'):
                 # no safe point until a final arrives; even an arbitrarily late
@@ -273,8 +285,11 @@ class Broker:
                     # other IPC, but it cannot atomically exclude a network
                     # arrival after CLCC. This remains PTY-only simulation.
                     self.dial_used=True;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_activity_epoch;tx.send_epoch=self.call_urc_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
+                if tx.method=='call.status' and self.dial_started and (line!=b'OK' or (not tx.lines and not self.hangup_confirming)):self.call_identity_uncertain=True
                 if tx.method=='call.status' and tx.urc_epoch!=self.call_activity_epoch:
                     self.reply(tx.client,{'id':tx.ident,'error':'call state changed during query'});self.active=None;self.pump();continue
+                if tx.method=='call.status' and self.call_identity_uncertain and not self.hangup_confirming:
+                    self.reply(tx.client,{'id':tx.ident,'error':'call identity unconfirmed'});self.active=None;self.pump();continue
                 if tx.method=='call.hangup' and line==b'OK':self.hangup_confirming=True
                 if tx.method=='call.status' and self.hangup_confirming:
                     # No lease-bound acknowledgement yet. Never present a
@@ -293,11 +308,15 @@ class Broker:
         if self.failed or self.ambiguous:
             if not self.failed:self.fail('owner death or deadline in ambiguous state; cleanup unconfirmed')
             return
+        if self.active and self.active.method=='owner.cleanup':
+            if time.monotonic()>self.cleanup_deadline:self.fail('owner cleanup timeout; cleanup unconfirmed')
+            return
+        if self.call_foreign or self.call_identity_uncertain:
+            self.fail('foreign or unbound call; cleanup unconfirmed');return
         if not self.cleanup_pending:
             self.cleanup_pending=True;self.cleanup_deadline=time.monotonic()+TIMEOUT
         if time.monotonic()>self.cleanup_deadline:
             self.fail('owner cleanup timeout; cleanup unconfirmed');return
-        if self.active and self.active.method=='owner.cleanup':return
         if self.active or self.modout or self.modbuf or self.appbuf or self.sms_continuation:
             # Never interrupt an in-flight or partial command/URC. Its timeout
             # or CMGS ambiguity can make cleanup unconfirmed instead.

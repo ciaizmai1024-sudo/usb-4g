@@ -21,11 +21,13 @@ import (
 // lanDigest is an isolated prototype, not permission to expose SIP. Digest MD5
 // authenticates but does not encrypt signalling or audio. SIP transaction
 // retransmissions must be handled by the transaction layer before middleware.
+type digestReplayKey struct{ nonce, user, cnonce string }
+
 type lanDigest struct {
 	user, password, realm string
 	key                   [32]byte
 	mu                    sync.Mutex
-	seen                  map[string]nonceUse
+	seen                  map[digestReplayKey]nonceUse
 	now                   func() time.Time
 }
 type nonceUse struct {
@@ -37,7 +39,7 @@ func newLANDigest(user, password, realm string) (*lanDigest, error) {
 	if len(user) < 1 || len(user) > 64 || len(password) < 20 || len(password) > 256 || len(realm) < 1 || len(realm) > 64 || strings.ContainsAny(user+realm, "\r\n\x00\"\\") || strings.ContainsAny(password, "\r\n\x00") {
 		return nil, errors.New("invalid digest configuration")
 	}
-	a := &lanDigest{user: user, password: password, realm: realm, seen: make(map[string]nonceUse), now: time.Now}
+	a := &lanDigest{user: user, password: password, realm: realm, seen: make(map[digestReplayKey]nonceUse), now: time.Now}
 	if _, e := rand.Read(a.key[:]); e != nil {
 		return nil, e
 	}
@@ -71,7 +73,7 @@ func (a *lanDigest) verify(req *sip.Request, ip net.IP) bool {
 	if e != nil {
 		return false
 	}
-	if c.Username != a.user || c.Realm != a.realm || c.URI != req.Recipient.String() || (!strings.EqualFold(c.Algorithm, "MD5") && c.Algorithm != "") || c.QOP != "auth" || c.Nc < 1 || c.Cnonce == "" || len(c.Cnonce) > 128 || len(c.Nonce) > 128 || len(c.URI) > 2048 {
+	if c.Username != a.user || c.Realm != a.realm || c.URI != req.Recipient.String() || (!strings.EqualFold(c.Algorithm, "MD5") && c.Algorithm != "") || c.QOP != "auth" || c.Userhash || c.Nc < 1 || c.Cnonce == "" || len(c.Cnonce) > 128 || len(c.Nonce) > 128 || len(c.URI) > 2048 {
 		return false
 	}
 	parts := strings.Split(c.Nonce, ".")
@@ -83,7 +85,7 @@ func (a *lanDigest) verify(req *sip.Request, ip net.IP) bool {
 	}
 	ts, e := strconv.ParseInt(parts[0], 10, 64)
 	now := a.now().Unix()
-	if e != nil || ts > now || now-ts > 120 {
+	if e != nil || ts < 0 || now < 0 || ts > now || now-ts > 120 {
 		return false
 	}
 	if !hmac.Equal([]byte(parts[2]), []byte(a.mac(parts[0]+"."+parts[1], ip))) {
@@ -94,11 +96,17 @@ func (a *lanDigest) verify(req *sip.Request, ip net.IP) bool {
 	if e != nil || subtle.ConstantTimeCompare([]byte(want.Response), []byte(c.Response)) != 1 {
 		return false
 	}
-	key := c.Nonce + "|" + c.Username + "|" + c.Cnonce
+	key := digestReplayKey{nonce: c.Nonce, user: c.Username, cnonce: c.Cnonce}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// Recheck after acquiring the replay lock: a delayed verifier must not
+	// accept an expired nonce or reinsert an entry already pruned by another.
+	lockedNow := a.now().Unix()
+	if lockedNow < 0 || ts > lockedNow || lockedNow-ts > 120 {
+		return false
+	}
 	for k, v := range a.seen {
-		if v.expires < now {
+		if v.expires < lockedNow {
 			delete(a.seen, k)
 		}
 	}

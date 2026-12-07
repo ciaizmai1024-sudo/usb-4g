@@ -62,6 +62,41 @@ func TestLANDigestValidationAndReplay(t *testing.T) {
 		t.Fatal("expired nonce")
 	}
 }
+func TestLANDigestRechecksExpiryAfterReplayLock(t *testing.T) {
+	a, e := newLANDigest("user", "12345678901234567890", "realm")
+	if e != nil {
+		t.Fatal(e)
+	}
+	base := time.Unix(1800000000, 0)
+	var calls atomic.Int32
+	a.now = func() time.Time {
+		if calls.Add(1) <= 2 {
+			return base
+		}
+		return base.Add(121 * time.Second)
+	}
+	ip := net.ParseIP("127.0.0.1")
+	chal, e := a.challenge(ip)
+	if e != nil {
+		t.Fatal(e)
+	}
+	req := sip.NewRequest(sip.INVITE, sip.Uri{User: "10010", Host: "127.0.0.1"})
+	c, e := digest.Digest(&chal, digest.Options{Method: "INVITE", URI: req.Recipient.String(), Username: "user", Password: "12345678901234567890", Cnonce: "nonce", Count: 1})
+	if e != nil {
+		t.Fatal(e)
+	}
+	req.AppendHeader(sip.NewHeader("Authorization", c.String()))
+	if a.verify(req, ip) {
+		t.Fatal("expired during verification accepted")
+	}
+}
+func TestLANDigestReplayKeysAreUnambiguous(t *testing.T) {
+	a := digestReplayKey{nonce: "nonce", user: "u|v", cnonce: "w"}
+	b := digestReplayKey{nonce: "nonce", user: "u", cnonce: "v|w"}
+	if a == b {
+		t.Fatal("replay keys collide")
+	}
+}
 func TestLANDigestConcurrentReplay(t *testing.T) {
 	a, e := newLANDigest("user", "12345678901234567890", "realm")
 	if e != nil {

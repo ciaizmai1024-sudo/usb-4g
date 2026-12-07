@@ -63,7 +63,7 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(json.loads(self.client.recv(4096))['error'],'query not allowed')
         self.assertEqual(self.read(self.master,b'\r',.1),b'')
     def test_at_query_allowlist_refuses_writes_and_identifiers(self):
-        for bad in ('AT+CGSN','AT+CIMI','AT+MCCID','AT*REGRW=w,802B06A8','AT*REGRW=e,802B06A8','AT*REGRW=R,802B06A8','AT*REGRW=r,802B06A8,1','AT*REGRW','AT+CMGD=1','AT+CSQ;+COPS?','AT+CGMR=1','ATD10010;','at+cgsn','AT+CSQ X','AT+CGMR extra'):
+        for bad in ('AT*REGRW=r,00000000','AT*REGRW=r,802B06A9','AT+CGSN','AT+CIMI','AT+MCCID','AT*REGRW=w,802B06A8','AT*REGRW=e,802B06A8','AT*REGRW=R,802B06A8','AT*REGRW=r,802B06A8,1','AT*REGRW','AT+CMGD=1','AT+CSQ;+COPS?','AT+CGMR=1','ATD10010;','at+cgsn','AT+CSQ X','AT+CGMR extra'):
             self.client.sendall(json.dumps({'id':11,'method':'at.query','command':bad}).encode()+b'\n')
             answer=json.loads(self.client.recv(4096))
             self.assertEqual(answer['error'],'query not allowed',bad)
@@ -482,24 +482,18 @@ class SocketHandoffTest(unittest.TestCase):
         tty.setraw(slave)
         return atbroker.Broker(os.ttyname(slave), path, None, authorized_number='10010'), master, slave
 
-    def test_stale_socket_is_replaced(self):
+    def test_stale_socket_is_not_removed(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         path = tmp.name + '/broker.sock'
         stale = socket.socket(socket.AF_UNIX)
         stale.bind(path)
-        stale.close()  # the file remains with no listener behind it
+        stale.close()
         b, master, slave = self.broker_on(path)
         try:
-            b.start()
-        except Exception as exc:  # noqa: BLE001 - the point of the test
-            b.close(); os.close(master); os.close(slave)
-            self.fail('stale socket blocked startup: %s' % exc)
-        probe = socket.socket(socket.AF_UNIX); probe.settimeout(2)
-        try:
-            probe.connect(path)
+            with self.assertRaises(OSError): b.start()
         finally:
-            probe.close()
             b.close(); os.close(master); os.close(slave)
+        self.assertTrue(os.path.exists(path))
 
     def test_live_listener_is_not_stolen(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
@@ -508,11 +502,11 @@ class SocketHandoffTest(unittest.TestCase):
         live.bind(path); live.listen(1)
         b, master, slave = self.broker_on(path)
         try:
-            with self.assertRaises(RuntimeError) as caught:
+            with self.assertRaises(OSError):
                 b.start()
         finally:
             b.close(); os.close(master); os.close(slave)
-        self.assertIn('already listening', str(caught.exception))
+        self.assertTrue(os.path.exists(path))
         live.close()
 
     def test_signal_stop_unlinks_socket(self):
@@ -535,6 +529,68 @@ class SocketHandoffTest(unittest.TestCase):
         wrapper.send_signal(signal.SIGTERM)
         self.assertEqual(wrapper.wait(10), 0, 'broker did not exit cleanly on SIGTERM')
         self.assertFalse(os.path.exists(path), 'stale socket left behind')
+
+
+class RealCallShapeTest(BrokerTest):
+    """Replays what the deployed firmware does: ATD is answered with OK, then the
+    same +CLCC record is re-indicated while a query is running. Duplicates of
+    the same index and party must not strand the call; a different party in the
+    same index must."""
+
+    def dial(self):
+        self.request(1, 'call.dial', number='10010')
+        self.assertEqual(self.read(self.master, b'\r'), b'AT+CLCC\r')
+        os.write(self.master, b'\r\nOK\r\n')
+        self.assertEqual(self.read(self.master, b'\r'), b'ATD10010;\r')
+        os.write(self.master, b'\r\nOK\r\n')
+        reply = json.loads(self.client.recv(4096))
+        self.assertIn('lease', reply['result'])
+        return reply['result']['lease']
+
+    def test_repeated_indication_of_the_same_call_is_accepted(self):
+        self.dial()
+        self.request(2, 'call.status')
+        self.assertEqual(self.read(self.master, b'\r'), b'AT+CLCC\r')
+        os.write(self.master, b'\r\n+CLCC: 1,0,2,0,0,"10010",129,"",0,0\r\n')
+        os.write(self.master, b'\r\n+CLCC: 1,0,2,0,0,"10010",129,"",0,0\r\n')
+        os.write(self.master, b'\r\n+CLCC: 1,0,0,0,0,"10010",129,"",0,0\r\n')
+        os.write(self.master, b'\r\nOK\r\n')
+        reply = json.loads(self.client.recv(4096))
+        self.assertEqual(reply['result']['calls'], ['+CLCC: 1,0,0,0,0'])
+        self.request(3, 'call.hangup')
+        self.assertEqual(self.read(self.master, b'\r'), b'AT+CHUP\r', 'lease-bound hangup was refused')
+        os.write(self.master, b'\r\nNO CARRIER\r\n\r\nOK\r\n')
+        self.client.recv(4096)
+        self.request(4, 'call.status')
+        self.assertEqual(self.read(self.master, b'\r'), b'AT+CLCC\r')
+        os.write(self.master, b'\r\nOK\r\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['result']['calls'], [])
+        self.assertIsNone(self.b.call_lease, 'lease must be released on verified idle')
+
+    def test_same_index_for_another_number_is_uncertain(self):
+        self.dial()
+        self.request(2, 'call.status')
+        self.assertEqual(self.read(self.master, b'\r'), b'AT+CLCC\r')
+        os.write(self.master, b'\r\n+CLCC: 1,0,0,0,0,"10010",129,"",0,0\r\n')
+        os.write(self.master, b'\r\n+CLCC: 1,0,0,0,0,"13900000000",145,"",0,0\r\n')
+        os.write(self.master, b'\r\nOK\r\n')
+        self.assertIn('error', json.loads(self.client.recv(4096)))
+        self.request(3, 'call.hangup')
+        self.assertIn('error', json.loads(self.client.recv(4096)))
+        self.assertEqual(self.read(self.master, b'\r', .3), b'', 'blind AT+CHUP after index reuse')
+
+    def test_different_index_is_still_uncertain_and_not_hung_up_blindly(self):
+        self.dial()
+        self.request(2, 'call.status')
+        self.assertEqual(self.read(self.master, b'\r'), b'AT+CLCC\r')
+        os.write(self.master, b'\r\n+CLCC: 1,0,0,0,0,"10010",129,"",0,0\r\n')
+        os.write(self.master, b'\r\n+CLCC: 2,1,0,0,0,"13900000000",145,"",0,0\r\n')
+        os.write(self.master, b'\r\nOK\r\n')
+        json.loads(self.client.recv(4096))
+        self.request(3, 'call.hangup')
+        reply = json.loads(self.client.recv(4096))
+        self.assertIn('error', reply)
+        self.assertEqual(self.read(self.master, b'\r', .3), b'', 'a blind AT+CHUP was issued after identity loss')
 
 
 if __name__=='__main__':unittest.main()

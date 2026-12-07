@@ -43,6 +43,19 @@ func (p *oneShotPolicy) consume(n string) error {
 	return nil
 }
 
+// rearm re-opens the one-shot authorization between retry attempts. It never
+// changes the destination, and only RunRetry (which has proven the previous
+// attempt never connected) may call it.
+func (p *oneShotPolicy) rearm() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.used {
+		return errors.New("authorization was not consumed")
+	}
+	p.used = false
+	return nil
+}
+
 type OutboundCoordinator struct {
 	machine        *CallMachine
 	policy         *oneShotPolicy
@@ -50,6 +63,17 @@ type OutboundCoordinator struct {
 	max            time.Duration
 	runMu          sync.Mutex
 	cleanupTimeout time.Duration
+
+	// OnAttempt, when set, is called before each cellular dial attempt while the
+	// line lock is held. The gateway uses it to refresh SIP 180 Ringing so a
+	// softphone keeps waiting across retries. It must not block.
+	OnAttempt func(attempt int)
+
+	// Per-attempt evidence, valid only while runMu is held. RunRetry uses it to
+	// decide whether another attempt is safe.
+	attemptDial   bool
+	attemptActive bool
+	attemptCount  int
 }
 
 func NewOutboundCoordinator(number string, max time.Duration, cell CellController) (*OutboundCoordinator, error) {
@@ -77,6 +101,12 @@ func (c *OutboundCoordinator) Run(ctx context.Context, number string, media func
 		return errors.New("line busy")
 	}
 	defer c.runMu.Unlock()
+	c.attemptDial = false
+	c.attemptActive = false
+	c.attemptCount++
+	if c.OnAttempt != nil {
+		c.OnAttempt(c.attemptCount)
+	}
 	token, err := c.machine.Begin(false, time.Now(), c.max)
 	if err != nil {
 		return err
@@ -120,6 +150,7 @@ func (c *OutboundCoordinator) Run(ctx context.Context, number string, media func
 		return err
 	}
 	dialAttempted = true
+	c.attemptDial = true
 	if err = c.cell.Dial(run, number); err != nil {
 		return fmt.Errorf("dial unconfirmed: %w", err)
 	}
@@ -132,5 +163,55 @@ func (c *OutboundCoordinator) Run(ctx context.Context, number string, media func
 	if err = c.machine.Transition(token, CallActive); err != nil {
 		return err
 	}
+	c.attemptActive = true
 	return media(run)
+}
+
+// RunRetry repeats the call while every attempt ends before the cellular side
+// is confirmed active: unanswered, busy or a network rejection. It never
+// redials when an outcome is uncertain (a live call may exist), when the
+// attempt never reached the dial, or after a call that was answered. The
+// destination stays the single authorized number and each attempt keeps its own
+// bounded duration; ctx bounds the whole sequence.
+func (c *OutboundCoordinator) RunRetry(ctx context.Context, number string, attempts int, gap time.Duration, media func(context.Context) error) error {
+	// A dial error or timeout does not prove non-answer or release. The broker
+	// also permits only one dial. Disable redial until a generation-bound,
+	// explicitly verified release and a typed unanswered result exist.
+	if attempts != 1 {
+		return errors.New("automatic redial disabled: call release is not verified")
+	}
+	if gap < 0 {
+		gap = 0
+	}
+	var last error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			select {
+			case <-time.After(gap):
+			case <-ctx.Done():
+				return errors.Join(last, ctx.Err())
+			}
+			if err := c.policy.rearm(); err != nil {
+				return errors.Join(last, err)
+			}
+		}
+		c.attemptDial = false
+		c.attemptActive = false
+		err := c.Run(ctx, number, media)
+		if err == nil {
+			return nil
+		}
+		last = err
+		if errors.Is(err, ErrBrokerOutcomeUncertain) || !c.attemptDial || c.attemptActive || ctx.Err() != nil {
+			return err
+		}
+	}
+	return last
+}
+
+// Attempts reports how many call attempts the last RunRetry made.
+func (c *OutboundCoordinator) Attempts() int {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	return c.attemptCount
 }

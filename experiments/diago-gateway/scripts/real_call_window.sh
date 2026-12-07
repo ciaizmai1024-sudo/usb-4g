@@ -25,12 +25,14 @@ PYTHON=${PYTHON:-python3}
 GO=${GO:-/root/ml307a-volte-lab/tools/go/bin/go}
 
 mode=${1:-check}
-number="" minutes=2 understand=0 confirm=0
+number="" minutes=2 understand=0 confirm=0 run_cmd=""
 shift || true
 while [ $# -gt 0 ]; do
   case $1 in
     --number) number=${2:?}; shift 2 ;;
     --minutes) minutes=${2:?}; shift 2 ;;
+    --config) GATEWAY_CONFIG=${2:?}; shift 2 ;;
+    --run) echo "--run is disabled: unattended handoff and client execution are not verified" >&2; exit 2 ;;
     --i-understand-usb-loss) understand=1; shift ;;
     --confirm-handoff) confirm=1; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
@@ -38,7 +40,7 @@ while [ $# -gt 0 ]; do
 done
 case $mode in check|apply) ;; *) echo "mode must be check or apply" >&2; exit 2 ;; esac
 case $minutes in (*[!0-9]*|'') echo "--minutes must be a positive integer" >&2; exit 2 ;; esac
-[ "$minutes" -ge 1 ] && [ "$minutes" -le 10 ] || { echo "--minutes must be 1..10" >&2; exit 2; }
+[ "$minutes" -ge 1 ] && [ "$minutes" -le 20 ] || { echo "--minutes must be 1..20" >&2; exit 2; }
 
 fail() { echo "BLOCK: $*" >&2; blockers=$((blockers+1)); }
 note() { echo "  $*"; }
@@ -46,19 +48,20 @@ blockers=0
 sleeper=""
 
 # wait_window keeps the window open interactively (ENTER closes early) or, when
-# stdin is not a terminal, for the full duration while staying interruptible by
-# SIGINT/SIGTERM so the restore trap still runs.
+# stdin is not a terminal, in short sleep steps: bash only runs a pending trap
+# once the current foreground command finishes, so one long sleep would ignore
+# SIGINT for the whole window.
 wait_window() {
-  local secs=$1
+  local secs=$1 step=5
   if [ -t 0 ]; then
     read -r -t "$secs" _ || true
     return
   fi
   echo "  non-interactive window: it closes by itself after ${secs}s; send SIGINT to close early"
-  sleep "$secs" & sleeper=$!
-  wait "$sleeper" || true
-  kill "$sleeper" 2>/dev/null || true
-  sleeper=""
+  while [ "$secs" -gt 0 ]; do
+    sleep "$step" || return
+    secs=$((secs-step))
+  done
 }
 
 require_root() { [ "$(id -u)" -eq 0 ] || fail "root is required to stop and start the SMS services"; }
@@ -148,6 +151,8 @@ check() {
 }
 
 apply() {
+  # A previous real call outlived a failed SIP request and needed manual
+  # hangup. Keep this manual: an operator watches the window and the line.
   require_root
   [ -n "$number" ] || { echo "--number is required for apply" >&2; exit 2; }
   [ "$understand" -eq 1 ] || { echo "--i-understand-usb-loss is required: a USB drop can leave hangup and audio restoration unconfirmed" >&2; exit 2; }
@@ -162,7 +167,6 @@ apply() {
   restore() {
     rc=$?
     echo "restoring SMS services"
-    [ -n "${sleeper:-}" ] && kill "$sleeper" 2>/dev/null || true
     [ -n "${gateway_pid:-}" ] && kill -INT "$gateway_pid" 2>/dev/null || true
     [ -n "${broker_pid:-}" ] && kill -TERM "$broker_pid" 2>/dev/null || true
     sleep 2
@@ -189,6 +193,20 @@ apply() {
   echo "starting gateway (real-modem mode, one call to $number)"
   "$binary" -config "$GATEWAY_CONFIG" -mode real-modem -allow-real-dial -oneshot-number "$number" &
   gateway_pid=$!
+  if [ -n "$run_cmd" ]; then
+    # A driven window (for example the wake-call script) runs its own client
+    # instead of waiting, then the trap restores the services.
+    port=$("$PYTHON" -c 'import json,sys;print(json.load(open(sys.argv[1]))["sip"]["port"])' "$GATEWAY_CONFIG")
+    for _ in $(seq 1 30); do
+      ss -lun 2>/dev/null | grep -q ":$port" && break
+      sleep .5
+    done
+    ss -lun 2>/dev/null | grep -q ":$port" || { echo "gateway never listened on $port" >&2; exit 1; }
+    echo "window open; running the requested client"
+    echo "automated client execution disabled" >&2
+    exit 1
+    exit 0
+  fi
   echo "window open for $minutes minutes; place the call from the LAN softphone."
   wait_window "$((minutes * 60))"
 }

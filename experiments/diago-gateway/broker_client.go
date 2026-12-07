@@ -107,14 +107,28 @@ func (b *BrokerClient) request(ctx context.Context, method, number string) (brok
 
 // queryPattern mirrors the broker-side read-only allowlist. AT*REGRW keeps its
 // case-sensitive operation letter, so the client must not upper-case commands.
-var queryPattern = regexp.MustCompile(`^(?:AT\+(?:CGMR|CSQ|COPS\?|CREG\?|CEREG\?|CGATT\?|CGDCONT\?)|AT\*REGRW=r,[0-9A-Fa-f]{8})$`)
+var queryPattern = regexp.MustCompile(`^AT\+(?:CGMR|CSQ|COPS\?|CREG\?|CEREG\?|CGATT\?|CGDCONT\?)$`)
+
+var verifiedRAMAddresses = map[string]bool{
+	"802B06A8": true, "802EE5B4": true, "802EE5B8": true, "802EE5BC": true,
+	"802B06AC": true, "802B06B0": true, "8030F2B8": true, "8030EA0C": true,
+	"8030F2D4": true, "802B0EFC": true, "802B0F04": true, "802B111C": true, "802B1124": true,
+}
+
+func queryAllowed(command string) bool {
+	if queryPattern.MatchString(command) {
+		return true
+	}
+	const prefix = "AT*REGRW=r,"
+	return strings.HasPrefix(command, prefix) && len(command) == len(prefix)+8 && verifiedRAMAddresses[strings.ToUpper(command[len(prefix):])]
+}
 
 // Query performs a bounded read-only AT round trip through the broker. It is
 // deliberately not marked uncertain on transport failure: the modem state does
 // not change, so the caller may retry or fail closed. Replies are upper-case
 // ASCII lines already bounded by the broker.
 func (b *BrokerClient) Query(ctx context.Context, command string) ([]string, error) {
-	if !queryPattern.MatchString(command) {
+	if !queryAllowed(command) {
 		return nil, errors.New("query not permitted by client policy")
 	}
 	res, err := b.requestWith(ctx, "at.query", "", command, "")

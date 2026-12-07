@@ -30,6 +30,7 @@ func main() {
 	passwordFile := flag.String("password-file", "", "digest password file, mode 0600")
 	to := flag.String("to", "", "called user (no default: dialing is never implicit)")
 	seconds := flag.Int("seconds", 20, "how long to stay off-hook after the call is answered")
+	wait := flag.Int("wait-seconds", 120, "how long to wait for the gateway to answer, including its retries")
 	record := flag.String("record", "", "write the received encoded audio here")
 	flag.Parse()
 
@@ -68,7 +69,12 @@ func main() {
 		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: *bind}),
 		diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{media.CodecAudioUlaw}}))
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*seconds+45)*time.Second)
+	// The gateway may re-dial an unanswered number several times before it
+	// answers this SIP dialog, so the wait is configured separately.
+	if *wait < *seconds {
+		*wait = *seconds
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*wait+45)*time.Second)
 	defer cancel()
 
 	start := time.Now()

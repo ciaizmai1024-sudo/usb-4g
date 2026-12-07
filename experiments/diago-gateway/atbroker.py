@@ -15,6 +15,7 @@ SMS application protocol and has no production cutover story yet.
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -59,9 +60,13 @@ ALWAYS_BLOCKED=(b'CMGD',b'CMGW',b'CMSS',b'CNMA',b'CFUN',b'CEMODE',b'REGRW')
 # owning the port. Writes, subscriber identifiers and unbounded reads are
 # excluded on purpose; AT*REGRW is accepted only in its read form.
 READONLY_AT=re.compile(rb'^(?:AT\+CGMR|AT\+CSQ|AT\+COPS\?|AT\+CREG\?|AT\+CEREG\?|AT\+CGATT\?|AT\+CGDCONT\?)$')
-# AT*REGRW is case sensitive: r/w/e select read, write or ease. Only the exact
-# read form with a fixed 8-hex-digit address is accepted, never as a prefix.
-READONLY_RAM_READ=re.compile(rb'^AT\*REGRW=r,[0-9A-Fa-f]{8}$')
+# Only the fixed identity addresses used by the pinned voice verifier are
+# admitted. The operation letter is case-sensitive; no arbitrary RAM probing.
+VERIFIED_RAM_READ_ADDRESSES=frozenset((b'802B06A8',b'802EE5B4',b'802EE5B8',b'802EE5BC',b'802B06AC',b'802B06B0',b'8030F2B8',b'8030EA0C',b'8030F2D4',b'802B0EFC',b'802B0F04',b'802B111C',b'802B1124'))
+READONLY_RAM_READ=re.compile(rb'^AT\*REGRW=r,([0-9A-Fa-f]{8})$')
+def verified_ram_read(raw):
+    match=READONLY_RAM_READ.fullmatch(raw)
+    return match is not None and match.group(1).upper() in VERIFIED_RAM_READ_ADDRESSES
 # Compat mode mirrors the deployed bridge more closely but keeps a small set of
 # radio/SIM-altering writes blocked until each is individually reviewed.
 COMPAT_BLOCKED=(b'CMGD',b'CFUN',b'CEMODE',b'REGRW')
@@ -99,6 +104,7 @@ class Transaction:
     urc_epoch: int=0
     send_epoch: int=0
     trailing_boundary: bool=False
+    clcc: dict=None
 
 def device_identity(path, allow_pty=False):
     """Stable identity for an AT device path: resolved char device plus, when
@@ -169,26 +175,9 @@ class Broker:
         self.sel.register(self.modem,selectors.EVENT_READ,'modem');self.sel.register(self.master,selectors.EVENT_READ,'app');self.sel.register(self.server,selectors.EVENT_READ,'listen')
         if self.ready:self.ready(os.ttyname(self.slave))
     def bind_socket(self):
-        # A previous run killed by a signal can leave the socket file behind.
-        # Only a path that refuses connections (no listener) may be replaced;
-        # a live listener means another broker owns the socket. Either way the
-        # AT port flock remains the real single-owner guarantee.
-        try:
-            self.server.bind(self.sockpath);self.socket_owned=True
-        except OSError as exc:
-            if exc.errno!=errno.EADDRINUSE:raise
-            probe=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);probe.settimeout(1.0)
-            try:
-                probe.connect(self.sockpath)
-            except OSError as probe_exc:
-                probe.close()
-                if probe_exc.errno!=errno.ECONNREFUSED:
-                    raise RuntimeError('socket path %s is unusable: %s'%(self.sockpath,probe_exc)) from None
-                os.unlink(self.sockpath)
-                self.server.bind(self.sockpath);self.socket_owned=True
-            else:
-                probe.close()
-                raise RuntimeError('another broker is already listening on %s'%self.sockpath)
+        # A refused connection does not prove ownership or absence of a racing
+        # listener. Never unlink an existing path; an operator must investigate.
+        self.server.bind(self.sockpath);self.socket_owned=True
         os.chmod(self.sockpath,0o600);self.server.listen(MAX_CLIENTS)
     def identity_ok(self):
         if not self.real: return True
@@ -256,7 +245,7 @@ class Broker:
                 query=obj.get('command')
                 raw=query.strip().encode('ascii','ignore') if isinstance(query,str) else b''
                 if 'number' in obj or not isinstance(query,str) or len(query)>64 or not (
-                        READONLY_AT.fullmatch(raw.upper()) or READONLY_RAM_READ.fullmatch(raw)):
+                        READONLY_AT.fullmatch(raw.upper()) or verified_ram_read(raw)):
                     self.reply(c,{'id':ident,'error':'query not allowed'});return
                 # Validate the case-sensitive form exactly, then transmit as
                 # sent: AT*REGRW is case sensitive in its operation letter.
@@ -409,18 +398,35 @@ class Broker:
                 # through IPC or use its following line as a command final.
                 self.appout.extend(wire);self.fail('unclassified modem response');return
             if tx and (tx.owner=='ipc' or tx.method=='owner.cleanup') and line.startswith(b'+CLCC:'):
-                if len(tx.lines)>=16:self.fail('too many call records');return
                 # IPC consumers only need call index/state/type. Extract only
                 # numeric fields; never echo optional or malformed identifiers.
                 match=CLCC_CORE.match(line)
                 if not match or int(match.group(1)) not in range(1,256):
                     self.fail('malformed call record');return
+                if tx.clcc is None:tx.clcc={}
+                if len(tx.clcc)>=16:self.fail('too many call records');return
+                idx,direction,state,mode,multi=(int(x) for x in match.groups())
+                # The quoted number and everything after it identify whichever
+                # subscriber occupies this call index. Hash them, so an index
+                # reused by someone else is detected without exposing the number.
+                quote=bytes(raw).find(b'"')
+                tag=hashlib.sha256(bytes(raw)[quote:] if quote>=0 else b'').digest()[:8]
+                prior=tx.clcc.get(idx)
+                bad=prior is not None and prior[4]!=tag
                 if self.dial_started and tx.method=='call.status':
-                    idx,direction,state,mode,multi=(int(x) for x in match.groups())
-                    if direction!=0 or state not in (0,2,3) or mode!=0 or multi!=0 or tx.lines or (self.call_index is not None and idx!=self.call_index):
-                        self.call_identity_uncertain=True
-                    elif self.call_index is None:self.call_index=idx
-                tx.lines.append('+CLCC: '+','.join(x.decode('ascii') for x in match.groups()))
+                    # Only a mobile-originated call can be ours, and the only
+                    # legitimate change for one index during a single query is
+                    # our outgoing call becoming active or held.
+                    if direction!=0 or state not in (0,2,3) or mode!=0 or multi!=0:
+                        bad=True
+                    elif prior is None:
+                        if tx.clcc or (self.call_index is not None and idx != self.call_index):bad=True
+                        else:self.call_index=idx
+                    elif (prior[1],state) not in ((0,0),(2,2),(2,0),(3,3)):
+                        bad=True
+                if bad:self.call_identity_uncertain=True
+                else:tx.clcc[idx]=(direction,state,mode,multi,tag)
+                tx.lines=['+CLCC: %d,%d,%d,%d,%d'%(i,rec[0],rec[1],rec[2],rec[3]) for i,rec in sorted(tx.clcc.items())]
             if tx and tx.owner=='app' and tx.command.startswith(b'AT+CMGS=') and line.startswith(b'+CMGS:'):
                 # no safe point until a final arrives; even an arbitrarily late
                 # OK must not be misattributed to a following transaction.
@@ -544,7 +550,8 @@ class Broker:
                                 state=self.clients[obj];n=obj.send(state['out']);del state['out'][:n]
                                 if not state['out']:
                                     self.sel.modify(obj,selectors.EVENT_READ,'client')
-                                    # Delivery, not generation, closes a lease.
+                                    # Only kernel acceptance is known here, not
+                                    # client receipt; this is not a safe retry proof.
                                     if state['releases'] and obj in self.clients:
                                         self.apply_release(state['releases']);state['releases']=[]
                         elif kind in ('app','modem'):

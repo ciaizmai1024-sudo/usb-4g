@@ -33,6 +33,10 @@ type SIPConfig struct {
 type CallConfig struct {
 	AuthorizedNumber   string `json:"authorized_number"`
 	MaxDurationSeconds int    `json:"max_duration_seconds"`
+	// MaxAttempts re-dials the same authorized destination while every attempt
+	// ends unanswered. It is never applied to an uncertain outcome.
+	MaxAttempts     int `json:"max_attempts"`
+	RetryGapSeconds int `json:"retry_gap_seconds"`
 }
 type BrokerConfig struct {
 	Socket    string `json:"socket"`
@@ -86,6 +90,26 @@ func (c *Config) validate() error {
 	}
 	if c.Call.MaxDurationSeconds < 15 || c.Call.MaxDurationSeconds > 120 {
 		return errors.New("call.max_duration_seconds must be between 15 and 120")
+	}
+	if c.Call.MaxAttempts == 0 {
+		c.Call.MaxAttempts = 1
+	}
+	if c.Call.RetryGapSeconds == 0 {
+		c.Call.RetryGapSeconds = 20
+	}
+	// The broker enforces a single dial per process. More importantly, a
+	// timeout is not evidence that the prior call was unanswered and released.
+	// Never enable the experimental retry path against any modem.
+	if c.Call.MaxAttempts != 1 {
+		return errors.New("automatic redial is disabled: prior call release cannot yet be verified")
+	}
+	if c.Call.RetryGapSeconds < 5 || c.Call.RetryGapSeconds > 120 {
+		return errors.New("call.retry_gap_seconds must be between 5 and 120")
+	}
+	// A SIP dialog is held for the whole retry sequence, so keep the total
+	// bounded even when both knobs are at their maximum.
+	if c.Call.MaxAttempts*(c.Call.MaxDurationSeconds+c.Call.RetryGapSeconds) > 1800 {
+		return errors.New("call sequence is too long: max_attempts times (max_duration_seconds plus retry_gap_seconds) must stay under 1800s")
 	}
 	if c.Call.AuthorizedNumber != "" && !numberPattern.MatchString(c.Call.AuthorizedNumber) {
 		return errors.New("call.authorized_number is invalid")

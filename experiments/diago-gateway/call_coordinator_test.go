@@ -156,3 +156,69 @@ func TestCoordinatorConcurrentCallDenied(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+// pickupController answers on the attempt after failFirst unanswered tries.
+type pickupController struct {
+	fakeController
+	failFirst int
+	seen      int
+}
+
+func (p *pickupController) WaitActive(context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.seen++
+	if p.seen <= p.failFirst {
+		return errors.New("no answer")
+	}
+	return nil
+}
+
+func mediaOK(context.Context) error { return nil }
+
+func TestCoordinatorRejectsMultipleAttemptsBeforeDial(t *testing.T) {
+	f := &pickupController{failFirst: 2}
+	c, err := NewOutboundCoordinator("13800000000", 20*time.Second, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.RunRetry(context.Background(), "13800000000", 5, time.Millisecond, mediaOK); err == nil {
+		t.Fatal("unsafe redial accepted")
+	}
+	if f.dials != 0 || f.hangs != 0 {
+		t.Fatalf("rejected policy caused side effects: dials=%d hangs=%d", f.dials, f.hangs)
+	}
+}
+
+func TestCoordinatorNeverRedialsAfterUncertainOrMissingDial(t *testing.T) {
+	uncertain := &pickupController{}
+	uncertain.dialErr = ErrBrokerOutcomeUncertain
+	c, _ := NewOutboundCoordinator("13800000000", 20*time.Second, uncertain)
+	if err := c.RunRetry(context.Background(), "13800000000", 1, time.Millisecond, mediaOK); err == nil {
+		t.Fatal("uncertain dial must be reported")
+	}
+	if uncertain.dials != 1 {
+		t.Fatalf("redialed after an uncertain outcome: dials=%d", uncertain.dials)
+	}
+
+	notIdle := &pickupController{}
+	notIdle.idleErr = errors.New("line in use")
+	c2, _ := NewOutboundCoordinator("13800000000", 20*time.Second, notIdle)
+	if err := c2.RunRetry(context.Background(), "13800000000", 1, time.Millisecond, mediaOK); err == nil {
+		t.Fatal("idle failure must be reported")
+	}
+	if notIdle.dials != 0 {
+		t.Fatalf("dialed without a confirmed idle line: dials=%d", notIdle.dials)
+	}
+}
+
+func TestCoordinatorRetryDeniesOtherDestinations(t *testing.T) {
+	f := &pickupController{failFirst: 99}
+	c, _ := NewOutboundCoordinator("13800000000", 20*time.Second, f)
+	if err := c.RunRetry(context.Background(), "13900000000", 1, time.Millisecond, mediaOK); err == nil {
+		t.Fatal("wrong destination accepted")
+	}
+	if f.dials != 0 {
+		t.Fatalf("dialed a number that was never authorized: %d", f.dials)
+	}
+}

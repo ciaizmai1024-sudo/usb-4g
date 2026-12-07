@@ -54,6 +54,9 @@ func TestLoadConfigValidAndDefaults(t *testing.T) {
 	if cfg.Call.AuthorizedNumber != "10010" {
 		t.Fatal(cfg.Call.AuthorizedNumber)
 	}
+	if cfg.Call.MaxAttempts != 1 || cfg.Call.RetryGapSeconds != 20 {
+		t.Fatalf("call retry defaults not applied: %+v", cfg.Call)
+	}
 }
 
 func TestLoadConfigRefusesPublicBindAndBadInput(t *testing.T) {
@@ -65,6 +68,9 @@ func TestLoadConfigRefusesPublicBindAndBadInput(t *testing.T) {
 		`{"mode":"mock-modem","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"authorized_number":"10010","max_duration_seconds":45},"broker":{"socket":"relative.sock"},"audio":{"capture_channel":0}}`,
 		`{"mode":"echo","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"max_duration_seconds":45},"unknown_key":1}`,
 		`{"mode":"echo","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"max_duration_seconds":45},"status_listen":"0.0.0.0:8899"}`,
+		`{"mode":"echo","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"max_duration_seconds":45,"max_attempts":13}}`,
+		`{"mode":"echo","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"max_duration_seconds":45,"max_attempts":6,"retry_gap_seconds":2}}`,
+		`{"mode":"mock-modem","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"authorized_number":"10010","max_duration_seconds":120,"max_attempts":12,"retry_gap_seconds":120},"broker":{"socket":"/run/x.sock"},"audio":{"capture_channel":0}}`,
 	}
 	for i, body := range cases {
 		path := writeConfig(t, body)
@@ -295,6 +301,21 @@ func TestQueryLineLimitsAndPacingModem(t *testing.T) {
 	}
 }
 
+func TestRetryBudgetAndUnsafeRedial(t *testing.T) {
+	multi := strings.ReplaceAll(baseConfig, `"max_duration_seconds":45`, `"max_duration_seconds":45,"max_attempts":6,"retry_gap_seconds":20`)
+	if _, err := loadConfig(writeConfig(t, multi)); err == nil {
+		t.Fatal("automatic redial configuration accepted")
+	}
+	single, err := loadConfig(writeConfig(t, baseConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &gatewayRuntime{cfg: single}
+	if got := app.retryBudget(); got < 45*time.Second {
+		t.Fatalf("retryBudget=%v is shorter than one call", got)
+	}
+}
+
 func TestClassifyAndUsageAreTotal(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
@@ -304,6 +325,10 @@ func TestClassifyAndUsageAreTotal(t *testing.T) {
 		{context.Canceled, "cancelled"},
 		{context.DeadlineExceeded, "timeout"},
 		{errors.Join(gateway.ErrBrokerOutcomeUncertain, errors.New("x")), "cellular state uncertain"},
+		{errors.New("dial unconfirmed: call identity unconfirmed"), "call identity unconfirmed"},
+		{errors.New("cell idle not confirmed: call not confirmed idle"), "call not confirmed idle"},
+		// Anything carrying free-form text (possibly a number) stays generic.
+		{errors.New("sip transaction for 13800000000 failed"), "media or call failure"},
 		{errors.New("boom"), "media or call failure"},
 	} {
 		if got := classify(tc.err); got != tc.want {

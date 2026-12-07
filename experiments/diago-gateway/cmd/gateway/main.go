@@ -261,6 +261,17 @@ func (r *gatewayRuntime) inLAN(ip net.IP) bool {
 	}
 	return false
 }
+
+// retryBudget bounds the whole retry sequence, including the gaps, so a held
+// SIP dialog can never outlive the configured call policy.
+func (r *gatewayRuntime) retryBudget() time.Duration {
+	seconds := (r.cfg.Call.MaxDurationSeconds + r.cfg.Call.RetryGapSeconds) * r.cfg.Call.MaxAttempts
+	if seconds < r.cfg.Call.MaxDurationSeconds {
+		seconds = r.cfg.Call.MaxDurationSeconds
+	}
+	return time.Duration(seconds+10) * time.Second
+}
+
 func (r *gatewayRuntime) dialAllowed() bool {
 	if r.cfg.Mode == modeRealModem {
 		return r.allowRealDial && r.oneShotConfirmed
@@ -299,47 +310,52 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 		_ = d.Respond(403, "Dial Not Authorized", nil)
 		return
 	}
-	if err := d.Ringing(); err != nil {
-		r.record(err)
-		return
-	}
-	err := r.coord.Run(d.Context(), d.ToUser(), func(run context.Context) error {
-		med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
-		if err != nil {
-			return err
-		}
-		r.accepted.Add(1)
-		adapted, err := gateway.NewNegotiatedPCMU(med)
-		if err != nil {
-			_ = med.Close()
-			return err
-		}
-		modem, err := r.openModemAudio(run)
-		if err != nil {
-			_ = med.Close()
-			return err
-		}
-		bridge, err := gateway.NewAudioBridge(adapted, modem, r.cfg.Audio.CaptureChannel, med.Close)
-		if err != nil {
-			_ = med.Close()
-			_ = modem.Close()
-			return err
-		}
-		began := time.Now()
-		runErr := bridge.Run(run)
-		stats := bridge.Stats()
-		r.packetsIn.Add(stats.PacketsIn)
-		r.packetsOut.Add(stats.PacketsOut)
-		r.lastCall.Store(map[string]any{
-			"seconds":         time.Since(began).Round(time.Millisecond).String(),
-			"rtp_in":          stats.PacketsIn,
-			"rtp_out":         stats.PacketsOut,
-			"ended_cleanly":   runErr == nil,
-			"capture_channel": r.cfg.Audio.CaptureChannel,
+	// One 180 Ringing per cellular attempt: it keeps a softphone waiting while the
+	// coordinator retries an unanswered call, and it is the only ringing signal.
+	r.coord.OnAttempt = func(int) { _ = d.Ringing() }
+	runCtx, stopBudget := context.WithTimeout(d.Context(), r.retryBudget())
+	defer stopBudget()
+	err := r.coord.RunRetry(runCtx, d.ToUser(), r.cfg.Call.MaxAttempts,
+		time.Duration(r.cfg.Call.RetryGapSeconds)*time.Second, func(run context.Context) error {
+			med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
+			if err != nil {
+				return err
+			}
+			r.accepted.Add(1)
+			adapted, err := gateway.NewNegotiatedPCMU(med)
+			if err != nil {
+				_ = med.Close()
+				return err
+			}
+			modem, err := r.openModemAudio(run)
+			if err != nil {
+				_ = med.Close()
+				return err
+			}
+			bridge, err := gateway.NewAudioBridge(adapted, modem, r.cfg.Audio.CaptureChannel, med.Close)
+			if err != nil {
+				_ = med.Close()
+				_ = modem.Close()
+				return err
+			}
+			began := time.Now()
+			runErr := bridge.Run(run)
+			stats := bridge.Stats()
+			r.packetsIn.Add(stats.PacketsIn)
+			r.packetsOut.Add(stats.PacketsOut)
+			r.lastCall.Store(map[string]any{
+				"seconds":         time.Since(began).Round(time.Millisecond).String(),
+				"rtp_in":          stats.PacketsIn,
+				"rtp_out":         stats.PacketsOut,
+				"ended_cleanly":   runErr == nil,
+				"capture_channel": r.cfg.Audio.CaptureChannel,
+			})
+			return runErr
 		})
-		return runErr
-	})
 	if err != nil {
+		if attempts := r.coord.Attempts(); attempts > 1 {
+			r.log.Info("call attempts exhausted", "attempts", attempts)
+		}
 		r.record(err)
 	} else {
 		r.log.Info("call completed")
@@ -436,6 +452,26 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 	}
 }
 
+// brokerReasons are the fixed reason identifiers atbroker.py returns. They are
+// logged verbatim because they contain no subscriber data; anything outside
+// this list is reduced to a generic label.
+var brokerReasons = []string{
+	// replies
+	"call not confirmed idle", "dial not confirmed", "call lease mismatch",
+	"call identity unconfirmed", "call state changed during query",
+	"foreign or unbound call state; hangup unconfirmed",
+	"hangup awaiting idle confirmation", "idle unconfirmed; lease ack unavailable",
+	"no call lease is held", "serial state unavailable", "unexpected number",
+	"test dial denied", "queue timeout", "queue full",
+	// fail() conditions
+	"device generation changed", "dial preflight boundary unconfirmed",
+	"dial send boundary unconfirmed", "foreign or unbound call; cleanup unconfirmed",
+	"malformed call record", "orphan modem final", "owner cleanup hangup unconfirmed",
+	"owner cleanup idle unconfirmed", "owner cleanup timeout; cleanup unconfirmed",
+	"too many call records", "transaction timeout", "unclassified modem response",
+	"query reply not printable or too long",
+}
+
 // classify keeps a stable short reason in the log and status output instead of
 // broker or SIP text that could carry a caller number.
 func classify(err error) string {
@@ -448,9 +484,14 @@ func classify(err error) string {
 		return "timeout"
 	case errors.Is(err, gateway.ErrBrokerOutcomeUncertain):
 		return "cellular state uncertain"
-	default:
-		return "media or call failure"
 	}
+	text := err.Error()
+	for _, reason := range brokerReasons {
+		if strings.Contains(text, reason) {
+			return reason
+		}
+	}
+	return "media or call failure"
 }
 
 // parsePort is used by the tests and startup checks.

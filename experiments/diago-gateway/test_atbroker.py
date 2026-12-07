@@ -22,7 +22,7 @@ class BrokerTest(unittest.TestCase):
         self.master,self.slave=pty.openpty();tty.setraw(self.slave)
         self.ready=threading.Event();self.appname=None
         def ready(name):self.appname=name;self.ready.set()
-        self.b=Broker(os.ttyname(self.slave),self.path,ready,authorized_number='10010')
+        self.b=Broker(os.ttyname(self.slave),self.path,ready,authorized_number='10010',app_filter=getattr(self,'app_filter','strict'))
         self.thread=threading.Thread(target=self.b.run,daemon=True);self.thread.start()
         self.assertTrue(self.ready.wait(2));self.app=os.open(self.appname,os.O_RDWR|os.O_NOCTTY|os.O_NONBLOCK);tty.setraw(self.app)
         self.client=socket.socket(socket.AF_UNIX);self.client.settimeout(2);self.client.connect(self.path)
@@ -345,4 +345,20 @@ class BrokerTest(unittest.TestCase):
         self.assertNotEqual(out.returncode,0);self.assertIn('acknowledge-real-device',out.stderr)
         out=subprocess.run(['python3','atbroker.py','--socket',self.path+'.cli2','--fake-pty','/dev/pts/999','--real-device','/dev/ttyUSB2'],capture_output=True,text=True,timeout=8,cwd=here)
         self.assertNotEqual(out.returncode,0);self.assertIn('exactly one',out.stderr)
+    def test_app_command_case_is_preserved_toward_modem(self):
+        os.write(self.app,b'at+csq\r');self.assertEqual(self.read(self.master,b'\r'),b'at+csq\r')
+        os.write(self.master,b'\r\n+CSQ: 10,99\r\nOK\r\n');self.read(self.app,b'OK')
+        os.write(self.app,b'at+cgdcont=1,"ip","cmnet"\r');self.assertEqual(self.read(self.master,b'\r'),b'at+cgdcont=1,"ip","cmnet"\r')
+
+
+class CompatHarnessTest(BrokerTest):
+    """Same harness with the wider app surface; SMS paths must still work."""
+    app_filter='compat'
+
+    def test_compat_wider_surface_reaches_modem(self):
+        os.write(self.app,b'AT+CGDCONT=1,"IP","CMNET"\r');self.assertEqual(self.read(self.master,b'\r'),b'AT+CGDCONT=1,"IP","CMNET"\r')
+        os.write(self.app,b'AT+CEMODE=2\r');self.assertIn(b'ERROR',self.read(self.app,b'ERROR'))
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
+
+
 if __name__=='__main__':unittest.main()

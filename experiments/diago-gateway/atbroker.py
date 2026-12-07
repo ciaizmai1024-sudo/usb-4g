@@ -35,6 +35,38 @@ MAX_CLIENTS=8
 TIMEOUT=10.0
 FINAL={b'OK',b'ERROR',b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'}
 SAFE_APP=re.compile(rb'AT(?:[+*][A-Z0-9_]+(?:\?|=\?|=[0-9A-Z,?" _.-]+)?|E[01]|V[01]|Q[01])?\Z')
+# A deliberately wider passthrough for a future SMSATBOX-compatible takeover.
+# It still refuses compound commands and the destructive message deletion.
+SAFE_APP_COMPAT=re.compile(rb'AT[+*A-Za-z0-9_ =?,"().:/+-]*\Z')
+# Commands observed in the deployed SMSATBOX 4.1.0 binary. Kept as an offline
+# compatibility fixture; the list contains no subscriber data or identifiers.
+UPSTREAM_AT_COMMANDS=(
+ 'AT+CCHC=','AT+CCHO="A0000005591010FFFFFFFF8900000100"','AT+CEREG?','AT+CFUN=0','AT+CFUN=1',
+ 'AT+CGACT=','AT+CGACT?','AT+CGDCONT=','AT+CGDCONT?','AT+CGLA ','AT+CGLA=?','AT+CGMI','AT+CGMM',
+ 'AT+CGMR','AT+CGREG','AT+CGREG?','AT+CHUP','AT+CIMI','AT+CIREG?','AT+CLIP=1','AT+CMEE=1',
+ 'AT+CMGD=','AT+CMGF=0','AT+CMGF=1','AT+CMGL=4','AT+CMGR=','AT+CMGR=0','AT+CMGS=','AT+CMGS="',
+ 'AT+CNMI=2,1,0,0,0','AT+CNUM','AT+COPS=?','AT+COPS?','AT+COPS=0','AT+COPS=1,2,"','AT+CPIN?',
+ 'AT+CPMS?','AT+CPMS="SM","SM","SM"','AT+CRC=1','AT+CREG','AT+CREG?','AT+CRSM=176,28609,0,0,0',
+ 'AT+CRSM=178,28609,','AT+CRSM=192,28609,0,0,15','AT+CSCA?','AT+CSCS="GSM"','AT+CSQ','ATE0',
+ 'AT+GSN','AT+MCCID','AT+MEID?','AT+MHTTPCFG="cached",','AT+MHTTPCFG="encoding",',
+ 'AT+MHTTPCFG="timeout",','AT+MHTTPCONTENT=','AT+MHTTPCREATE ','AT+MHTTPCREATE="','AT+MHTTPDEL=',
+ 'AT+MHTTPHEADER=','AT+MHTTPREAD=','AT+MHTTPREQUEST=','AT+MHTTPTERM','AT+MHTTPTERM=')
+ALWAYS_BLOCKED=(b'CMGD',b'CMGW',b'CMSS',b'CNMA',b'CFUN',b'CEMODE',b'REGRW')
+# Compat mode mirrors the deployed bridge more closely but keeps a small set of
+# radio/SIM-altering writes blocked until each is individually reviewed.
+COMPAT_BLOCKED=(b'CMGD',b'CFUN',b'CEMODE',b'REGRW')
+
+def command_allowed(cmd,mode='strict'):
+    """cmd is a single AT line; case is normalized only for the allow decision."""
+    if isinstance(cmd,str): cmd=cmd.encode('ascii','ignore')
+    cmd=cmd.upper()
+    blocked = ALWAYS_BLOCKED if mode=='strict' else COMPAT_BLOCKED
+    if mode not in ('strict','compat') or b';' in cmd: return False
+    # Call control belongs to the broker's authenticated IPC, never the app:
+    # an uncoordinated app dial or hangup would bypass line state and policy.
+    if cmd.startswith(b'ATD') or cmd in (b'ATA', b'ATA+', b'AT+CHUP'): return False
+    if not (SAFE_APP if mode=='strict' else SAFE_APP_COMPAT).fullmatch(cmd): return False
+    return not any(b in cmd for b in blocked)
 URC_PREFIX=(b'+CMTI:',b'+CMT:',b'+CDS:',b'+CBM:',b'+CLIP:',b'+CRING:',b'+CEND:',b'+CCWA:',b'+CREG:',b'+CEREG:',b'+CGEV:',b'+CLCC:')
 CLCC_CORE=re.compile(rb'^\+CLCC:\s*([0-9]{1,3})\s*,\s*([01])\s*,\s*([0-5])\s*,\s*([0-9]{1,2})\s*,\s*([01])(?:\s*,|\s*$)')
 
@@ -73,12 +105,13 @@ def device_identity(path, allow_pty=False):
     return {'path':real,'rdev':info.st_rdev,'usb':usb}
 
 class Broker:
-    def __init__(self,port,sock,ready=None,authorized_number=None,real=False,allow_pty_for_real_tests=False):
+    def __init__(self,port,sock,ready=None,authorized_number=None,real=False,allow_pty_for_real_tests=False,app_filter='strict'):
         # Fake mode only accepts a pseudo terminal. Real mode is a separate,
         # opt-in path: it still refuses /dev/pts (except an explicit test-only
         # override) and takes an exclusive advisory lock, so it cannot silently
         # share the port with an existing AT owner.
-        self.real=real;self.allow_pty_for_real_tests=allow_pty_for_real_tests
+        self.real=real;self.allow_pty_for_real_tests=allow_pty_for_real_tests;self.app_filter=app_filter
+        if app_filter not in ('strict','compat'): raise ValueError('unknown app filter')
         if not real and not re.fullmatch(r'/dev/pts/[0-9]+',port):
             raise ValueError('prototype requires /dev/pts/N fake modem')
         if real:
@@ -238,17 +271,19 @@ class Broker:
             self.appbuf.append(byte)
             if len(self.appbuf)>MAX_LINE:self.fail('app command too long');return
             if byte not in (10,13):continue
-            cmd=bytes(self.appbuf).strip().upper();self.appbuf.clear();self.app_deadline=None
+            raw=bytes(self.appbuf).strip();self.appbuf.clear();self.app_deadline=None
+            cmd=raw.upper()
             if not cmd:continue
             if self.ambiguous:self.appout.extend(b'\r\nERROR\r\n');continue
-            # No compound commands, dial strings or deletion variants; unlike
-            # current production bridge, never lie with synthetic OK.
-            if (not SAFE_APP.fullmatch(cmd) or b'CMGD' in cmd or b'CMGW' in cmd
-                    or b'CMSS' in cmd or b'CNMA' in cmd or b'CFUN' in cmd
-                    or b'CEMODE' in cmd or b'REGRW' in cmd):
+            # No compound commands or app-side call control. strict mode also
+            # refuses message storage/deletion and radio-mode writes; compat
+            # mode is closer to the deployed bridge but still not identical.
+            if not command_allowed(cmd,self.app_filter):
                 self.appout.extend(b'\r\nERROR\r\n');continue
             if len(self.queue)>=MAX_QUEUE:self.fail('app queue full');return
-            self.queue.append(Transaction('app',cmd+b'\r',deadline=time.monotonic()+TIMEOUT));self.pump()
+            # Preserve the application's argument case (APN, HTTP parameters);
+            # only the allowlist decision is upper case.
+            self.queue.append(Transaction('app',raw+b'\r',deadline=time.monotonic()+TIMEOUT));self.pump()
     def from_modem(self,data):
         self.modbuf.extend(data)
         if len(self.modbuf)>65536:self.fail('modem line overflow');return
@@ -445,12 +480,13 @@ def main(argv=None):
     parser.add_argument('--authorized-test-number',default=None,help='exact one-shot number; required in real mode')
     parser.add_argument('--real-device',default=None,help='real AT device path (exclusive with --fake-pty)')
     parser.add_argument('--acknowledge-real-device',action='store_true',help='required to open a real device')
+    parser.add_argument('--app-filter',choices=('strict','compat'),default='strict',help='app AT surface; strict is the default and is not SMSATBOX-compatible')
     parser.add_argument('--test-allow-pty-as-real-device',action='store_true',help=argparse.SUPPRESS)
     a=parser.parse_args(argv)
     if bool(a.fake_pty)==bool(a.real_device):parser.error('exactly one of --fake-pty or --real-device is required')
     if a.real_device and not a.acknowledge_real_device:parser.error('--acknowledge-real-device is required')
     port=a.real_device or a.fake_pty
-    b=Broker(port,a.socket,lambda p:print('FAKE_APP_PTY='+p,flush=True),a.authorized_test_number,real=bool(a.real_device),allow_pty_for_real_tests=a.test_allow_pty_as_real_device)
+    b=Broker(port,a.socket,lambda p:print('FAKE_APP_PTY='+p,flush=True),a.authorized_test_number,real=bool(a.real_device),allow_pty_for_real_tests=a.test_allow_pty_as_real_device,app_filter=a.app_filter)
     try:
         b.run()
     except (RuntimeError,OSError) as exc:

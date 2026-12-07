@@ -100,6 +100,32 @@ func TestDiagAudioCloseCancelsCapture(t *testing.T) {
 		t.Fatal("close not repeatable")
 	}
 }
+func TestDiagAudioCancellationDiscardsPendingAndSequenceDoesNotWrap(t *testing.T) {
+	f := &fakeDiag{data: make(chan []byte)}
+	d := newDiagAudio(f)
+	d.pending = make([]int16, 640)
+	d.stop()
+	if n, e := d.Capture(context.Background(), make([]int16, 640)); e == nil || n != 0 {
+		t.Fatal("returned pending audio after stop", n, e)
+	}
+	if e := d.Close(); e != nil {
+		t.Fatal(e)
+	}
+	// New stream solely for sequence exhaustion; no real device involved.
+	f = &fakeDiag{data: make(chan []byte)}
+	d = newDiagAudio(f)
+	d.seq = ^uint64(0)
+	frame := make([]int16, 80)
+	if e := d.Inject(context.Background(), frame); e != nil {
+		t.Fatal(e)
+	}
+	if e := d.Inject(context.Background(), frame); e == nil {
+		t.Fatal("sequence wrapped")
+	}
+	if e := d.Close(); e != nil {
+		t.Fatal(e)
+	}
+}
 func TestRealOpenRequiresExplicitPermit(t *testing.T) {
 	if _, e := OpenVerifiedAudio(context.Background(), "", nil, AudioPermit{}); e == nil {
 		t.Fatal("opened without authorization")

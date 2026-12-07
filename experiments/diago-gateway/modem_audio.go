@@ -32,6 +32,7 @@ type diagAudio struct {
 	captureMu, injectMu sync.Mutex
 	pending             []int16
 	seq                 uint64
+	seqExhausted        bool
 	lifecycle           sync.Mutex
 	closed              bool
 	done                chan struct{}
@@ -104,6 +105,12 @@ func (d *diagAudio) Capture(ctx context.Context, dst []int16) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
+		if err := d.run.Err(); err != nil {
+			return 0, err
+		}
+		if err := readCtx.Err(); err != nil {
+			return 0, err
+		}
 		select {
 		case <-d.done:
 			return 0, ErrAudioClosed
@@ -173,6 +180,9 @@ func (d *diagAudio) Inject(ctx context.Context, src []int16) error {
 	if err := d.stream.Err(); err != nil {
 		return err
 	}
+	if d.seqExhausted {
+		return errors.New("diagnostic uplink sequence exhausted")
+	}
 	var b [160]byte
 	for i, s := range src {
 		binary.LittleEndian.PutUint16(b[i*2:], uint16(s))
@@ -180,7 +190,11 @@ func (d *diagAudio) Inject(ctx context.Context, src []int16) error {
 	if err := d.stream.Enqueue(d.seq, b[:]); err != nil {
 		return err
 	}
-	d.seq++
+	if d.seq == ^uint64(0) {
+		d.seqExhausted = true
+	} else {
+		d.seq++
+	}
 	return nil
 }
 func (d *diagAudio) Close() error {

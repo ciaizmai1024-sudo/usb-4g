@@ -342,3 +342,35 @@ func TestAudioGenerationBinding(t *testing.T) {
 		}
 	}
 }
+
+// TestShippedExampleConfigMatchesLoader catches schema drift between the
+// documented example and the actual parser.
+func TestShippedExampleConfigMatchesLoader(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config.example.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err = os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(dir, "secret")
+	if err = os.WriteFile(secret, []byte("0123456789abcdef0123456789\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.ReplaceAll(string(raw), `"/etc/usb4g/sip-secret"`, strconv.Quote(secret))
+	path := filepath.Join(dir, "config.json")
+	if err = os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("example config rejected: %v", err)
+	}
+	if cfg.Mode != modeEcho || cfg.Call.AuthorizedNumber != "10010" || cfg.SIP.Port != 5060 {
+		t.Fatalf("unexpected example config: %+v", cfg)
+	}
+	if cfg.Audio.CaptureChannel != 0 || cfg.Audio.ATDevice == "" || cfg.ExpectedFirmware == "" {
+		t.Fatalf("example config lacks real-mode fields: %+v", cfg)
+	}
+}

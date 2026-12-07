@@ -6,8 +6,9 @@
 
 - `usb4g/`：Python AT 引擎、短信 PDU/文本收发、GSM 7-bit/UCS-2、长短信分段与拼接、状态报告解析、CLI。
 - `deploy/`：SMSATBOX 串口桥、systemd 模板及上游多段短信补丁；桥独占 AT 口并阻止 `AT+CMGD`，以保护 SIM 原件。**这是需要按目标系统检查和配置的模板，不要直接覆盖现有部署。**
-- `experiments/sip-gateway/`：LAN SIP/PCMU 回声以及电话协调、AT 排队、采样率转换的实验模型。
-- `experiments/diago-gateway/`：固定 Diago v0.42.2 的 PCM 桥与私有音频硬件适配实验（真实设备未验证，含 AGPL 上游代码），及仅允许假 PTY 的 AT Broker 实验；[审计、迁移计划与测试](docs/diago/) 含支持范围及回滚。**两者都没有真实蜂窝/SIP 连接；不支持真实电话拨出或接入。**
+- `experiments/sip-gateway/`：旧 sipgo 实验（LAN SIP/PCMU 回声、协调器、AT 排队、重采样），保留作回归/回滚基线，不是当前主入口。
+- 能力证据矩阵（源码 / 离线测试 / 真机 / 真实通话）见 [docs/STATUS-MATRIX.md](docs/STATUS-MATRIX.md)；Diago 迁移审计与阶段记录见 [docs/diago/](docs/diago/)。
+- `experiments/diago-gateway/`：固定 Diago v0.42.2 的 LAN 语音网关。**`cmd/gateway` 已可运行**（echo / mock-modem / real-modem 三种模式、Digest 认证、状态端点、优雅退出），配合 `atbroker.py`（假 PTY 或显式 `--real-device`）与带代际绑定的通话 lease；`scripts/real_call_window.sh` 提供只读预检+备份+恢复。全链路回环已通过，但**真机尚未拨出过任何号码**，呼入与短信并发仍未实现（见 `docs/STATUS-MATRIX.md`）。
 - `tests/`：假串口和离线协议测试。原始真实短信测试数据已替换成合成数据；部分原始实机回归覆盖因此不再包含在包中。
 
 ## 安全须知

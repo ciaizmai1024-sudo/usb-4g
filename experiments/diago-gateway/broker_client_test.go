@@ -93,6 +93,27 @@ func TestBrokerClientPinsPeerPID(t *testing.T) {
 		t.Fatal("missing PID accepted")
 	}
 }
+func TestBrokerStatusRequiresCompleteBooleans(t *testing.T) {
+	for _, tc := range []struct {
+		result  string
+		wantErr bool
+	}{{`{"connected":true,"ambiguous":false}`, false}, {`{"connected":true}`, true}, {`{"ambiguous":false}`, true}, {`{}`, true}} {
+		t.Run(tc.result, func(t *testing.T) {
+			path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":%s}`, r.ID, tc.result) })
+			b, e := NewBrokerClient(path, time.Second)
+			if e != nil {
+				t.Fatal(e)
+			}
+			s, e := b.Status(context.Background())
+			if (e != nil) != tc.wantErr {
+				t.Fatal(s, e)
+			}
+			if e == nil && (!s.Connected || s.Ambiguous) {
+				t.Fatal(s)
+			}
+		})
+	}
+}
 func TestBrokerClientCancel(t *testing.T) {
 	path := fakeBroker(t, func(r brokerRequest) string { time.Sleep(time.Second); return `{}` })
 	b, _ := NewBrokerClient(path, 2*time.Second)

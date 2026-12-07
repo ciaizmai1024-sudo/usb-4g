@@ -79,6 +79,10 @@ while True:
 	if e != nil {
 		t.Fatal(e)
 	}
+	status, e := client.Status(ctx)
+	if e != nil || !status.Connected || status.Ambiguous {
+		t.Fatalf("broker status: %+v %v", status, e)
+	}
 	cell := newBrokerCell(client)
 	cell.poll = 20 * time.Millisecond
 	c, e := NewOutboundCoordinator("10010", 30*time.Second, cell)

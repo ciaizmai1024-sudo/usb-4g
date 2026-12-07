@@ -51,6 +51,21 @@ func newBrokerClient(path string, timeout time.Duration, uid uint32, pid int32) 
 	return &BrokerClient{path: path, timeout: timeout, peerUID: uid, peerPID: pid}, nil
 }
 
+// BrokerStatus reports only transport-level status from the experimental
+// broker. Connected does not mean a modem call is idle or safe to dial.
+type BrokerStatus struct{ Connected, Ambiguous bool }
+
+func (b *BrokerClient) Status(ctx context.Context) (BrokerStatus, error) {
+	res, err := b.request(ctx, "modem.status", "")
+	if err != nil {
+		return BrokerStatus{}, err
+	}
+	if res.Connected == nil || res.Ambiguous == nil {
+		return BrokerStatus{}, errors.New("incomplete broker status")
+	}
+	return BrokerStatus{Connected: *res.Connected, Ambiguous: *res.Ambiguous}, nil
+}
+
 type brokerRequest struct {
 	ID     uint64 `json:"id"`
 	Method string `json:"method"`
@@ -60,7 +75,7 @@ type brokerResult struct {
 	Final     string   `json:"final"`
 	Calls     []string `json:"calls"`
 	Connected *bool    `json:"connected,omitempty"`
-	Ambiguous bool     `json:"ambiguous,omitempty"`
+	Ambiguous *bool    `json:"ambiguous,omitempty"`
 }
 type brokerResponse struct {
 	ID     uint64        `json:"id"`

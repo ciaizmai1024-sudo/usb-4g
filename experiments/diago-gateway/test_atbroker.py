@@ -7,6 +7,7 @@ import subprocess
 import os
 import pty
 import select
+import signal
 import socket
 import tempfile
 import threading
@@ -470,6 +471,70 @@ class CompatHarnessTest(BrokerTest):
         os.write(self.app,b'AT+CGDCONT=1,"IP","CMNET"\r');self.assertEqual(self.read(self.master,b'\r'),b'AT+CGDCONT=1,"IP","CMNET"\r')
         os.write(self.app,b'AT+CEMODE=2\r');self.assertIn(b'ERROR',self.read(self.app,b'ERROR'))
         self.assertEqual(self.read(self.master,b'\r',.1),b'')
+
+
+class SocketHandoffTest(unittest.TestCase):
+    """The runtime socket path must survive a signal-killed previous run, but a
+    live broker must never lose its socket to a second broker."""
+
+    def broker_on(self, path):
+        master, slave = pty.openpty()
+        tty.setraw(slave)
+        return atbroker.Broker(os.ttyname(slave), path, None, authorized_number='10010'), master, slave
+
+    def test_stale_socket_is_replaced(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        path = tmp.name + '/broker.sock'
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(path)
+        stale.close()  # the file remains with no listener behind it
+        b, master, slave = self.broker_on(path)
+        try:
+            b.start()
+        except Exception as exc:  # noqa: BLE001 - the point of the test
+            b.close(); os.close(master); os.close(slave)
+            self.fail('stale socket blocked startup: %s' % exc)
+        probe = socket.socket(socket.AF_UNIX); probe.settimeout(2)
+        try:
+            probe.connect(path)
+        finally:
+            probe.close()
+            b.close(); os.close(master); os.close(slave)
+
+    def test_live_listener_is_not_stolen(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        path = tmp.name + '/broker.sock'
+        live = socket.socket(socket.AF_UNIX)
+        live.bind(path); live.listen(1)
+        b, master, slave = self.broker_on(path)
+        try:
+            with self.assertRaises(RuntimeError) as caught:
+                b.start()
+        finally:
+            b.close(); os.close(master); os.close(slave)
+        self.assertIn('already listening', str(caught.exception))
+        live.close()
+
+    def test_signal_stop_unlinks_socket(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        path = tmp.name + '/broker.sock'
+        here = os.path.dirname(os.path.abspath(__file__))
+        code = (
+            'import os,pty,signal,subprocess,sys,tty\n'
+            'm,s=pty.openpty();tty.setraw(s)\n'
+            'p=subprocess.Popen(["python3","-u",sys.argv[2],"--fake-pty",os.ttyname(s),'
+            '"--socket",sys.argv[1],"--authorized-test-number","10010"])\n'
+            'signal.signal(signal.SIGTERM,lambda *a:p.send_signal(signal.SIGTERM))\n'
+            'sys.exit(p.wait())\n')
+        wrapper = subprocess.Popen(['python3', '-c', code, path, os.path.join(here, 'atbroker.py')],
+                                   cwd=here)
+        deadline = time.monotonic() + 5
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(os.path.exists(path), 'broker never created its socket')
+        wrapper.send_signal(signal.SIGTERM)
+        self.assertEqual(wrapper.wait(10), 0, 'broker did not exit cleanly on SIGTERM')
+        self.assertFalse(os.path.exists(path), 'stale socket left behind')
 
 
 if __name__=='__main__':unittest.main()

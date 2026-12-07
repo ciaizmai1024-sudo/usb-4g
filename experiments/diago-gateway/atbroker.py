@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import selectors
+import signal
 import socket
 import stat
 import struct
@@ -164,10 +165,31 @@ class Broker:
         tty.setraw(self.modem)
         self.master,self.slave=os.openpty();tty.setraw(self.slave);os.set_blocking(self.master,False)
         self.server=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);self.server.setblocking(False)
-        # Never unlink a pre-existing path, which could belong to another owner.
-        self.server.bind(self.sockpath);self.socket_owned=True;os.chmod(self.sockpath,0o600);self.server.listen(MAX_CLIENTS)
+        self.bind_socket()
         self.sel.register(self.modem,selectors.EVENT_READ,'modem');self.sel.register(self.master,selectors.EVENT_READ,'app');self.sel.register(self.server,selectors.EVENT_READ,'listen')
         if self.ready:self.ready(os.ttyname(self.slave))
+    def bind_socket(self):
+        # A previous run killed by a signal can leave the socket file behind.
+        # Only a path that refuses connections (no listener) may be replaced;
+        # a live listener means another broker owns the socket. Either way the
+        # AT port flock remains the real single-owner guarantee.
+        try:
+            self.server.bind(self.sockpath);self.socket_owned=True
+        except OSError as exc:
+            if exc.errno!=errno.EADDRINUSE:raise
+            probe=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);probe.settimeout(1.0)
+            try:
+                probe.connect(self.sockpath)
+            except OSError as probe_exc:
+                probe.close()
+                if probe_exc.errno!=errno.ECONNREFUSED:
+                    raise RuntimeError('socket path %s is unusable: %s'%(self.sockpath,probe_exc)) from None
+                os.unlink(self.sockpath)
+                self.server.bind(self.sockpath);self.socket_owned=True
+            else:
+                probe.close()
+                raise RuntimeError('another broker is already listening on %s'%self.sockpath)
+        os.chmod(self.sockpath,0o600);self.server.listen(MAX_CLIENTS)
     def identity_ok(self):
         if not self.real: return True
         try: current=device_identity(self.port, self.allow_pty_for_real_tests)
@@ -581,6 +603,14 @@ def main(argv=None):
     if a.real_device and not a.acknowledge_real_device:parser.error('--acknowledge-real-device is required')
     port=a.real_device or a.fake_pty
     b=Broker(port,a.socket,lambda p:print('FAKE_APP_PTY='+p,flush=True),a.authorized_test_number,real=bool(a.real_device),allow_pty_for_real_tests=a.test_allow_pty_as_real_device,app_filter=a.app_filter)
+    def stop(*_):
+        # The select loop polls every 50 ms, so a plain flag keeps cleanup (and
+        # the socket unlink) inside the normal finally path.
+        b.closed=True
+    try:
+        signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
+    except ValueError:
+        pass  # not the main thread (embedded use)
     try:
         b.run()
     except (RuntimeError,OSError) as exc:

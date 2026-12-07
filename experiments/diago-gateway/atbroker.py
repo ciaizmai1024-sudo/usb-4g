@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """ISOLATED PTY-ONLY AT broker prototype. Never opens a real character device.
 
-No dial/answer/hangup, SIM delete, general AT or production deployment. The
+Optional dial/hangup simulation is restricted to fake PTYs and one configured
+number. There is no real device mode, answer, SIM delete or general AT API. The
 broker exposes a PTY for a fake app and a root/current-UID Unix socket. It is
 intentionally fail-closed after ambiguous CMGS, timeout, or USB disconnect.
 Do not replace the running SMSATBOX bridge with this test harness.
@@ -40,15 +41,21 @@ class Transaction:
     prompted: bool=False
     payload_bytes: int=0
     lines: list=None
+    method: str=''
+    number: str=''
+    stage: str=''
 
 class Broker:
-    def __init__(self,port,sock,ready=None):
+    def __init__(self,port,sock,ready=None,authorized_number=None):
         # Only accept a pseudo terminal. This is a deliberate deployment guard,
         # not a serial-owner implementation and not a symlink race defense for
         # hostile users. The harness runs in a private directory.
         if not re.fullmatch(r'/dev/pts/[0-9]+',port):
             raise ValueError('prototype requires /dev/pts/N fake modem')
-        self.port=port;self.sockpath=sock;self.ready=ready
+        if authorized_number is not None and not re.fullmatch(r'\+?[0-9]{3,15}',authorized_number):
+            raise ValueError('invalid test number')
+        self.port=port;self.sockpath=sock;self.ready=ready;self.authorized_number=authorized_number
+        self.dial_used=False;self.dial_pending=False;self.dial_started=False;self.call_urc_epoch=0
         self.sel=selectors.DefaultSelector();self.clients={};self.queue=deque();self.active=None
         self.appbuf=bytearray();self.modbuf=bytearray();self.appout=bytearray();self.modout=bytearray()
         self.ambiguous=False;self.failed=None;self.closed=False;self.sms_continuation=False;self.app_deadline=None
@@ -74,40 +81,60 @@ class Broker:
     def reply(self,client,obj):
         if client not in self.clients:return
         data=json.dumps(obj,separators=(',',':')).encode()+b'\n'
-        state=self.clients[client];state['out'].extend(data)
+        state=self.clients[client];state['busy']=False;state['out'].extend(data)
         if len(state['out'])>8192:self.drop(client);return
         self.sel.modify(client,selectors.EVENT_READ|selectors.EVENT_WRITE,'client')
     def drop(self,client):
         if client not in self.clients:return
         self.sel.unregister(client);client.close();del self.clients[client]
+        removed=[x for x in self.queue if x.client is client]
         self.queue=deque(x for x in self.queue if x.client is not client)
+        if any(x.method=='call.dial' for x in removed):self.dial_pending=False
         # Do not abandon a command already written: drain final or fail closed.
     def accept(self):
         c,_=self.server.accept();c.setblocking(False)
         if len(self.clients)>=MAX_CLIENTS:c.close();return
         _,uid,_=struct.unpack('3i',c.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
         if uid!=os.geteuid():c.close();return
-        self.clients[c]={'in':bytearray(),'out':bytearray()};self.sel.register(c,selectors.EVENT_READ,'client')
+        self.clients[c]={'in':bytearray(),'out':bytearray(),'busy':False};self.sel.register(c,selectors.EVENT_READ,'client')
     def request(self,c,line):
         try:
             obj=json.loads(line)
             if not isinstance(obj,dict) or not isinstance(obj.get('id'),(str,int)) or isinstance(obj.get('id'),bool):raise ValueError()
-            if set(obj) != {'id','method'}:raise ValueError()
+            if not set(obj).issubset({'id','method','number'}) or not {'id','method'}.issubset(obj):raise ValueError()
             ident=obj['id'];method=obj.get('method')
             if not isinstance(ident,(str,int)) or len(str(ident))>64:raise ValueError()
+            if self.clients[c]['busy']:
+                # One outstanding request per connection; concurrent pipelining
+                # could scramble response ownership after disconnect/reconnect.
+                self.drop(c);return
             if method=='modem.status':self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous}});return
-            if method!='call.status':self.reply(c,{'id':ident,'error':'method disabled in isolated prototype'});return
+            number=obj.get('number','')
+            if not isinstance(number,str):raise ValueError()
+            if method not in ('call.status','call.dial','call.hangup'):
+                self.reply(c,{'id':ident,'error':'method disabled in isolated prototype'});return
+            if method=='call.dial':
+                if not self.authorized_number or number!=self.authorized_number or self.dial_used or self.dial_pending:
+                    self.reply(c,{'id':ident,'error':'test dial denied'});return
+            elif number:
+                self.reply(c,{'id':ident,'error':'unexpected number'});return
+            if method=='call.hangup' and not self.dial_started:
+                self.reply(c,{'id':ident,'error':'no test call to hang up'});return
             if self.failed or self.ambiguous:self.reply(c,{'id':ident,'error':'serial state unavailable'});return
             # CLCC can expose caller numbers. Do not inspect calls while the
             # app may be processing direct SMS continuation lines.
             if self.sms_continuation and self.active:self.reply(c,{'id':ident,'error':'SMS continuation in progress'});return
             if len(self.queue)>=MAX_QUEUE:self.reply(c,{'id':ident,'error':'queue full'});return
-            self.queue.append(Transaction('ipc',b'AT+CLCC\r',c,ident,time.monotonic()+TIMEOUT,lines=[]));self.pump()
+            command = b'AT+CLCC\r' if method in ('call.status','call.dial') else b'AT+CHUP\r'
+            if method=='call.dial':self.dial_pending=True
+            self.clients[c]['busy']=True
+            self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method=method,number=number,stage='preflight' if method=='call.dial' else ''));self.pump()
         except (ValueError,TypeError,json.JSONDecodeError):self.reply(c,{'error':'invalid request'})
     def pump(self):
         if self.active or self.failed or self.ambiguous or self.appbuf or self.modbuf or self.sms_continuation or getattr(self,'_feeding_app',False) or not self.queue:return
         tx=self.queue.popleft()
         if tx.deadline<time.monotonic():
+            if tx.method=='call.dial':self.dial_pending=False
             if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'error':'queue timeout'})
             self.pump();return
         self.active=tx;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command)
@@ -152,6 +179,10 @@ class Broker:
         while b'\n' in self.modbuf:
             raw,_,tail=self.modbuf.partition(b'\n');self.modbuf=bytearray(tail);line=bytes(raw).strip().upper();wire=bytes(raw)+b'\n'
             final=line in FINAL or line.startswith((b'+CME ERROR',b'+CMS ERROR'))
+            if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CEND:')) or line==b'NO CARRIER':
+                self.call_urc_epoch+=1
+                if self.active and self.active.method=='call.dial' and self.active.stage=='preflight':
+                    self.active.stage='preflight_dirty'
             if self.sms_continuation:
                 self.sms_continuation=False;self.appout.extend(wire);self.pump();continue
             if line.startswith((b'+CMT:',b'+CDS:',b'+CBM:')):
@@ -164,7 +195,7 @@ class Broker:
                 continue
             tx=self.active
             if tx is None or tx.owner=='app':self.appout.extend(wire)
-            elif line==b'RING' or line.startswith(URC_PREFIX):self.appout.extend(wire)
+            elif line in (b'RING',b'NO CARRIER') or line.startswith(URC_PREFIX):self.appout.extend(wire)
             elif tx and tx.owner=='ipc' and line and not final:
                 # Unknown data could be SMS or an unmodeled URC; never leak it
                 # through IPC or use its following line as a command final.
@@ -176,7 +207,17 @@ class Broker:
                 # no safe point until a final arrives; even an arbitrarily late
                 # OK must not be misattributed to a following transaction.
                 self.active=None;self.ambiguous=True;continue
+            if tx and tx.method=='call.hangup' and line==b'NO CARRIER':
+                self.appout.extend(wire);continue
             if tx and final:
+                if tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty'):
+                    self.dial_pending=False
+                    if line!=b'OK' or tx.lines or tx.stage!='preflight':
+                        self.reply(tx.client,{'id':tx.ident,'error':'call not confirmed idle'});self.active=None;self.pump();continue
+                    # Entire check-and-dial is serialized relative to app and
+                    # other IPC, but it cannot atomically exclude a network
+                    # arrival after CLCC. This remains PTY-only simulation.
+                    self.dial_used=True;self.dial_started=True;tx.stage='dial';tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
                 if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines}})
                 self.active=None;self.pump()
     def flush_fd(self,fd,buf):
@@ -197,7 +238,7 @@ class Broker:
                                 if not data:self.drop(obj);continue
                                 state=self.clients[obj];state['in'].extend(data)
                                 if len(state['in'])>4096:self.drop(obj);continue
-                                while b'\n' in state['in']:
+                                while obj in self.clients and b'\n' in state['in']:
                                     line,_,rest=state['in'].partition(b'\n');state['in']=bytearray(rest);self.request(obj,line)
                             if obj in self.clients and mask&selectors.EVENT_WRITE:
                                 state=self.clients[obj];n=obj.send(state['out']);del state['out'][:n]
@@ -236,5 +277,6 @@ class Broker:
 def main():
     parser=argparse.ArgumentParser(description='PTY-only offline AT broker test harness; no real modem support')
     parser.add_argument('--fake-pty',required=True);parser.add_argument('--socket',required=True)
-    a=parser.parse_args();b=Broker(a.fake_pty,a.socket,lambda p:print('FAKE_APP_PTY='+p,flush=True));b.run()
+    parser.add_argument('--authorized-test-number',default=None,help='optional exact one-shot fake-PTY-only number')
+    a=parser.parse_args();b=Broker(a.fake_pty,a.socket,lambda p:print('FAKE_APP_PTY='+p,flush=True),a.authorized_test_number);b.run()
 if __name__=='__main__':main()

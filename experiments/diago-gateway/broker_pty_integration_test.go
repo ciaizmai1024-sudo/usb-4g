@@ -1,0 +1,179 @@
+package gateway
+
+import (
+	"bufio"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"errors"
+	"github.com/emiago/diago"
+	"github.com/emiago/diago/media"
+	"github.com/emiago/sipgo"
+	"github.com/emiago/sipgo/sip"
+	"net"
+)
+
+// Runs the actual PTY-only Python broker against a fake PTY modem. This test
+// cannot open a real modem and never sends a real call or SMS.
+func TestBrokerCellWithActualPTYHarness(t *testing.T) {
+	if _, e := exec.LookPath("python3"); e != nil {
+		t.Skip("python3 missing")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "broker.sock")
+	script := `import os,pty,sys,tty,select,time
+m,s=pty.openpty();tty.setraw(s)
+print(os.ttyname(s),flush=True)
+active=False
+buf=b''
+while True:
+ r,_,_=select.select([m],[],[],.1)
+ if not r: continue
+ try: b=os.read(m,4096)
+ except OSError: break
+ if not b: break
+ buf+=b
+ while b'\r' in buf:
+  cmd,buf=buf.split(b'\r',1)
+  if cmd==b'AT+CLCC': os.write(m,b'\r\n'+(b'+CLCC: 1,0,0,0,0\r\n' if active else b'')+b'OK\r\n')
+  elif cmd==b'ATD10010;': active=True;os.write(m,b'\r\nOK\r\n')
+  elif cmd==b'AT+CHUP': active=False;os.write(m,b'\r\nNO CARRIER\r\nOK\r\n')
+  else: os.write(m,b'\r\nERROR\r\n')`
+	modem := exec.CommandContext(ctx, "python3", "-u", "-c", script)
+	out, e := modem.StdoutPipe()
+	if e != nil {
+		t.Fatal(e)
+	}
+	modem.Stderr = os.Stderr
+	if e = modem.Start(); e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = modem.Process.Kill(); _ = modem.Wait() }()
+	line, e := bufio.NewReader(out).ReadString('\n')
+	if e != nil {
+		t.Fatal(e)
+	}
+	ptyPath := strings.TrimSpace(line)
+	broker := exec.CommandContext(ctx, "python3", "-u", "atbroker.py", "--fake-pty", ptyPath, "--socket", path, "--authorized-test-number", "10010")
+	bp, e := broker.StdoutPipe()
+	if e != nil {
+		t.Fatal(e)
+	}
+	broker.Stderr = os.Stderr
+	if e = broker.Start(); e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = broker.Process.Kill(); _ = broker.Wait() }()
+	ready, e := bufio.NewReader(bp).ReadString('\n')
+	if e != nil || !strings.HasPrefix(ready, "FAKE_APP_PTY=") {
+		t.Fatalf("broker start %q %v", ready, e)
+	}
+	client, e := NewBrokerClient(path, time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cell := newBrokerCell(client)
+	cell.poll = 20 * time.Millisecond
+	c, e := NewOutboundCoordinator("10010", 30*time.Second, cell)
+	if e != nil {
+		t.Fatal(e)
+	}
+	probe, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	port := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+	ua, e := sipgo.NewUA()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer ua.Close()
+	mockAudio := &channelModem{capture: make(chan []int16, 4), inject: make(chan []int16, 4), closed: make(chan struct{})}
+	finished := make(chan error, 1)
+	dg := diago.NewDiago(ua, diago.WithTransport(diago.Transport{Transport: "udp", BindHost: "127.0.0.1", BindPort: port}), diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{media.CodecAudioUlaw}}))
+	if e = dg.ServeBackground(ctx, func(d *diago.DialogServerSession) {
+		finished <- c.Run(d.Context(), d.ToUser(), func(run context.Context) error {
+			med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
+			if err != nil {
+				return err
+			}
+			adapted, err := NewNegotiatedPCMU(med)
+			if err != nil {
+				_ = med.Close()
+				return err
+			}
+			bridge, err := NewAudioBridge(adapted, mockAudio, 0, med.Close)
+			if err != nil {
+				_ = med.Close()
+				return err
+			}
+			return bridge.Run(run)
+		})
+	}); e != nil {
+		t.Fatal(e)
+	}
+	clientUA, e := sipgo.NewUA()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clientUA.Close()
+	dialer := diago.NewDiago(clientUA, diago.WithTransport(diago.Transport{Transport: "udp", BindHost: "127.0.0.1"}), diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{media.CodecAudioUlaw}}))
+	dialog, med, e := dialer.Invite(ctx, sip.Uri{User: "10010", Host: "127.0.0.1", Port: port}, diago.InviteOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer dialog.Close()
+	defer med.Close()
+	r, e := med.AudioReader()
+	if e != nil {
+		t.Fatal(e)
+	}
+	w, e := med.AudioWriter()
+	if e != nil {
+		t.Fatal(e)
+	}
+	mockAudio.capture <- make([]int16, 640)
+	packet := make([]byte, 160)
+	for i := range packet {
+		packet[i] = 0xff
+	}
+	for i := 0; i < 4; i++ {
+		if _, e = w.Write(packet); e != nil {
+			t.Fatal(e)
+		}
+	}
+	select {
+	case frame := <-mockAudio.inject:
+		if len(frame) != 80 {
+			t.Fatal("invalid fake uplink")
+		}
+	case <-ctx.Done():
+		t.Fatal("fake uplink timeout")
+	}
+	buf := make([]byte, media.RTPBufSize)
+	n, e := r.Read(buf)
+	if e != nil || n != 160 {
+		t.Fatal("fake downlink", n, e)
+	}
+	if e = dialog.Hangup(ctx); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case e = <-finished:
+		if e != nil && !errors.Is(e, context.Canceled) {
+			t.Fatal(e)
+		}
+	case <-ctx.Done():
+		t.Fatal("call cleanup timeout")
+	}
+	if e = c.Run(ctx, "10010", func(context.Context) error { return nil }); e == nil {
+		t.Fatal("one-shot reused")
+	}
+}

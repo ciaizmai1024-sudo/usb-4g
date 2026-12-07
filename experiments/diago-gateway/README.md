@@ -5,7 +5,7 @@ This is an isolated Go module pinned to **Diago v0.42.2**, with checksums in `go
 - `ModemAudio` documents the measured format; `OpenVerifiedAudio` wraps AGPL-licensed upstream code and can write runtime RAM. No real gateway calls it; the adapter has not been tested on hardware. Never run it on unstable equipment.
 - `NewNegotiatedPCMU` uses the v0.42.2 returned `*diago.DialogMedia`; `AudioReader/AudioWriter` carry **encoded audio**, not PCM. The small fixed-frame codec functions use Diago's G.711 conversion API. They are **not** a real-time audio pipeline.
 - 16 kHz capture is two planar channels in native diagnostic records, rearranged by the upstream extractor into interleaved stereo s16le frames; uplink is mono 4 kHz s16le. The audible direction of capture channels has not been independently mapped.
-- The existing SMS bridge remains the only owner of the modem AT port. The new Python IPC experiment is restricted to fake PTYs, not a production broker. `AT+CMGS` without final `OK` makes cross-transaction synchronization unresolved.
+- The existing SMS bridge remains the only owner of the modem AT port. The new Python IPC experiment is restricted to fake PTYs, not a production broker. Optional fake-PTY-only one-shot dialing exercises the full loopback path and does not access hardware. `AT+CMGS` without final `OK` makes cross-transaction synchronization unresolved; see `../../docs/diago/09-pty-end-to-end.md`.
 
 ```sh
 export CGO_ENABLED=0

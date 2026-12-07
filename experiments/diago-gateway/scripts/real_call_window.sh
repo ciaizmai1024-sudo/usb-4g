@@ -43,6 +43,23 @@ case $minutes in (*[!0-9]*|'') echo "--minutes must be a positive integer" >&2; 
 fail() { echo "BLOCK: $*" >&2; blockers=$((blockers+1)); }
 note() { echo "  $*"; }
 blockers=0
+sleeper=""
+
+# wait_window keeps the window open interactively (ENTER closes early) or, when
+# stdin is not a terminal, for the full duration while staying interruptible by
+# SIGINT/SIGTERM so the restore trap still runs.
+wait_window() {
+  local secs=$1
+  if [ -t 0 ]; then
+    read -r -t "$secs" _ || true
+    return
+  fi
+  echo "  non-interactive window: it closes by itself after ${secs}s; send SIGINT to close early"
+  sleep "$secs" & sleeper=$!
+  wait "$sleeper" || true
+  kill "$sleeper" 2>/dev/null || true
+  sleeper=""
+}
 
 require_root() { [ "$(id -u)" -eq 0 ] || fail "root is required to stop and start the SMS services"; }
 
@@ -145,6 +162,7 @@ apply() {
   restore() {
     rc=$?
     echo "restoring SMS services"
+    [ -n "${sleeper:-}" ] && kill "$sleeper" 2>/dev/null || true
     [ -n "${gateway_pid:-}" ] && kill -INT "$gateway_pid" 2>/dev/null || true
     [ -n "${broker_pid:-}" ] && kill -TERM "$broker_pid" 2>/dev/null || true
     sleep 2
@@ -172,8 +190,7 @@ apply() {
   "$binary" -config "$GATEWAY_CONFIG" -mode real-modem -allow-real-dial -oneshot-number "$number" &
   gateway_pid=$!
   echo "window open for $minutes minutes; place the call from the LAN softphone."
-  echo "press ENTER to close the window early."
-  read -r -t $((minutes * 60)) _ || true
+  wait_window "$((minutes * 60))"
 }
 
 case $mode in

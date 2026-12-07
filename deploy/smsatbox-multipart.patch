@@ -1,0 +1,19 @@
+diff --git a/src/SmsatBox.Core/Modem/ModemController.cs b/src/SmsatBox.Core/Modem/ModemController.cs
+index a92035c..f542199 100644
+--- a/src/SmsatBox.Core/Modem/ModemController.cs
++++ b/src/SmsatBox.Core/Modem/ModemController.cs
+@@ -470,9 +470,11 @@ public sealed class ModemController : IDisposable
+                         ReceivedAt = ordered[0]!.ReceivedAt,
+                         RawPdu = string.Join("|", ordered.Select(p => p!.RawPdu)),
+                         StorageIndex = 0,
+-                        ConcatRef = reference,
+-                        ConcatTotal = total,
+-                        ConcatSeq = 1
++                        // This message is already complete.  The application
++                        // layer has its own assembler and must not buffer it again.
++                        ConcatRef = null,
++                        ConcatTotal = null,
++                        ConcatSeq = null
+                     };
+ 
+                     _concatBuffer.Remove(reference);

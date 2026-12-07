@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "usb4g"
+version = "0.1.0"
+description = "USB 4G 模块(ML307A 等)的 AT 指令与短信收发库 + 命令行工具"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["pyserial>=3.4"]
+
+[project.scripts]
+usb4g = "usb4g.cli:main"
+
+[tool.setuptools]
+packages = ["usb4g"]

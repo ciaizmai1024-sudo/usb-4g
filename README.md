@@ -1,0 +1,49 @@
+# usb-4g：ML307A 短信工具与 SIP 实验
+
+这是从 Raspberry Pi / ML307A 实验整理的**脱敏源码快照**，不是已完成的 SIP 电话网关。项目总结和证据边界见 [PROJECT-SUMMARY.md](PROJECT-SUMMARY.md)。
+
+## 功能与状态
+
+- `usb4g/`：Python AT 引擎、短信 PDU/文本收发、GSM 7-bit/UCS-2、长短信分段与拼接、状态报告解析、CLI。
+- `deploy/`：SMSATBOX 串口桥、systemd 模板及上游多段短信补丁；桥独占 AT 口并阻止 `AT+CMGD`，以保护 SIM 原件。**这是需要按目标系统检查和配置的模板，不要直接覆盖现有部署。**
+- `experiments/sip-gateway/`：LAN SIP/PCMU 回声以及电话协调、AT 排队、采样率转换的实验模型。**没有真实蜂窝/SIP 连接；不支持真实电话拨出或接入。**
+- `tests/`：假串口和离线协议测试。原始真实短信测试数据已替换成合成数据；部分原始实机回归覆盖因此不再包含在包中。
+
+## 安全须知
+
+1. 必须保证每次只有一个进程使用 AT 口。SMSATBOX 桥运行时，不要让本工具直接打开同一口。
+2. `sms config` 会设置短信模式和上报参数；本快照默认**不修改 `AT+CEMODE`**。显式 `--ce-mode` 可能改变持久配置；`--reattach` 可能断网。不要在未授权时修改网络配置。
+3. `sms delete` / `delete_all` 及任意 AT 命令具有破坏性。桥的删除过滤不适用于直接打开真实串口的其他进程。
+4. 短信发送有资费；`+CMGS` 仅表示模组接受，不保证送达。部署前备份 SIM 数据并核实存储容量。
+5. SIP 回声只能在可信局域网使用；SIP Digest 和 RTP 明文，不适合公网或紧急呼叫。私有诊断音频路径不是标准 USB Audio。
+6. 系统曾反复欠压和 USB 断连，可能导致电话无法确认挂断或恢复音频。此快照不包含自动硬件修复方案。
+
+## 安装与使用
+
+需要 Python 3.10+ 与 `pyserial`：
+
+```sh
+python3 -m pip install -e .
+python3 -m usb4g --help
+python3 -m usb4g ports
+python3 -m usb4g sms encode 13888888888 '离线测试'
+```
+
+`ports` 不发送短信，但自动探测 AT 端口和其他操作可能写串口。不要在 SMSATBOX 已占用时运行需要模组访问的命令；先了解 `deploy/README.md` 的单一所有者原则。所有示例号码仅作格式演示，禁止未经授权发送。
+
+## 测试
+
+```sh
+python3 -m unittest discover -s tests -t .
+cd experiments/sip-gateway
+python3 -m unittest -v test_at_scheduler
+GOMAXPROCS=2 go test -p 1 ./...
+```
+
+Go 模块及依赖版本见 `experiments/sip-gateway/go.mod`；示例程序和限制见其 README。测试结果只代表对应离线/模拟范围，不证明真实短信送达或电话可用。
+
+## 部署和法律
+
+- [短信 AT 文档](docs/AT-SMS.md)、[PDU 格式](docs/PDU.md)、[SMSATBOX 部署说明](deploy/README.md)。
+- 此快照不包含短信数据库、录音、口令、原始日志、设备唯一串号或厂商文档压缩包；不保证穷尽所有潜在敏感数据，公开发布前请再审核。
+- 上游 SMSATBOX 补丁来源及许可证见 `deploy/SMSATBOX-UPSTREAM-LICENSE.txt`。SIP 实验依赖和私有音频研究的许可注意事项见 [THIRD-PARTY.md](THIRD-PARTY.md)。本项目自身尚未指定开源许可证，不应假设可以任意再分发或公开。

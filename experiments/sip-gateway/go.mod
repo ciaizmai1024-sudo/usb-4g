@@ -1,0 +1,20 @@
+module example.com/usb4g/sip-gateway
+
+go 1.27.4
+
+require (
+	github.com/emiago/sipgo v1.7.5
+	github.com/icholy/digest v1.2.0
+	github.com/pion/rtp v1.8.25
+	github.com/pion/sdp/v3 v3.0.16
+)
+
+require (
+	github.com/gobwas/httphead v0.1.0 // indirect
+	github.com/gobwas/pool v0.2.1 // indirect
+	github.com/gobwas/ws v1.3.2 // indirect
+	github.com/google/uuid v1.6.0 // indirect
+	github.com/pion/randutil v0.1.0 // indirect
+	golang.org/x/sync v0.16.0 // indirect
+	golang.org/x/sys v0.24.0 // indirect
+)

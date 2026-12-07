@@ -1,0 +1,26 @@
+[Unit]
+Description=SMSATBOX serial bridge (preserves SIM messages)
+After=systemd-udevd.service
+Wants=smsatbox.service
+Before=smsatbox.service
+
+[Service]
+Type=simple
+User=smsatbox
+Group=smsatbox
+SupplementaryGroups=dialout
+RuntimeDirectory=smsatbox
+RuntimeDirectoryMode=0700
+Environment=SMSATBOX_REAL_PORT=/dev/serial/by-id/usb-CMIOT_ML307A_DEVICE_SERIAL-if02-port0
+Environment=SMSATBOX_BRIDGE_PORT=/run/smsatbox/modem
+ExecStart=/usr/bin/python3 /opt/smsatbox/smsatbox-serial-bridge.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/smsatbox
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

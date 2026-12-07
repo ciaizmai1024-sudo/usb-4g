@@ -1,0 +1,179 @@
+// Command sipdial is a development softphone used from the Pi itself.
+//
+// It exists for two reasons: a real cellular call can be placed without a
+// physical LAN phone, and the audio coming back from the gateway can be
+// recorded for offline analysis (the gateway itself never records audio).
+// It is not part of the gateway and never touches the modem.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/emiago/diago"
+	"github.com/emiago/diago/media"
+	"github.com/emiago/sipgo"
+	"github.com/emiago/sipgo/sip"
+)
+
+func main() {
+	bind := flag.String("bind", "127.0.0.1", "local SIP/RTP host to advertise")
+	addr := flag.String("addr", "127.0.0.1:5060", "gateway SIP address")
+	user := flag.String("user", "iphone", "digest username")
+	passwordFile := flag.String("password-file", "", "digest password file, mode 0600")
+	to := flag.String("to", "", "called user (no default: dialing is never implicit)")
+	seconds := flag.Int("seconds", 20, "how long to stay off-hook after the call is answered")
+	record := flag.String("record", "", "write the received encoded audio here")
+	flag.Parse()
+
+	if *to == "" || *passwordFile == "" {
+		log.Fatal("-to and -password-file are required")
+	}
+	host, portText, err := net.SplitHostPort(*addr)
+	if err != nil {
+		log.Fatalf("addr: %v", err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		log.Fatal("addr port must be numeric")
+	}
+	password, err := readSecret(*passwordFile)
+	if err != nil {
+		log.Fatalf("password file: %v", err)
+	}
+
+	var out *os.File
+	if *record != "" {
+		out, err = os.OpenFile(*record, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			log.Fatalf("record: %v", err)
+		}
+		defer out.Close()
+	}
+
+	ua, err := sipgo.NewUA()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ua.Close()
+
+	dg := diago.NewDiago(ua,
+		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: *bind}),
+		diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{media.CodecAudioUlaw}}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*seconds+45)*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	d, med, err := dg.Invite(ctx, sip.Uri{User: *to, Host: host, Port: port},
+		diago.InviteOptions{Username: *user, Password: password})
+	if err != nil {
+		log.Fatalf("invite: %v", err)
+	}
+	defer d.Close()
+	defer med.Close()
+	log.Printf("answered to=%s after=%s", *to, time.Since(start).Round(10*time.Millisecond))
+
+	reader, err := med.AudioReader()
+	if err != nil {
+		log.Fatalf("reader: %v", err)
+	}
+	writer, err := med.AudioWriter()
+	if err != nil {
+		log.Fatalf("writer: %v", err)
+	}
+
+	received := make(chan int64, 1)
+	go func() {
+		var total int64
+		buf := make([]byte, media.RTPBufSize)
+		for {
+			n, err := reader.Read(buf)
+			if n > 0 {
+				total += int64(n)
+				if out != nil {
+					_, _ = out.Write(buf[:n])
+				}
+			}
+			if err != nil {
+				received <- total
+				return
+			}
+		}
+	}()
+
+	// PCMU silence (0xff is a PCMU zero sample). Sent at wall clock pace so the
+	// gateway sees a realistic pacing instead of a burst.
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	silence := bytes160(0xff)
+	sent := 0
+	deadline := time.After(time.Duration(*seconds) * time.Second)
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			break loop
+		case <-deadline:
+			break loop
+		case <-ticker.C:
+			if _, err = writer.Write(silence); err != nil {
+				log.Printf("write: %v", err)
+				break loop
+			}
+			sent++
+		}
+	}
+
+	if err = d.Hangup(ctx); err != nil {
+		log.Printf("bye: %v", err)
+	}
+	var got int64
+	select {
+	case got = <-received:
+	case <-time.After(2 * time.Second):
+		log.Print("no reader summary")
+	}
+	log.Printf("sent_pkts=%d received_bytes=%d record=%q elapsed=%s", sent, got, *record, time.Since(start).Round(time.Millisecond))
+	if got == 0 {
+		log.Fatal(errors.New("no audio came back from the gateway"))
+	}
+}
+
+// readSecret refuses a world readable secret file, matching the gateway rule.
+func readSecret(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("%s must not be accessible by group or others", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	value := string(raw)
+	for len(value) > 0 && (value[len(value)-1] == '\n' || value[len(value)-1] == '\r') {
+		value = value[:len(value)-1]
+	}
+	if value == "" {
+		return "", errors.New("secret file is empty")
+	}
+	return value, nil
+}
+
+func bytes160(v byte) []byte {
+	b := make([]byte, 160)
+	for i := range b {
+		b[i] = v
+	}
+	return b
+}

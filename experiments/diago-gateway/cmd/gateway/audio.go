@@ -107,6 +107,27 @@ func atLinesToText(command string, lines []string) (string, error) {
 		// The upstream verifier compares the bare firmware string.
 		return strings.TrimSpace(line[len(echo):]), nil
 	}
+	// This firmware answers AT+CGMR with the revision on its own line, without
+	// any "+CGMR:" prefix. Only a single unlabelled payload line counts; result
+	// codes and unrelated +URC style lines are ignored.
+	if echo[0] != '+' {
+		return "", fmt.Errorf("no %s response line", echo)
+	}
+	bare := ""
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		up := strings.ToUpper(trimmed)
+		if trimmed == "" || strings.HasPrefix(up, "AT") || strings.HasPrefix(trimmed, "+") ||
+			up == "OK" || up == "ERROR" || strings.HasPrefix(up, "+CME ERROR") {
+			continue
+		}
+		if bare == "" {
+			bare = trimmed
+		}
+	}
+	if bare != "" {
+		return bare, nil
+	}
 	return "", fmt.Errorf("no %s response line", echo)
 }
 func atEcho(command string) (string, error) {

@@ -127,6 +127,14 @@ func TestATEchoAndResponseMapping(t *testing.T) {
 	if err != nil || value != "ML307A-DSLN-MTSH1S00" {
 		t.Fatalf("%q %v", value, err)
 	}
+	// The deployed firmware answers with the revision on its own line.
+	value, err = atLinesToText("AT+CGMR", []string{"ML307A-DSLN-MTSH1S00", "OK"})
+	if err != nil || value != "ML307A-DSLN-MTSH1S00" {
+		t.Fatalf("bare firmware line: %q %v", value, err)
+	}
+	if _, err = atLinesToText("AT+CGMR", []string{"OK"}); err == nil {
+		t.Fatal("result code alone accepted as a value line")
+	}
 	value, err = atLinesToText("AT*REGRW=r,8030F2B8", []string{"*REGRW: 8030F2B8, 7E4065DC"})
 	if err != nil || value != "*REGRW: 8030F2B8, 7E4065DC" {
 		t.Fatalf("%q %v", value, err)

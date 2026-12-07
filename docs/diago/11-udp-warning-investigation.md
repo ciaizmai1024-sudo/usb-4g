@@ -1,0 +1,5 @@
+# sipgo UDP reference-count warning investigation
+
+Dependency remains sipgo v1.7.2 (Diago v0.42.2 unchanged). The warning is emitted by `sip/transport_udp.go` `UDPConnection.TryClose` after decrementing a non-listener connection refcount below zero; the code logs and returns without another socket close. Five loopback dialog runs passed; the warning reappeared on four runs (including between successive runs). Removing the test's deferred Diago client `Close()` experimentally did not eliminate it. The removal was reverted: sipgo documents `DialogClientSession.Close` as required, and successful `WriteBye` also defers its own underlying close. This experiment does not establish root cause, harmlessness, or leak absence; asynchronous transaction/transport cleanup and shutdown ordering remain suspects.
+
+No dependency upgrade or upstream modification was made. Before production, reproduce with captured stack/ref transitions in a disposable instrumented dependency copy, verify no leaked descriptors and correct transaction lifetime over repeated calls, and run concurrency tests on supported race-detector architecture.

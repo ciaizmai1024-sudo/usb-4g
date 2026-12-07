@@ -110,6 +110,104 @@ func TestAudioBridgeDuplexAndCancel(t *testing.T) {
 		t.Fatal("reused")
 	}
 }
+func TestAudioBridgeLongDuplexBoundedFake(t *testing.T) {
+	media := &channelMedia{in: make(chan []byte, 4), out: make(chan []byte, 4), closed: make(chan struct{})}
+	modem := &channelModem{capture: make(chan []int16, 4), inject: make(chan []int16, 4), closed: make(chan struct{})}
+	b, e := NewAudioBridge(&NegotiatedPCMU{Reader: media, Writer: media}, modem, 0, media.Close)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- b.Run(ctx) }()
+	const frames = 500
+	for i := 0; i < frames; i++ {
+		packet := make([]byte, 160)
+		for j := range packet {
+			packet[j] = byte(i + j)
+		}
+		stereo := make([]int16, 640)
+		for j := range stereo {
+			stereo[j] = int16(i + j)
+		}
+		select {
+		case media.in <- packet:
+		case <-ctx.Done():
+			t.Fatal("uplink enqueue timeout")
+		}
+		select {
+		case modem.capture <- stereo:
+		case <-ctx.Done():
+			t.Fatal("downlink enqueue timeout")
+		}
+		select {
+		case frame := <-modem.inject:
+			if len(frame) != 80 {
+				t.Fatal("uplink frame size")
+			}
+		case <-ctx.Done():
+			t.Fatal("uplink timeout")
+		}
+		select {
+		case frame := <-media.out:
+			if len(frame) != 160 {
+				t.Fatal("downlink frame size")
+			}
+		case <-ctx.Done():
+			t.Fatal("downlink timeout")
+		}
+	}
+	cancel()
+	select {
+	case e = <-done:
+		if !errors.Is(e, context.Canceled) {
+			t.Fatal(e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cleanup timeout")
+	}
+	if s := b.Stats(); s.PacketsIn != frames || s.PacketsOut != frames {
+		t.Fatal(s)
+	}
+}
+func TestAudioBridgeRejectsMalformedInputAndRestores(t *testing.T) {
+	for _, bad := range []string{"pcmu", "pcm"} {
+		t.Run(bad, func(t *testing.T) {
+			media := &channelMedia{in: make(chan []byte, 1), out: make(chan []byte, 1), closed: make(chan struct{})}
+			modem := &channelModem{capture: make(chan []int16, 1), inject: make(chan []int16, 1), closed: make(chan struct{})}
+			b, e := NewAudioBridge(&NegotiatedPCMU{Reader: media, Writer: media}, modem, 0, media.Close)
+			if e != nil {
+				t.Fatal(e)
+			}
+			done := make(chan error, 1)
+			go func() { done <- b.Run(context.Background()) }()
+			if bad == "pcmu" {
+				media.in <- make([]byte, 159)
+			} else {
+				modem.capture <- make([]int16, 639)
+			}
+			select {
+			case e = <-done:
+				if e == nil {
+					t.Fatal("malformed audio accepted")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("bridge did not stop")
+			}
+			select {
+			case <-media.closed:
+			default:
+				t.Error("media left open")
+			}
+			select {
+			case <-modem.closed:
+			default:
+				t.Error("modem left open")
+			}
+		})
+	}
+}
 func TestAudioBridgeCleanupError(t *testing.T) {
 	media := &channelMedia{in: make(chan []byte, 1), out: make(chan []byte, 1), closed: make(chan struct{})}
 	modem := &channelModem{capture: make(chan []int16), inject: make(chan []int16), closed: make(chan struct{}), closeErr: errors.New("restore failed")}

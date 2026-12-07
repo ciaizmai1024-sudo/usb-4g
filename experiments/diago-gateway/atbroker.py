@@ -28,7 +28,7 @@ MAX_CLIENTS=8
 TIMEOUT=10.0
 FINAL={b'OK',b'ERROR',b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'}
 SAFE_APP=re.compile(rb'AT(?:[+*][A-Z0-9_]+(?:\?|=\?|=[0-9A-Z,?" _.-]+)?|E[01]|V[01]|Q[01])?\Z')
-URC_PREFIX=(b'+CMTI:',b'+CMT:',b'+CDS:',b'+CBM:',b'+CLIP:',b'+CRING:',b'+CEND:',b'+CREG:',b'+CEREG:',b'+CGEV:',b'+CLCC:')
+URC_PREFIX=(b'+CMTI:',b'+CMT:',b'+CDS:',b'+CBM:',b'+CLIP:',b'+CRING:',b'+CEND:',b'+CCWA:',b'+CREG:',b'+CEREG:',b'+CGEV:',b'+CLCC:')
 
 @dataclass
 class Transaction:
@@ -122,17 +122,21 @@ class Broker:
                 # One outstanding request per connection; concurrent pipelining
                 # could scramble response ownership after disconnect/reconnect.
                 self.drop(c);return
-            if method=='modem.status':self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous}});return
+            if method=='modem.status':
+                if 'number' in obj:raise ValueError()
+                self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous}});return
             number=obj.get('number','')
             if not isinstance(number,str):raise ValueError()
+            if not isinstance(method,str):raise ValueError()
             if method not in ('call.status','call.dial','call.hangup'):
                 self.reply(c,{'id':ident,'error':'method disabled in isolated prototype'});return
             if method=='call.dial':
                 if not self.authorized_number or number!=self.authorized_number or self.dial_used or self.dial_pending or self.clients[c]['start'] is None:
                     self.reply(c,{'id':ident,'error':'test dial denied'});return
-                self.call_owner_pid=self.clients[c]['pid'];self.call_owner_start=self.clients[c]['start']
             elif number:
                 self.reply(c,{'id':ident,'error':'unexpected number'});return
+            if self.cleanup_pending:
+                self.reply(c,{'id':ident,'error':'call cleanup in progress'});return
             if method=='call.hangup' and not self.dial_started:
                 self.reply(c,{'id':ident,'error':'no test call to hang up'});return
             if method=='call.hangup' and (self.clients[c]['pid'],self.clients[c]['start'])!=(self.call_owner_pid,self.call_owner_start):
@@ -144,7 +148,9 @@ class Broker:
             if self.sms_continuation and self.active:self.reply(c,{'id':ident,'error':'SMS continuation in progress'});return
             if len(self.queue)>=MAX_QUEUE:self.reply(c,{'id':ident,'error':'queue full'});return
             command = b'AT+CLCC\r' if method in ('call.status','call.dial') else b'AT+CHUP\r'
-            if method=='call.dial':self.dial_pending=True
+            if method=='call.dial':
+                self.dial_pending=True
+                self.call_owner_pid=self.clients[c]['pid'];self.call_owner_start=self.clients[c]['start']
             self.clients[c]['busy']=True
             self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method=method,number=number,stage='preflight' if method=='call.dial' else ''));self.pump()
         except (ValueError,TypeError,json.JSONDecodeError):self.reply(c,{'error':'invalid request'})
@@ -197,7 +203,7 @@ class Broker:
         while b'\n' in self.modbuf:
             raw,_,tail=self.modbuf.partition(b'\n');self.modbuf=bytearray(tail);line=bytes(raw).strip().upper();wire=bytes(raw)+b'\n'
             final=line in FINAL or line.startswith((b'+CME ERROR',b'+CMS ERROR'))
-            if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CEND:')) or line==b'NO CARRIER':
+            if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CEND:',b'+CCWA:')) or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'):
                 self.call_urc_epoch+=1
                 if self.active and self.active.method=='call.dial' and self.active.stage=='preflight':
                     self.active.stage='preflight_dirty'
@@ -253,7 +259,7 @@ class Broker:
         return self.call_owner_pid is not None and self.process_start(self.call_owner_pid)==self.call_owner_start
     def guard_owner(self):
         if not self.dial_started:return
-        if self.owner_alive() and time.monotonic()<self.call_deadline:return
+        if not self.cleanup_pending and self.owner_alive() and time.monotonic()<self.call_deadline:return
         if self.failed or self.ambiguous:
             if not self.failed:self.fail('owner death or deadline in ambiguous state; cleanup unconfirmed')
             return

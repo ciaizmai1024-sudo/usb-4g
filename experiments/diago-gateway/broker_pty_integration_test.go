@@ -75,7 +75,7 @@ while True:
 	if e != nil || !strings.HasPrefix(ready, "FAKE_APP_PTY=") {
 		t.Fatalf("broker start %q %v", ready, e)
 	}
-	client, e := NewBrokerClient(path, time.Second)
+	client, e := NewBrokerClientForProcess(path, time.Second, uint32(os.Geteuid()), int32(broker.Process.Pid))
 	if e != nil {
 		t.Fatal(e)
 	}

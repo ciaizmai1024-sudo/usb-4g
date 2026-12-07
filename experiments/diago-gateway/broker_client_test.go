@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -53,6 +55,42 @@ func TestBrokerClientStructuredAndMismatchedID(t *testing.T) {
 	b, _ = NewBrokerClient(path2, time.Second)
 	if _, e = b.request(context.Background(), "call.status", ""); e == nil {
 		t.Fatal("mismatched response")
+	}
+}
+func TestBrokerClientRefusesWrongPeerBeforeSending(t *testing.T) {
+	var received atomic.Bool
+	path := fakeBroker(t, func(r brokerRequest) string { received.Store(true); return `{}` })
+	b, e := NewBrokerClientForUID(path, time.Second, uint32(os.Geteuid())+1)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = b.request(context.Background(), "call.dial", "10010"); e == nil {
+		t.Fatal("wrong UID accepted")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if received.Load() {
+		t.Fatal("request sent before peer check")
+	}
+}
+func TestBrokerClientPinsPeerPID(t *testing.T) {
+	path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[]}}`, r.ID) })
+	uid, pid := uint32(os.Geteuid()), int32(os.Getpid())
+	b, e := NewBrokerClientForProcess(path, time.Second, uid, pid)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = b.request(context.Background(), "call.status", ""); e != nil {
+		t.Fatal(e)
+	}
+	b, e = NewBrokerClientForProcess(path, time.Second, uid, pid+1)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = b.request(context.Background(), "call.status", ""); e == nil {
+		t.Fatal("wrong PID accepted")
+	}
+	if _, e = NewBrokerClientForProcess(path, time.Second, uid, 0); e == nil {
+		t.Fatal("missing PID accepted")
 	}
 }
 func TestBrokerClientCancel(t *testing.T) {

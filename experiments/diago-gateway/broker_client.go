@@ -22,13 +22,33 @@ type BrokerClient struct {
 	path    string
 	next    atomic.Uint64
 	timeout time.Duration
+	peerUID uint32
+	peerPID int32
 }
 
 func NewBrokerClient(path string, timeout time.Duration) (*BrokerClient, error) {
+	return NewBrokerClientForUID(path, timeout, uint32(os.Geteuid()))
+}
+
+// NewBrokerClientForUID expects the connected broker to have this effective
+// UID. Unix credentials do not prove executable identity or lease ownership.
+func NewBrokerClientForUID(path string, timeout time.Duration, uid uint32) (*BrokerClient, error) {
+	return newBrokerClient(path, timeout, uid, 0)
+}
+
+// NewBrokerClientForProcess additionally pins a previously established local
+// process ID. PID reuse is possible: callers still need generation/lease checks.
+func NewBrokerClientForProcess(path string, timeout time.Duration, uid uint32, pid int32) (*BrokerClient, error) {
+	if pid <= 0 {
+		return nil, errors.New("invalid broker pid")
+	}
+	return newBrokerClient(path, timeout, uid, pid)
+}
+func newBrokerClient(path string, timeout time.Duration, uid uint32, pid int32) (*BrokerClient, error) {
 	if !strings.HasPrefix(path, "/") || timeout <= 0 || timeout > 10*time.Second {
 		return nil, errors.New("invalid broker path or timeout")
 	}
-	return &BrokerClient{path: path, timeout: timeout}, nil
+	return &BrokerClient{path: path, timeout: timeout, peerUID: uid, peerPID: pid}, nil
 }
 
 type brokerRequest struct {
@@ -58,6 +78,9 @@ func (b *BrokerClient) request(ctx context.Context, method, number string) (brok
 		return empty, err
 	}
 	defer conn.Close()
+	if err = verifyBrokerPeer(conn, b.peerUID, b.peerPID); err != nil {
+		return empty, fmt.Errorf("untrusted broker peer: %w", err)
+	}
 	deadline, _ := ctx.Deadline()
 	if err = conn.SetDeadline(deadline); err != nil {
 		return empty, err
@@ -105,9 +128,8 @@ func (b *BrokerClient) request(ctx context.Context, method, number string) (brok
 	return *res.Result, nil
 }
 
-// SocketInfo checks only local filesystem metadata. Socket path ownership,
-// SO_PEERCRED verification, server authorization and TOCTOU handling must be
-// implemented before production use.
+// SocketInfo checks only local filesystem metadata. Connected peer UID is
+// checked independently; neither check proves executable or lease identity.
 func (b *BrokerClient) SocketInfo() error {
 	info, e := os.Lstat(b.path)
 	if e != nil {

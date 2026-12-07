@@ -3,9 +3,11 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -39,13 +41,19 @@ func parseCalls(lines []string) ([]cellCall, error) {
 	return calls, nil
 }
 
-// brokerCell is currently usable only with the isolated PTY broker. The broker
-// simulates dial/hangup but cannot release a post-hangup lease, so cleanup
-// remains uncertain. Integration requires a generation-bound call lease;
-// CLCC-to-Dial races incoming calls and must never run on a live device.
+// brokerCell talks to the isolated AT broker. Every response must carry the
+// broker's generation (its start plus, for a real device, the USB generation),
+// and a dial must yield a lease that this controller then presents for hangup
+// and for the idle acknowledgement. A generation change or a lease it does not
+// hold is never repaired by retry: the line stays locked until reconciliation.
 type brokerCell struct {
 	client *BrokerClient
 	poll   time.Duration
+
+	mu         sync.Mutex
+	generation string
+	lease      string
+	broken     string
 }
 
 func newBrokerCell(c *BrokerClient) *brokerCell {
@@ -53,30 +61,88 @@ func newBrokerCell(c *BrokerClient) *brokerCell {
 }
 
 // NewBrokerCell returns the broker-backed cellular controller used by the
-// experimental gateway binary. Dialing and hangup remain gated by the broker's
-// one-shot authorization, owner binding and call-identity latches.
+// gateway command. Dialing and hangup remain gated by the broker's one-shot
+// authorization, owner binding, call-identity latches and call lease.
 func NewBrokerCell(c *BrokerClient) CellController { return newBrokerCell(c) }
-func (b *brokerCell) calls(ctx context.Context) ([]cellCall, error) {
-	r, e := b.client.request(ctx, "call.status", "")
-	if e != nil {
-		return nil, e
+
+func (b *brokerCell) fail(format string, args ...any) error {
+	reason := fmt.Sprintf(format, args...)
+	b.mu.Lock()
+	b.broken = reason
+	b.mu.Unlock()
+	return errors.Join(ErrBrokerOutcomeUncertain, errors.New(reason))
+}
+func (b *brokerCell) locked() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.broken != "" {
+		return errors.Join(ErrBrokerOutcomeUncertain, errors.New("line locked: "+b.broken))
 	}
-	if r.Final != "OK" || r.Calls == nil || r.Connected != nil || r.Ambiguous != nil {
-		return nil, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid CLCC result"))
+	return nil
+}
+
+// status returns a validated call-status result.
+func (b *brokerCell) status(ctx context.Context, lease string) (brokerResult, error) {
+	if err := b.locked(); err != nil {
+		return brokerResult{}, err
+	}
+	r, e := b.client.requestWith(ctx, "call.status", "", "", lease)
+	if e != nil {
+		return brokerResult{}, e
+	}
+	if r.Final != "OK" || r.Calls == nil || r.Connected != nil || r.Ambiguous != nil || r.Generation == "" {
+		return brokerResult{}, b.fail("invalid CLCC result")
+	}
+	b.mu.Lock()
+	held := b.generation
+	b.mu.Unlock()
+	if held == "" {
+		b.mu.Lock()
+		b.generation = r.Generation
+		b.mu.Unlock()
+	} else if held != r.Generation {
+		return brokerResult{}, b.fail("broker or device generation changed")
+	}
+	return r, nil
+}
+func (b *brokerCell) calls(ctx context.Context, lease string) ([]cellCall, error) {
+	r, err := b.status(ctx, lease)
+	if err != nil {
+		return nil, err
 	}
 	calls, err := parseCalls(r.Calls)
 	if err != nil {
-		return nil, errors.Join(ErrBrokerOutcomeUncertain, err)
+		return nil, b.join("malformed call list")
 	}
 	return calls, nil
 }
+
+// join marks an ambiguous outcome without discarding an existing lock reason.
+func (b *brokerCell) join(format string, args ...any) error {
+	reason := fmt.Sprintf(format, args...)
+	b.mu.Lock()
+	if b.broken == "" {
+		b.broken = reason
+	}
+	b.mu.Unlock()
+	return errors.Join(ErrBrokerOutcomeUncertain, errors.New(reason))
+}
 func (b *brokerCell) ConfirmIdle(ctx context.Context) error {
-	c, e := b.calls(ctx)
+	calls, e := b.calls(ctx, "")
 	if e != nil {
 		return e
 	}
-	if len(c) != 0 {
+	if len(calls) != 0 {
 		return errors.New("cell not idle")
+	}
+	b.mu.Lock()
+	held, lease := b.generation, b.lease
+	b.mu.Unlock()
+	if held == "" {
+		return b.fail("broker generation missing")
+	}
+	if lease != "" {
+		return b.fail("an unreleased call lease exists; reconcile before dialing")
 	}
 	return nil
 }
@@ -84,20 +150,33 @@ func (b *brokerCell) Dial(ctx context.Context, n string) error {
 	if !allowedNumber.MatchString(n) {
 		return errors.New("invalid number")
 	}
-	r, e := b.client.request(ctx, "call.dial", n)
+	if err := b.locked(); err != nil {
+		return err
+	}
+	r, e := b.client.requestWith(ctx, "call.dial", n, "", "")
 	if e != nil {
 		return e
 	}
-	if r.Final != "OK" || r.Calls == nil || len(r.Calls) != 0 || r.Connected != nil || r.Ambiguous != nil {
-		return errors.Join(ErrBrokerOutcomeUncertain, errors.New("dial not confirmed"))
+	if r.Final != "OK" || r.Calls == nil || len(r.Calls) != 0 || r.Connected != nil || r.Ambiguous != nil ||
+		r.Generation == "" || r.Lease == "" || len(r.Lease) > 64 {
+		return b.fail("dial not confirmed")
 	}
+	b.mu.Lock()
+	if b.generation == "" {
+		b.generation = r.Generation
+	}
+	b.lease = r.Lease
+	b.mu.Unlock()
 	return nil
 }
 func (b *brokerCell) WaitActive(ctx context.Context) error {
 	timer := time.NewTicker(b.poll)
 	defer timer.Stop()
 	for {
-		calls, e := b.calls(ctx)
+		b.mu.Lock()
+		lease := b.lease
+		b.mu.Unlock()
+		calls, e := b.calls(ctx, lease)
 		if e != nil {
 			return e
 		}
@@ -128,15 +207,44 @@ func (b *brokerCell) WaitActive(ctx context.Context) error {
 	}
 }
 func (b *brokerCell) Hangup(ctx context.Context) error {
-	r, e := b.client.request(ctx, "call.hangup", "")
+	b.mu.Lock()
+	lease := b.lease
+	b.mu.Unlock()
+	if lease == "" {
+		return b.fail("no call lease to present for hangup")
+	}
+	r, e := b.client.requestWith(ctx, "call.hangup", "", "", lease)
 	if e != nil {
 		return e
 	}
-	if r.Final != "OK" || r.Calls == nil || len(r.Calls) != 0 || r.Connected != nil || r.Ambiguous != nil {
-		return errors.Join(ErrBrokerOutcomeUncertain, errors.New("hangup not confirmed"))
+	if r.Final != "OK" || r.Calls == nil || len(r.Calls) != 0 || r.Connected != nil || r.Ambiguous != nil ||
+		r.Generation == "" || r.Lease == "" {
+		return b.join("hangup not confirmed")
 	}
 	return nil
 }
-func (b *brokerCell) ConfirmIdleAfterHangup(ctx context.Context) error { return b.ConfirmIdle(ctx) }
+
+// ConfirmIdleAfterHangup closes the lease. The broker only reports the release
+// after the idle reply has left it, so this is the boundary that makes a
+// finished call verifiable instead of permanently uncertain.
+func (b *brokerCell) ConfirmIdleAfterHangup(ctx context.Context) error {
+	b.mu.Lock()
+	lease := b.lease
+	b.mu.Unlock()
+	if lease == "" {
+		return b.fail("no call lease to acknowledge")
+	}
+	r, e := b.status(ctx, lease)
+	if e != nil {
+		return e
+	}
+	if r.Final != "OK" || r.Calls == nil || len(r.Calls) != 0 || !r.LeaseReleased || r.Lease != lease {
+		return b.join("idle not acknowledged against the call lease")
+	}
+	b.mu.Lock()
+	b.lease = ""
+	b.mu.Unlock()
+	return nil
+}
 
 var _ CellController = (*brokerCell)(nil)

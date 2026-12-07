@@ -24,7 +24,7 @@ func TestParseCLCCStrict(t *testing.T) {
 	}
 }
 func TestBrokerCellRejectsMissingOrConflictingCallList(t *testing.T) {
-	for _, result := range []string{`{"final":"OK"}`, `{"final":"OK","calls":null}`, `{"final":"OK","calls":[],"connected":true}`} {
+	for _, result := range []string{`{"final":"OK"}`, `{"final":"OK","calls":null}`, `{"final":"OK","calls":[],"connected":true}`, `{"final":"OK","calls":[],"generation":""}`} {
 		t.Run(result, func(t *testing.T) {
 			path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":%s}`, r.ID, result) })
 			client, _ := NewBrokerClient(path, time.Second)
@@ -47,7 +47,7 @@ func TestBrokerCellStateAndSafety(t *testing.T) {
 	path := fakeBroker(t, func(r brokerRequest) string {
 		switch r.Method {
 		case "call.status":
-			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":["+CLCC: 1,0,0,0,0"]}}`, r.ID)
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":["+CLCC: 1,0,0,0,0"],"generation":"g1"}}`, r.ID)
 		default:
 			return fmt.Sprintf(`{"id":%d,"error":"disabled"}`, r.ID)
 		}
@@ -65,5 +65,117 @@ func TestBrokerCellStateAndSafety(t *testing.T) {
 	}
 	if e := cell.Dial(context.Background(), "10010"); !errors.Is(e, ErrBrokerOutcomeUncertain) {
 		t.Fatal("fake broker allowed dial", e)
+	}
+}
+
+func TestBrokerCellLeaseLifecycle(t *testing.T) {
+	var sawLease, sawHangupLease, sawAckLease string
+	path := fakeBroker(t, func(r brokerRequest) string {
+		switch r.Method {
+		case "call.status":
+			sawLease = r.Lease
+			if r.Lease == "L1" {
+				return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"lease":"L1","lease_released":true,"generation":"g1"}}`, r.ID)
+			}
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"generation":"g1"}}`, r.ID)
+		case "call.dial":
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"lease":"L1","generation":"g1"}}`, r.ID)
+		case "call.hangup":
+			sawHangupLease = r.Lease
+			if r.Lease == "" {
+				return fmt.Sprintf(`{"id":%d,"error":"call lease mismatch"}`, r.ID)
+			}
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"lease":"L1","generation":"g1"}}`, r.ID)
+		}
+		return fmt.Sprintf(`{"id":%d,"error":"disabled"}`, r.ID)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	if e := cell.ConfirmIdle(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	if e := cell.Dial(context.Background(), "10010"); e != nil {
+		t.Fatal(e)
+	}
+	if e := cell.Hangup(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	if sawHangupLease != "L1" {
+		t.Fatalf("hangup presented lease %q", sawHangupLease)
+	}
+	if e := cell.ConfirmIdleAfterHangup(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	if sawAckLease != "L1" && sawLease != "L1" {
+		t.Fatalf("idle acknowledgement did not carry the lease: %q", sawLease)
+	}
+	// The lease is closed, so the line may be used again by policy alone.
+	if e := cell.ConfirmIdle(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestBrokerCellIdleWithoutLeaseAckStaysUncertain(t *testing.T) {
+	path := fakeBroker(t, func(r brokerRequest) string {
+		switch r.Method {
+		case "call.dial":
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"lease":"L9","generation":"g1"}}`, r.ID)
+		case "call.hangup":
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"lease":"L9","generation":"g1"}}`, r.ID)
+		case "call.status":
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"lease":"L9","generation":"g1"}}`, r.ID)
+		}
+		return fmt.Sprintf(`{"id":%d,"error":"disabled"}`, r.ID)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	if e := cell.Dial(context.Background(), "10010"); e != nil {
+		t.Fatal(e)
+	}
+	if e := cell.Hangup(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	if e := cell.ConfirmIdleAfterHangup(context.Background()); !errors.Is(e, ErrBrokerOutcomeUncertain) {
+		t.Fatalf("lease without release flag accepted: %v", e)
+	}
+	if e := cell.ConfirmIdle(context.Background()); e == nil {
+		t.Fatal("locked line accepted new work")
+	}
+}
+
+func TestBrokerCellGenerationChangeLocksLine(t *testing.T) {
+	calls := 0
+	path := fakeBroker(t, func(r brokerRequest) string {
+		calls++
+		gen := "g1"
+		if calls > 1 {
+			gen = "g2"
+		}
+		return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"generation":%q}}`, r.ID, gen)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	if e := cell.ConfirmIdle(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	if e := cell.ConfirmIdle(context.Background()); !errors.Is(e, ErrBrokerOutcomeUncertain) {
+		t.Fatalf("generation change accepted: %v", e)
+	}
+	if e := cell.Dial(context.Background(), "10010"); !errors.Is(e, ErrBrokerOutcomeUncertain) {
+		t.Fatalf("dial after generation change accepted: %v", e)
+	}
+}
+
+func TestBrokerCellDialRequiresLease(t *testing.T) {
+	path := fakeBroker(t, func(r brokerRequest) string {
+		return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"generation":"g1"}}`, r.ID)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	if e := cell.Dial(context.Background(), "10010"); !errors.Is(e, ErrBrokerOutcomeUncertain) {
+		t.Fatalf("dial without lease accepted: %v", e)
+	}
+	if e := cell.Hangup(context.Background()); !errors.Is(e, ErrBrokerOutcomeUncertain) {
+		t.Fatalf("hangup without lease accepted: %v", e)
 	}
 }

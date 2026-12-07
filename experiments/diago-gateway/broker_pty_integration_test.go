@@ -214,12 +214,14 @@ while True:
 	}
 	select {
 	case e = <-finished:
-		if !errors.Is(e, ErrBrokerOutcomeUncertain) {
-			t.Fatalf("cleanup must remain uncertain without lease acknowledgement: %v", e)
+		// With the broker-issued lease the idle release is acknowledged, so the
+		// coordinator can confirm the line is free instead of locking forever.
+		if e != nil && !errors.Is(e, context.Canceled) {
+			t.Fatalf("cleanup not confirmed: %v", e)
 		}
 		phase, _ := c.machine.State()
-		if phase != CallUncertain {
-			t.Fatalf("unconfirmed idle marked %v", phase)
+		if phase != CallIdle {
+			t.Fatalf("confirmed idle recorded as %v", phase)
 		}
 	case <-ctx.Done():
 		t.Fatal("call cleanup timeout")

@@ -37,5 +37,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "status unavailable")
 		os.Exit(1)
 	}
-	fmt.Printf("connected=%t ambiguous=%t\n", status.Connected, status.Ambiguous)
+	// The generation binds the broker start to the device generation: it changes
+	// when the broker restarts or the modem re-enumerates, which is what lets a
+	// later reconciliation detect that a previous lease is no longer valid.
+	fmt.Printf("connected=%t ambiguous=%t lease_present=%t generation=%s\n",
+		status.Connected, status.Ambiguous, status.LeasePresent, status.Generation)
 }

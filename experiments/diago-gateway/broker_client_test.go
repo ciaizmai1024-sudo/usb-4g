@@ -99,7 +99,7 @@ func TestBrokerStatusRequiresCompleteBooleans(t *testing.T) {
 	for _, tc := range []struct {
 		result  string
 		wantErr bool
-	}{{`{"connected":true,"ambiguous":false}`, false}, {`{"connected":true}`, true}, {`{"ambiguous":false}`, true}, {`{}`, true}, {`{"connected":true,"ambiguous":false,"calls":[]}`, true}} {
+	}{{`{"connected":true,"ambiguous":false,"generation":"g1","lease_present":false}`, false}, {`{"connected":true,"ambiguous":false}`, true}, {`{"connected":true,"ambiguous":false,"generation":"g1"}`, true}, {`{"connected":true,"ambiguous":false,"generation":"","lease_present":false}`, true}, {`{"connected":true}`, true}, {`{"ambiguous":false}`, true}, {`{}`, true}, {`{"connected":true,"ambiguous":false,"calls":[]}`, true}} {
 		t.Run(tc.result, func(t *testing.T) {
 			path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":%s}`, r.ID, tc.result) })
 			b, e := NewBrokerClient(path, time.Second)
@@ -110,7 +110,7 @@ func TestBrokerStatusRequiresCompleteBooleans(t *testing.T) {
 			if (e != nil) != tc.wantErr {
 				t.Fatal(s, e)
 			}
-			if e == nil && (!s.Connected || s.Ambiguous) {
+			if e == nil && (!s.Connected || s.Ambiguous || s.Generation != "g1") {
 				t.Fatal(s)
 			}
 		})

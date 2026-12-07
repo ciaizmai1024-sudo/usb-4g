@@ -34,9 +34,13 @@ class BrokerTest(unittest.TestCase):
             r,_,_=select.select([fd],[],[],max(0,end-time.monotonic()))
             if r:data+=os.read(fd,4096)
         return data
-    def request(self,id,method,number=None):
+    def request(self,id,method,number=None,lease=None):
         req={'id':id,'method':method}
         if number is not None:req['number']=number
+        # The harness may read the in-process lease token directly; a real
+        # client only learns it from the dial result.
+        if method in ('call.hangup','call.status') and lease is None and self.b.call_lease:lease=self.b.call_lease['token']
+        if lease is not None:req['lease']=lease
         self.client.sendall(json.dumps(req).encode()+b'\n')
     def test_at_query_readonly_returns_bounded_lines(self):
         self.client.sendall(json.dumps({'id':7,'method':'at.query','command':'AT+CGMR'}).encode()+b'\n')
@@ -134,6 +138,49 @@ class BrokerTest(unittest.TestCase):
         for i,name in enumerate(['call.answer','event.subscribe']):
             self.request(i,name);self.assertIn('disabled',json.loads(self.client.recv(4096))['error'])
         self.assertEqual(self.read(self.master,b'\r',.1),b'')
+    def test_call_lease_round_trip_closes_confirmed(self):
+        self.request(200,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nOK\r\n');dial=json.loads(self.client.recv(4096))['result']
+        token=dial['lease'];self.assertEqual(dial['generation'],self.b.generation);self.assertTrue(token)
+        # A hangup without the lease must never touch the modem.
+        self.client.sendall(json.dumps({'id':201,'method':'call.hangup','lease':'wrong'}).encode()+b'\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'call lease mismatch')
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
+        self.client.sendall(json.dumps({'id':202,'method':'call.hangup','lease':token}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r')
+        os.write(self.master,b'\r\nNO CARRIER\r\nOK\r\n')
+        hung=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(hung['final'],'OK');self.assertEqual(hung['lease'],token)
+        self.assertTrue(self.b.dial_started);self.assertTrue(self.b.hangup_confirming)
+        # Status without presenting the lease is read-only and cannot close it.
+        self.client.sendall(json.dumps({'id':203,'method':'call.status'}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');answer=json.loads(self.client.recv(4096))
+        self.assertEqual(answer['error'],'idle unconfirmed; lease ack unavailable')
+        self.assertTrue(self.b.hangup_confirming)
+        # Presenting the lease on an undisturbed idle CLCC closes the call once
+        # the broker has actually written the reply.
+        self.client.sendall(json.dumps({'id':204,'method':'call.status','lease':token}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');released=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(released['final'],'OK');self.assertEqual(released['calls'],[])
+        self.assertTrue(released['lease_released']);self.assertEqual(released['lease'],token)
+        deadline=time.monotonic()+1
+        while self.b.call_lease is not None and time.monotonic()<deadline:time.sleep(.01)
+        self.assertIsNone(self.b.call_lease);self.assertFalse(self.b.dial_started);self.assertFalse(self.b.hangup_confirming)
+    def test_call_lease_status_is_readable_without_owning_it(self):
+        self.request(210,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nOK\r\n');token=json.loads(self.client.recv(4096))['result']['lease']
+        second=socket.socket(socket.AF_UNIX);second.settimeout(2);second.connect(self.path)
+        second.sendall(json.dumps({'id':1,'method':'call.status'}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 1,0,2,0,0\r\nOK\r\n')
+        seen=json.loads(second.recv(4096))['result']
+        # A different connection can observe the lease but not spend it.
+        self.assertEqual(seen['lease'],token);self.assertEqual(seen['generation'],self.b.generation)
+        second.close()
     def test_fake_one_shot_dial_and_hangup(self):
         self.request(1,'call.dial','99999');self.assertIn('denied',json.loads(self.client.recv(4096))['error'])
         self.request(2,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
@@ -280,15 +327,24 @@ class BrokerTest(unittest.TestCase):
         os.write(self.master,b'\r\nOK\r\n');self.request(102,'call.status')
         self.assertIn('unavailable',json.loads(self.client.recv(4096))['error'])
         self.assertEqual(self.read(self.master,b'AT+CLCC',.1),b'')
-    def test_hangup_status_never_releases_lease_without_ack(self):
+    def test_hangup_status_refuses_release_without_lease_or_with_incoming_urc(self):
         self.request(103,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
         os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
-        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
-        self.request(104,'call.hangup');self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r')
+        os.write(self.master,b'\r\nOK\r\n');token=json.loads(self.client.recv(4096))['result']['lease']
+        self.request(104,'call.hangup',lease=token);self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r')
         os.write(self.master,b'\r\nNO CARRIER\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
-        self.request(105,'call.status');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
-        os.write(self.master,b'\r\n+CEND: 0\r\nOK\r\n');self.assertIn('unconfirmed',json.loads(self.client.recv(4096))['error'])
+        # A status that does not present the lease cannot close the call.
+        self.client.sendall(json.dumps({'id':105,'method':'call.status'}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CEND: 0\r\nOK\r\n')
+        self.assertIn('unconfirmed',json.loads(self.client.recv(4096))['error'])
         self.assertTrue(self.b.dial_started);self.assertTrue(self.b.hangup_confirming)
+        # An incoming call while the idle query is open also refuses release.
+        self.client.sendall(json.dumps({'id':106,'method':'call.status','lease':token}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nRING\r\nOK\r\n')
+        self.assertIn('changed during query',json.loads(self.client.recv(4096))['error'])
+        self.assertIsNotNone(self.b.call_lease);self.assertTrue(self.b.hangup_confirming)
     def test_disconnect_after_dial_response_retains_call(self):
         self.request(106,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
         os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')

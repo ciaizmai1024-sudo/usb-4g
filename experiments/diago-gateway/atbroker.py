@@ -18,6 +18,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import selectors
 import socket
 import stat
@@ -92,6 +93,7 @@ class Transaction:
     method: str=''
     number: str=''
     stage: str=''
+    lease: str=''
     abandoned: bool=False
     urc_epoch: int=0
     send_epoch: int=0
@@ -134,6 +136,11 @@ class Broker:
         self.call_owner_pid=None;self.call_owner_start=None;self.call_max=60;self.call_deadline=None;self.cleanup_pending=False
         self.cleanup_deadline=None
         self.call_foreign=False;self.call_identity_uncertain=False;self.call_index=None
+        # A call lease binds one dial to one broker start (and, for a real
+        # device, one USB generation). It is the only way a caller can prove it
+        # owns the pending hangup confirmation, which is what makes a released
+        # call confirmable instead of permanently uncertain.
+        self.call_lease=None;self.generation=None;self.hangup_requested=False
         self.sel=selectors.DefaultSelector();self.clients={};self.queue=deque();self.active=None
         self.appbuf=bytearray();self.modbuf=bytearray();self.appout=bytearray();self.modout=bytearray()
         self.ambiguous=False;self.failed=None;self.closed=False;self.sms_continuation=False;self.app_deadline=None
@@ -142,6 +149,8 @@ class Broker:
         self.modem=-1;self.master=-1;self.slave=-1;self.server=None
     def start(self):
         if self.real: self.identity=device_identity(self.port, self.allow_pty_for_real_tests)
+        nonce=secrets.token_hex(8)
+        self.generation=nonce+';fake' if not self.real else nonce+';'+format(self.identity['rdev'],'x')+';'+(self.identity['usb'] or 'nosysfs')
         self.modem=os.open(self.port,os.O_RDWR|os.O_NOCTTY|os.O_NONBLOCK|os.O_CLOEXEC)
         try: fcntl.flock(self.modem,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
@@ -202,12 +211,12 @@ class Broker:
         if len(self.clients)>=MAX_CLIENTS:c.close();return
         pid,uid,_=struct.unpack('3i',c.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
         if uid!=os.geteuid():c.close();return
-        self.clients[c]={'in':bytearray(),'out':bytearray(),'busy':False,'pid':pid,'start':self.process_start(pid)};self.sel.register(c,selectors.EVENT_READ,'client')
+        self.clients[c]={'in':bytearray(),'out':bytearray(),'busy':False,'pid':pid,'start':self.process_start(pid),'releases':[]};self.sel.register(c,selectors.EVENT_READ,'client')
     def request(self,c,line):
         try:
             obj=json.loads(line)
             if not isinstance(obj,dict) or not isinstance(obj.get('id'),(str,int)) or isinstance(obj.get('id'),bool):raise ValueError()
-            if not set(obj).issubset({'id','method','number','command'}) or not {'id','method'}.issubset(obj):raise ValueError()
+            if not set(obj).issubset({'id','method','number','command','lease'}) or not {'id','method'}.issubset(obj):raise ValueError()
             ident=obj['id'];method=obj.get('method')
             if not isinstance(ident,(str,int)) or len(str(ident))>64:raise ValueError()
             if self.clients[c]['busy']:
@@ -217,7 +226,7 @@ class Broker:
             if not isinstance(method,str):raise ValueError()
             if method=='modem.status':
                 if 'number' in obj:raise ValueError()
-                self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous}});return
+                self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous,'generation':self.generation or '','lease_present':self.call_lease is not None}});return
             if method=='at.query':
                 # Read-only queries stay available while a call is active and
                 # even while hangup confirmation is pending; they never change
@@ -247,6 +256,13 @@ class Broker:
                 self.reply(c,{'id':ident,'error':'unexpected number'});return
             if self.cleanup_pending:
                 self.reply(c,{'id':ident,'error':'call cleanup in progress'});return
+            if method=='call.hangup':
+                lease=obj.get('lease')
+                if self.call_lease is None:
+                    self.reply(c,{'id':ident,'error':'no call lease is held'});return
+                if not isinstance(lease,str) or len(lease)>64 or not secrets.compare_digest(lease,self.call_lease['token']):
+                    self.reply(c,{'id':ident,'error':'call lease mismatch'});return
+            presenting=obj.get('lease') if isinstance(obj.get('lease'),str) else ''
             if method=='call.hangup' and not self.dial_started:
                 self.reply(c,{'id':ident,'error':'no test call to hang up'});return
             if method=='call.hangup' and (self.call_foreign or self.call_identity_uncertain):
@@ -265,7 +281,7 @@ class Broker:
                 self.dial_pending=True
                 self.call_owner_pid=self.clients[c]['pid'];self.call_owner_start=self.clients[c]['start']
             self.clients[c]['busy']=True
-            self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method=method,number=number,stage='preflight' if method=='call.dial' else ''));self.pump()
+            self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method=method,number=number,stage='preflight' if method=='call.dial' else '',lease=presenting));self.pump()
         except (ValueError,TypeError,json.JSONDecodeError):self.reply(c,{'error':'invalid request'})
     def pump(self):
         if self.active or self.failed or self.ambiguous or self.cleanup_pending or self.appbuf or self.modbuf or self.sms_continuation or getattr(self,'_feeding_app',False) or not self.queue:return
@@ -275,6 +291,7 @@ class Broker:
             if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'error':'queue timeout'})
             self.pump();return
         self.active=tx;tx.urc_epoch=self.call_activity_epoch;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command)
+        if tx.method in ('call.hangup','owner.cleanup'):self.hangup_requested=True
     def from_app(self,data):
         if self.active and self.active.owner=='ipc' and self.appbuf:
             self.fail('partial app command raced IPC');return
@@ -331,7 +348,11 @@ class Broker:
                 if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CCWA:')):
                     self.call_activity_epoch+=1
                     if self.dial_started:self.call_foreign=True
-                if self.dial_started and (line.startswith(b'+CEND:') or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE')):
+                if self.dial_started and (line.startswith(b'+CEND:') or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE')) and not self.hangup_requested:
+                    # A remote-end event while we still own the call means the
+                    # call we dialed is no longer the one we can account for.
+                    # While our own CHUP is already in flight the same event is
+                    # the expected completion, not a foreign call.
                     self.call_identity_uncertain=True
                 if self.active and self.active.method=='call.dial' and self.active.stage=='preflight':
                     self.active.stage='preflight_dirty'
@@ -390,7 +411,7 @@ class Broker:
                     if tx.stage=='hangup':
                         tx.stage='idle';tx.command=b'AT+CLCC\r';tx.lines=[];tx.urc_epoch=self.call_activity_epoch;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
                     if tx.lines or tx.urc_epoch!=self.call_activity_epoch:self.fail('owner cleanup idle unconfirmed');continue
-                    self.dial_started=False;self.call_deadline=None;self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_confirming=False;self.active=None;self.pump();continue
+                    self.dial_started=False;self.call_deadline=None;self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_confirming=False;self.call_lease=None;self.call_index=None;self.hangup_requested=False;self.active=None;self.pump();continue
                 if tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty'):
                     self.dial_pending=False
                     if tx.trailing_boundary:
@@ -401,6 +422,15 @@ class Broker:
                     # other IPC, but it cannot atomically exclude a network
                     # arrival after CLCC. This remains PTY-only simulation.
                     self.dial_used=True;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_activity_epoch;tx.send_epoch=self.call_urc_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
+                if tx.method=='call.dial' and tx.stage=='dial':
+                    # The dial command is complete. Issue the lease only now, so
+                    # it cannot be claimed before ATD was both written and
+                    # answered, and only for the connection that dialed.
+                    if line!=b'OK' or not self.dial_started or self.call_lease is not None:
+                        self.reply(tx.client,{'id':tx.ident,'error':'dial not confirmed'});self.active=None;self.pump();continue
+                    self.call_lease={'token':secrets.token_hex(12),'owner':(self.call_owner_pid,self.call_owner_start)}
+                    self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines,'lease':self.call_lease['token'],'generation':self.generation}})
+                    self.active=None;self.pump();continue
                 if tx.method=='call.status' and self.dial_started and (line!=b'OK' or (not tx.lines and not self.hangup_confirming)):self.call_identity_uncertain=True
                 if tx.method=='call.status' and tx.urc_epoch!=self.call_activity_epoch:
                     self.reply(tx.client,{'id':tx.ident,'error':'call state changed during query'});self.active=None;self.pump();continue
@@ -408,19 +438,40 @@ class Broker:
                     self.reply(tx.client,{'id':tx.ident,'error':'call identity unconfirmed'});self.active=None;self.pump();continue
                 if tx.method=='call.hangup' and line==b'OK':self.hangup_confirming=True
                 if tx.method=='call.status' and self.hangup_confirming:
-                    # No lease-bound acknowledgement yet. Never present a
-                    # definitive idle result or release ownership solely from
-                    # a response whose delivery cannot be established.
-                    self.reply(tx.client,{'id':tx.ident,'error':'idle unconfirmed; lease ack unavailable'});self.active=None;self.pump();continue
+                    # A hangup confirmation may only be closed by the owner of
+                    # the current lease, on an idle CLCC that was not disturbed
+                    # by any URC, and only once the reply has actually been
+                    # written to that client socket. Until then the call stays
+                    # pending and further call work remains locked.
+                    lease=self.call_lease
+                    owner_ok=lease is not None and tx.client in self.clients and (self.clients[tx.client]['pid'],self.clients[tx.client]['start'])==lease['owner'] and tx.lease==lease['token']
+                    idle_clean=not tx.lines and tx.urc_epoch==self.call_activity_epoch and not self.call_foreign and not self.call_identity_uncertain and not self.cleanup_pending and line==b'OK'
+                    if owner_ok and idle_clean:
+                        self.clients[tx.client]['releases'].append(lease['token'])
+                        self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':[],'lease':lease['token'],'lease_released':True,'generation':self.generation}})
+                    else:
+                        self.reply(tx.client,{'id':tx.ident,'error':'idle unconfirmed; lease ack unavailable'})
+                    self.active=None;self.pump();continue
                 if tx.owner=='ipc' and tx.method=='at.query':
                     if line!=b'OK' or tx.client not in self.clients:
                         self.reply(tx.client,{'id':tx.ident,'error':'query not confirmed'})
                     else:
                         self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'lines':tx.lines}})
-                elif tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines}})
+                elif tx.owner=='ipc':
+                    result={'final':line.decode(),'calls':tx.lines}
+                    if self.call_lease:result['lease']=self.call_lease['token']
+                    if self.generation:result['generation']=self.generation
+                    self.reply(tx.client,{'id':tx.ident,'result':result})
                 self.active=None;self.pump()
         if self.active and self.active.method=='call.dial' and self.active.stage=='preflight_tail':
             self.fail('dial preflight boundary unconfirmed')
+    def apply_release(self,tokens):
+        """Close a hangup confirmation only after its reply left this broker."""
+        lease=self.call_lease
+        if lease is None or lease['token'] not in set(tokens):return
+        if not self.hangup_confirming:return
+        self.call_lease=None;self.dial_started=False;self.hangup_confirming=False;self.call_index=None;self.call_deadline=None
+        self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_requested=False
     def owner_alive(self):
         return self.call_owner_pid is not None and self.process_start(self.call_owner_pid)==self.call_owner_start
     def guard_owner(self):
@@ -469,7 +520,11 @@ class Broker:
                                     line,_,rest=state['in'].partition(b'\n');state['in']=bytearray(rest);self.request(obj,line)
                             if obj in self.clients and mask&selectors.EVENT_WRITE:
                                 state=self.clients[obj];n=obj.send(state['out']);del state['out'][:n]
-                                if not state['out']:self.sel.modify(obj,selectors.EVENT_READ,'client')
+                                if not state['out']:
+                                    self.sel.modify(obj,selectors.EVENT_READ,'client')
+                                    # Delivery, not generation, closes a lease.
+                                    if state['releases'] and obj in self.clients:
+                                        self.apply_release(state['releases']);state['releases']=[]
                         elif kind in ('app','modem'):
                             data=os.read(obj,4096)
                             if not data:self.fail(kind+' disconnected');self.closed=True;break

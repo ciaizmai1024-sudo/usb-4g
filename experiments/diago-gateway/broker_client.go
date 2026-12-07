@@ -54,17 +54,22 @@ func newBrokerClient(path string, timeout time.Duration, uid uint32, pid int32) 
 
 // BrokerStatus reports only transport-level status from the experimental
 // broker. Connected does not mean a modem call is idle or safe to dial.
-type BrokerStatus struct{ Connected, Ambiguous bool }
+type BrokerStatus struct {
+	Connected    bool
+	Ambiguous    bool
+	Generation   string
+	LeasePresent bool
+}
 
 func (b *BrokerClient) Status(ctx context.Context) (BrokerStatus, error) {
 	res, err := b.request(ctx, "modem.status", "")
 	if err != nil {
 		return BrokerStatus{}, err
 	}
-	if res.Connected == nil || res.Ambiguous == nil || res.Final != "" || res.Calls != nil {
+	if res.Connected == nil || res.Ambiguous == nil || res.LeasePresent == nil || res.Generation == "" || res.Final != "" || res.Calls != nil {
 		return BrokerStatus{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid broker status"))
 	}
-	return BrokerStatus{Connected: *res.Connected, Ambiguous: *res.Ambiguous}, nil
+	return BrokerStatus{Connected: *res.Connected, Ambiguous: *res.Ambiguous, Generation: res.Generation, LeasePresent: *res.LeasePresent}, nil
 }
 
 type brokerRequest struct {
@@ -72,13 +77,18 @@ type brokerRequest struct {
 	Method  string `json:"method"`
 	Number  string `json:"number,omitempty"`
 	Command string `json:"command,omitempty"`
+	Lease   string `json:"lease,omitempty"`
 }
 type brokerResult struct {
-	Final     string   `json:"final"`
-	Calls     []string `json:"calls"`
-	Lines     []string `json:"lines"`
-	Connected *bool    `json:"connected,omitempty"`
-	Ambiguous *bool    `json:"ambiguous,omitempty"`
+	Final         string   `json:"final"`
+	Calls         []string `json:"calls"`
+	Lines         []string `json:"lines"`
+	Lease         string   `json:"lease"`
+	Generation    string   `json:"generation"`
+	LeaseReleased bool     `json:"lease_released"`
+	Connected     *bool    `json:"connected,omitempty"`
+	Ambiguous     *bool    `json:"ambiguous,omitempty"`
+	LeasePresent  *bool    `json:"lease_present,omitempty"`
 }
 type brokerResponse struct {
 	ID     uint64        `json:"id"`
@@ -92,7 +102,7 @@ type brokerResponse struct {
 var ErrBrokerOutcomeUncertain = errors.New("broker operation outcome uncertain")
 
 func (b *BrokerClient) request(ctx context.Context, method, number string) (brokerResult, error) {
-	return b.requestWith(ctx, method, number, "")
+	return b.requestWith(ctx, method, number, "", "")
 }
 
 // queryPattern mirrors the broker-side read-only allowlist. AT*REGRW keeps its
@@ -107,7 +117,7 @@ func (b *BrokerClient) Query(ctx context.Context, command string) ([]string, err
 	if !queryPattern.MatchString(command) {
 		return nil, errors.New("query not permitted by client policy")
 	}
-	res, err := b.requestWith(ctx, "at.query", "", command)
+	res, err := b.requestWith(ctx, "at.query", "", command, "")
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +134,7 @@ func (b *BrokerClient) Query(ctx context.Context, command string) ([]string, err
 	}
 	return res.Lines, nil
 }
-func (b *BrokerClient) requestWith(ctx context.Context, method, number, command string) (brokerResult, error) {
+func (b *BrokerClient) requestWith(ctx context.Context, method, number, command, lease string) (brokerResult, error) {
 	var empty brokerResult
 	uncertain := func(err error) (brokerResult, error) { return empty, errors.Join(ErrBrokerOutcomeUncertain, err) }
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
@@ -145,7 +155,7 @@ func (b *BrokerClient) requestWith(ctx context.Context, method, number, command 
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	id := b.next.Add(1)
-	data, err := json.Marshal(brokerRequest{ID: id, Method: method, Number: number, Command: command})
+	data, err := json.Marshal(brokerRequest{ID: id, Method: method, Number: number, Command: command, Lease: lease})
 	if err != nil {
 		return empty, err
 	}

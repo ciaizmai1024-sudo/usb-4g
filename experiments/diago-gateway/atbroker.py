@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""ISOLATED PTY-ONLY AT broker prototype. Never opens a real character device.
+
+No dial/answer/hangup, SIM delete, general AT or production deployment. The
+broker exposes a PTY for a fake app and a root/current-UID Unix socket. It is
+intentionally fail-closed after ambiguous CMGS, timeout, or USB disconnect.
+Do not replace the running SMSATBOX bridge with this test harness.
+"""
+import argparse
+import errno
+import fcntl
+import json
+import os
+import re
+import selectors
+import socket
+import struct
+import termios
+import time
+import tty
+from collections import deque
+from dataclasses import dataclass
+
+MAX_LINE=512
+MAX_QUEUE=16
+MAX_CLIENTS=8
+TIMEOUT=10.0
+FINAL={b'OK',b'ERROR',b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'}
+SAFE_APP=re.compile(rb'AT(?:[+*][A-Z0-9_]+(?:\?|=\?|=[0-9A-Z,?" _.-]+)?|E[01]|V[01]|Q[01])?\Z')
+URC_PREFIX=(b'+CMTI:',b'+CMT:',b'+CDS:',b'+CBM:',b'+CLIP:',b'+CRING:',b'+CEND:',b'+CREG:',b'+CEREG:',b'+CGEV:',b'+CLCC:')
+
+@dataclass
+class Transaction:
+    owner: str
+    command: bytes
+    client: object=None
+    ident: object=None
+    deadline: float=0
+    payload: bool=False
+    prompted: bool=False
+    payload_bytes: int=0
+    lines: list=None
+
+class Broker:
+    def __init__(self,port,sock,ready=None):
+        # Only accept a pseudo terminal. This is a deliberate deployment guard,
+        # not a serial-owner implementation and not a symlink race defense for
+        # hostile users. The harness runs in a private directory.
+        if not re.fullmatch(r'/dev/pts/[0-9]+',port):
+            raise ValueError('prototype requires /dev/pts/N fake modem')
+        self.port=port;self.sockpath=sock;self.ready=ready
+        self.sel=selectors.DefaultSelector();self.clients={};self.queue=deque();self.active=None
+        self.appbuf=bytearray();self.modbuf=bytearray();self.appout=bytearray();self.modout=bytearray()
+        self.ambiguous=False;self.failed=None;self.closed=False;self.sms_continuation=False;self.app_deadline=None
+        self.socket_owned=False
+        self.modem=-1;self.master=-1;self.slave=-1;self.server=None
+    def start(self):
+        self.modem=os.open(self.port,os.O_RDWR|os.O_NOCTTY|os.O_NONBLOCK|os.O_CLOEXEC)
+        fcntl.flock(self.modem,fcntl.LOCK_EX|fcntl.LOCK_NB);tty.setraw(self.modem)
+        self.master,self.slave=os.openpty();tty.setraw(self.slave);os.set_blocking(self.master,False)
+        self.server=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);self.server.setblocking(False)
+        # Never unlink a pre-existing path, which could belong to another owner.
+        self.server.bind(self.sockpath);self.socket_owned=True;os.chmod(self.sockpath,0o600);self.server.listen(MAX_CLIENTS)
+        self.sel.register(self.modem,selectors.EVENT_READ,'modem');self.sel.register(self.master,selectors.EVENT_READ,'app');self.sel.register(self.server,selectors.EVENT_READ,'listen')
+        if self.ready:self.ready(os.ttyname(self.slave))
+    def fail(self,reason):
+        self.failed=reason
+        # Response ambiguity must not produce a simulated OK or a retry/dial.
+        if self.active and self.active.owner=='ipc':self.reply(self.active.client,{'id':self.active.ident,'error':reason})
+        self.active=None
+        while self.queue:
+            tx=self.queue.popleft()
+            if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'error':reason})
+    def reply(self,client,obj):
+        if client not in self.clients:return
+        data=json.dumps(obj,separators=(',',':')).encode()+b'\n'
+        state=self.clients[client];state['out'].extend(data)
+        if len(state['out'])>8192:self.drop(client);return
+        self.sel.modify(client,selectors.EVENT_READ|selectors.EVENT_WRITE,'client')
+    def drop(self,client):
+        if client not in self.clients:return
+        self.sel.unregister(client);client.close();del self.clients[client]
+        self.queue=deque(x for x in self.queue if x.client is not client)
+        # Do not abandon a command already written: drain final or fail closed.
+    def accept(self):
+        c,_=self.server.accept();c.setblocking(False)
+        if len(self.clients)>=MAX_CLIENTS:c.close();return
+        _,uid,_=struct.unpack('3i',c.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+        if uid!=os.geteuid():c.close();return
+        self.clients[c]={'in':bytearray(),'out':bytearray()};self.sel.register(c,selectors.EVENT_READ,'client')
+    def request(self,c,line):
+        try:
+            obj=json.loads(line)
+            if not isinstance(obj,dict) or not isinstance(obj.get('id'),(str,int)) or isinstance(obj.get('id'),bool):raise ValueError()
+            if set(obj) != {'id','method'}:raise ValueError()
+            ident=obj['id'];method=obj.get('method')
+            if not isinstance(ident,(str,int)) or len(str(ident))>64:raise ValueError()
+            if method=='modem.status':self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous}});return
+            if method!='call.status':self.reply(c,{'id':ident,'error':'method disabled in isolated prototype'});return
+            if self.failed or self.ambiguous:self.reply(c,{'id':ident,'error':'serial state unavailable'});return
+            # CLCC can expose caller numbers. Do not inspect calls while the
+            # app may be processing direct SMS continuation lines.
+            if self.sms_continuation and self.active:self.reply(c,{'id':ident,'error':'SMS continuation in progress'});return
+            if len(self.queue)>=MAX_QUEUE:self.reply(c,{'id':ident,'error':'queue full'});return
+            self.queue.append(Transaction('ipc',b'AT+CLCC\r',c,ident,time.monotonic()+TIMEOUT,lines=[]));self.pump()
+        except (ValueError,TypeError,json.JSONDecodeError):self.reply(c,{'error':'invalid request'})
+    def pump(self):
+        if self.active or self.failed or self.ambiguous or self.appbuf or self.modbuf or self.sms_continuation or getattr(self,'_feeding_app',False) or not self.queue:return
+        tx=self.queue.popleft()
+        if tx.deadline<time.monotonic():
+            if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'error':'queue timeout'})
+            self.pump();return
+        self.active=tx;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command)
+    def from_app(self,data):
+        if self.active and self.active.owner=='ipc' and self.appbuf:
+            self.fail('partial app command raced IPC');return
+        # Do not process newly arriving app bytes as IPC begins in the middle
+        # of the same read; hold IPC until the entire chunk is parsed.
+        self._feeding_app=True
+        try:self._from_app(data)
+        finally:self._feeding_app=False
+        self.pump()
+    def _from_app(self,data):
+        for byte in data:
+            if self.failed:return
+            if self.active and self.active.owner=='app' and self.active.payload:
+                self.active.payload_bytes+=1
+                if self.active.payload_bytes>8192:self.fail('SMS payload too long');return
+                self.modout.append(byte)
+                if byte in (0x1a,0x1b):self.active.payload=False
+                continue
+            if not self.appbuf:self.app_deadline=time.monotonic()+TIMEOUT
+            self.appbuf.append(byte)
+            if len(self.appbuf)>MAX_LINE:self.fail('app command too long');return
+            if byte not in (10,13):continue
+            cmd=bytes(self.appbuf).strip().upper();self.appbuf.clear();self.app_deadline=None
+            if not cmd:continue
+            if self.ambiguous:self.appout.extend(b'\r\nERROR\r\n');continue
+            # No compound commands, dial strings or deletion variants; unlike
+            # current production bridge, never lie with synthetic OK.
+            if (not SAFE_APP.fullmatch(cmd) or b'CMGD' in cmd or b'CMGW' in cmd
+                    or b'CMSS' in cmd or b'CNMA' in cmd or b'CFUN' in cmd
+                    or b'CEMODE' in cmd or b'REGRW' in cmd):
+                self.appout.extend(b'\r\nERROR\r\n');continue
+            if len(self.queue)>=MAX_QUEUE:self.fail('app queue full');return
+            self.queue.append(Transaction('app',cmd+b'\r',deadline=time.monotonic()+TIMEOUT));self.pump()
+    def from_modem(self,data):
+        self.modbuf.extend(data)
+        if len(self.modbuf)>65536:self.fail('modem line overflow');return
+        if self.active and self.active.owner=='app' and self.active.command.startswith(b'AT+CMGS=') and not self.active.prompted and b'>' in self.modbuf:
+            pos=self.modbuf.index(b'>');self.appout.extend(self.modbuf[:pos+1]);del self.modbuf[:pos+1];self.active.payload=True;self.active.prompted=True
+        while b'\n' in self.modbuf:
+            raw,_,tail=self.modbuf.partition(b'\n');self.modbuf=bytearray(tail);line=bytes(raw).strip().upper();wire=bytes(raw)+b'\n'
+            final=line in FINAL or line.startswith((b'+CME ERROR',b'+CMS ERROR'))
+            if self.sms_continuation:
+                self.sms_continuation=False;self.appout.extend(wire);self.pump();continue
+            if line.startswith((b'+CMT:',b'+CDS:',b'+CBM:')):
+                self.sms_continuation=True;self.appout.extend(wire);continue
+            if self.ambiguous:
+                self.appout.extend(wire)
+                # An arbitrary final could be a URC or response to an app
+                # command rejected while ambiguous; never infer a safe
+                # boundary from it. Recovery requires an audited reconnect.
+                continue
+            tx=self.active
+            if tx is None or tx.owner=='app':self.appout.extend(wire)
+            elif line==b'RING' or line.startswith(URC_PREFIX):self.appout.extend(wire)
+            elif tx and tx.owner=='ipc' and line and not final:
+                # Unknown data could be SMS or an unmodeled URC; never leak it
+                # through IPC or use its following line as a command final.
+                self.appout.extend(wire);self.fail('unclassified modem response');return
+            if tx and tx.owner=='ipc' and line.startswith(b'+CLCC:'):
+                if len(tx.lines)>=16:self.fail('too many call records');return
+                tx.lines.append(bytes(raw).strip().decode('ascii','replace'))
+            if tx and tx.owner=='app' and tx.command.startswith(b'AT+CMGS=') and line.startswith(b'+CMGS:'):
+                # no safe point until a final arrives; even an arbitrarily late
+                # OK must not be misattributed to a following transaction.
+                self.active=None;self.ambiguous=True;continue
+            if tx and final:
+                if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines}})
+                self.active=None;self.pump()
+    def flush_fd(self,fd,buf):
+        if not buf:return
+        try:n=os.write(fd,buf);del buf[:n]
+        except BlockingIOError:pass
+    def run(self):
+        try:
+            self.start()
+            while not self.closed:
+                for key,mask in self.sel.select(.05):
+                    obj=key.fileobj;kind=key.data
+                    try:
+                        if kind=='listen':self.accept()
+                        elif kind=='client':
+                            if mask&selectors.EVENT_READ:
+                                data=obj.recv(2048)
+                                if not data:self.drop(obj);continue
+                                state=self.clients[obj];state['in'].extend(data)
+                                if len(state['in'])>4096:self.drop(obj);continue
+                                while b'\n' in state['in']:
+                                    line,_,rest=state['in'].partition(b'\n');state['in']=bytearray(rest);self.request(obj,line)
+                            if obj in self.clients and mask&selectors.EVENT_WRITE:
+                                state=self.clients[obj];n=obj.send(state['out']);del state['out'][:n]
+                                if not state['out']:self.sel.modify(obj,selectors.EVENT_READ,'client')
+                        elif kind in ('app','modem'):
+                            data=os.read(obj,4096)
+                            if not data:self.fail(kind+' disconnected');self.closed=True;break
+                            (self.from_app if kind=='app' else self.from_modem)(data)
+                    except (OSError,ValueError) as exc:
+                        if kind=='client':self.drop(obj)
+                        elif isinstance(exc,OSError) and exc.errno in (errno.EAGAIN,errno.EWOULDBLOCK):pass
+                        else:self.fail(kind+' disconnected');self.closed=True;break
+                if self.app_deadline and time.monotonic()>self.app_deadline:self.fail('partial app command timeout');self.app_deadline=None
+                if self.active and time.monotonic()>self.active.deadline:self.fail('transaction timeout')
+                if len(self.appout)>65536 or len(self.modout)>65536:self.fail('output queue overflow');self.closed=True;continue
+                self.flush_fd(self.master,self.appout);self.flush_fd(self.modem,self.modout)
+                self.pump()
+        finally:self.close()
+    def close(self):
+        if self.closed and self.modem==-1:return
+        self.closed=True
+        for c in list(self.clients):self.drop(c)
+        if self.server:
+            try:self.sel.unregister(self.server)
+            except Exception:pass
+            self.server.close()
+            if self.socket_owned:
+                try:os.unlink(self.sockpath)
+                except FileNotFoundError:pass
+        for fd in (self.master,self.slave,self.modem):
+            if fd>=0:
+                try:os.close(fd)
+                except OSError:pass
+        self.modem=-1;self.sel.close()
+
+def main():
+    parser=argparse.ArgumentParser(description='PTY-only offline AT broker test harness; no real modem support')
+    parser.add_argument('--fake-pty',required=True);parser.add_argument('--socket',required=True)
+    a=parser.parse_args();b=Broker(a.fake_pty,a.socket,lambda p:print('FAKE_APP_PTY='+p,flush=True));b.run()
+if __name__=='__main__':main()

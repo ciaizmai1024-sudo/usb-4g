@@ -1,11 +1,11 @@
 # Diago migration experiment — not a phone gateway
 
-This is an isolated Go module pinned to **Diago v0.42.2**, with checksums in `go.sum`. It exports compile-tested contracts and PCMU helpers only. It contains **no executable, listener, SIP registrar, dialer, modem/AT/USB implementation or live audio bridge**. It does not replace `../sip-gateway` and cannot place/answer calls. Do not expose it to a network or install it as a service.
+This is an isolated Go module pinned to **Diago v0.42.2**, with checksums in `go.sum`. It contains an **untested-on-hardware** adapter for the firmware-specific upstream diagnostic audio implementation, plus a fake-tested PCMU bridge. It has no SIP registrar, dialer, call integration or production AT broker and cannot place/answer calls. `atbroker.py` only accepts a fake PTY. It does not replace `../sip-gateway`; do not expose or install it as a service.
 
-- `ModemAudio` documents the measured format and forces explicit selection between capture channels; there is no implementation.
+- `ModemAudio` documents the measured format; `OpenVerifiedAudio` wraps AGPL-licensed upstream code and can write runtime RAM. No real gateway calls it; the adapter has not been tested on hardware. Never run it on unstable equipment.
 - `NewNegotiatedPCMU` uses the v0.42.2 returned `*diago.DialogMedia`; `AudioReader/AudioWriter` carry **encoded audio**, not PCM. The small fixed-frame codec functions use Diago's G.711 conversion API. They are **not** a real-time audio pipeline.
 - 16 kHz capture is two planar channels in native diagnostic records, rearranged by the upstream extractor into interleaved stereo s16le frames; uplink is mono 4 kHz s16le. The audible direction of capture channels has not been independently mapped.
-- The existing SMS bridge remains the only owner of the modem AT port. The separate AT scheduler is a simulation, not an IPC broker. `AT+CMGS` without final `OK` makes cross-transaction synchronization unresolved.
+- The existing SMS bridge remains the only owner of the modem AT port. The new Python IPC experiment is restricted to fake PTYs, not a production broker. `AT+CMGS` without final `OK` makes cross-transaction synchronization unresolved.
 
 ```sh
 export CGO_ENABLED=0

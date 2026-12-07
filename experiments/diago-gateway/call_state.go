@@ -1,0 +1,89 @@
+package gateway
+
+import (
+	"errors"
+	"sync"
+	"time"
+)
+
+// CallMachine is a single-line, hardware-independent lifecycle guard. It never
+// issues AT or SIP commands. The caller must use generation tokens when
+// mapping actual events; unknown/ambiguous states lock the line until recovery.
+type CallPhase string
+
+const (
+	CallIdle             CallPhase = "idle"
+	CallOutgoingDialing  CallPhase = "outgoing_dialing"
+	CallOutgoingAlerting CallPhase = "outgoing_alerting"
+	CallIncomingRinging  CallPhase = "incoming_ringing"
+	CallAnswering        CallPhase = "answering"
+	CallActive           CallPhase = "active"
+	CallEnding           CallPhase = "ending"
+	CallUncertain        CallPhase = "uncertain"
+)
+
+type CallMachine struct {
+	mu         sync.Mutex
+	phase      CallPhase
+	generation uint64
+	deadline   time.Time
+}
+
+func NewCallMachine() *CallMachine { return &CallMachine{phase: CallIdle} }
+func (c *CallMachine) Begin(incoming bool, now time.Time, max time.Duration) (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.phase != CallIdle {
+		return 0, errors.New("line unavailable")
+	}
+	if max < 15*time.Second || max > 2*time.Minute {
+		return 0, errors.New("invalid maximum call duration")
+	}
+	c.generation++
+	c.deadline = now.Add(max)
+	if incoming {
+		c.phase = CallIncomingRinging
+	} else {
+		c.phase = CallOutgoingDialing
+	}
+	return c.generation, nil
+}
+func (c *CallMachine) Transition(token uint64, next CallPhase) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if token != c.generation || c.phase == CallIdle {
+		return errors.New("stale call token")
+	}
+	valid := false
+	switch c.phase {
+	case CallOutgoingDialing:
+		valid = next == CallOutgoingAlerting || next == CallActive || next == CallEnding || next == CallUncertain
+	case CallOutgoingAlerting:
+		valid = next == CallActive || next == CallEnding || next == CallUncertain
+	case CallIncomingRinging:
+		valid = next == CallAnswering || next == CallEnding || next == CallUncertain
+	case CallAnswering:
+		valid = next == CallActive || next == CallEnding || next == CallUncertain
+	case CallActive:
+		valid = next == CallEnding || next == CallUncertain
+	case CallEnding:
+		valid = next == CallIdle || next == CallUncertain
+	case CallUncertain:
+		valid = next == CallIdle // only after independent recovery verification
+	}
+	if !valid {
+		return errors.New("invalid call transition")
+	}
+	c.phase = next
+	return nil
+}
+func (c *CallMachine) Expired(now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.phase != CallIdle && !c.deadline.IsZero() && !now.Before(c.deadline)
+}
+func (c *CallMachine) State() (CallPhase, uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.phase, c.generation
+}

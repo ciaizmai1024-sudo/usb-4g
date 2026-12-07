@@ -1,5 +1,6 @@
-// Package gateway is a non-deployable Diago migration experiment.
-// It never opens a modem, dials, registers, or starts a listener.
+// Package gateway is a non-deployable Diago migration experiment. It never
+// dials, registers or starts a listener. OpenVerifiedAudio can write to a
+// diagnostic device and must not be called without explicit authorization.
 package gateway
 
 import (
@@ -19,8 +20,8 @@ type PCMFormat struct {
 var DiagnosticCapture = PCMFormat{16000, 16, 2, 320, "little"}
 var DiagnosticInject = PCMFormat{4000, 16, 1, 80, "little"}
 
-// ModemAudio has no hardware implementation in this module. Frames are signed
-// 16-bit PCM represented as int16; capture channels are interleaved. Methods
+// ModemAudio frames are signed 16-bit PCM represented as int16; capture
+// channels are interleaved. The hardware adapter is not verified. Methods
 // must honor ctx; Close must unblock pending I/O and report uncertain restore.
 // A production implementation needs exclusive diagnostic ownership, a verified
 // firmware match, a valid active call and narrowly scoped runtime RAM writes.

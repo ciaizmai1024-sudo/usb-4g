@@ -1,0 +1,12 @@
+{
+  "mode": "mock-modem",
+  "sip_listen": "127.0.0.1:5062",
+  "sip_user": "usb4g",
+  "sip_password_file": "/run/usb4g/sip-secret",
+  "at_broker_socket": "/run/usb4g/modem.sock",
+  "audio_backend": "disabled",
+  "authorized_test_number": "",
+  "max_call_seconds": 60,
+  "audio_buffer_frames": 10,
+  "log_level": "info"
+}

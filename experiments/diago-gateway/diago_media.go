@@ -24,7 +24,10 @@ func NewNegotiatedPCMU(m *diago.DialogMedia) (*NegotiatedPCMU, error) {
 		return nil, errors.New("nil DialogMedia")
 	}
 	var rp, wp diago.MediaProps
-	r, err := m.AudioReader(diago.WithAudioReaderMediaProps(&rp))
+	// Explicit bounded jitter: do not rely on upstream defaults (which vary
+	// across versions). Loss is currently handled by the modem stream's
+	// timed silence when no input frame is queued.
+	r, err := m.AudioReader(diago.WithAudioReaderJitterBuffer(media.RTPJitterBufferOptions{DelayPackets: 3, MaxPackets: 10}), diago.WithAudioReaderMediaProps(&rp))
 	if err != nil {
 		return nil, err
 	}

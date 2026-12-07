@@ -50,6 +50,24 @@ func (a *lanDigest) mac(prefix string, ip net.IP) string {
 	fmt.Fprintf(h, "%s|%s", prefix, ip.String())
 	return hex.EncodeToString(h.Sum(nil))
 }
+
+// Authenticator is the exported name of the LAN digest boundary used by the
+// gateway binary. It is still the same prototype: MD5 digest authenticates but
+// does not encrypt SIP signalling or RTP, and it must stay inside the LAN.
+type Authenticator = lanDigest
+
+// NewAuthenticator builds the digest challenge/verifier. The password is never
+// logged and the returned value keeps no copy of it beyond the local struct.
+func NewAuthenticator(user, password, realm string) (*Authenticator, error) {
+	return newLANDigest(user, password, realm)
+}
+
+// Challenge issues a fresh nonce bound to the peer address.
+func (a *lanDigest) Challenge(ip net.IP) (digest.Challenge, error) { return a.challenge(ip) }
+
+// Verify checks one request against the expected username, URI, method, qop,
+// nonce age and replay state for that peer address.
+func (a *lanDigest) Verify(req *sip.Request, ip net.IP) bool { return a.verify(req, ip) }
 func (a *lanDigest) challenge(ip net.IP) (digest.Challenge, error) {
 	if ip == nil || ip.To16() == nil {
 		return digest.Challenge{}, errors.New("invalid peer IP")

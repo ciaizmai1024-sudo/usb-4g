@@ -51,6 +51,11 @@ type brokerCell struct {
 func newBrokerCell(c *BrokerClient) *brokerCell {
 	return &brokerCell{client: c, poll: 300 * time.Millisecond}
 }
+
+// NewBrokerCell returns the broker-backed cellular controller used by the
+// experimental gateway binary. Dialing and hangup remain gated by the broker's
+// one-shot authorization, owner binding and call-identity latches.
+func NewBrokerCell(c *BrokerClient) CellController { return newBrokerCell(c) }
 func (b *brokerCell) calls(ctx context.Context) ([]cellCall, error) {
 	r, e := b.client.request(ctx, "call.status", "")
 	if e != nil {

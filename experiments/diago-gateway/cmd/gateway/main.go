@@ -1,0 +1,453 @@
+// Command gateway is an experimental LAN-only SIP to cellular gateway.
+//
+//	echo        answer and mirror RTP back to the caller; no modem involved
+//	mock-modem  real SIP/RTP plus the isolated PTY broker and paced silence
+//	real-modem  real SIP/RTP, real AT broker and private diagnostic audio
+//
+// It never registers with an internet telephony provider, never binds a public
+// address, and dials at most the one authorized destination per process. Real
+// dialing additionally requires two explicit command line confirmations.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	goruntime "runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	gateway "example.com/usb4g/diago-gateway"
+	"github.com/emiago/diago"
+	"github.com/emiago/diago/media"
+	"github.com/emiago/sipgo"
+	"github.com/emiago/sipgo/sip"
+)
+
+type options struct {
+	configPath    string
+	modeOverride  string
+	allowRealDial bool
+	oneShot       string
+	dryRun        bool
+	logLevel      string
+}
+
+func main() {
+	var o options
+	flag.StringVar(&o.configPath, "config", "", "gateway config file (must be 0600)")
+	flag.StringVar(&o.modeOverride, "mode", "", "override mode: echo, mock-modem or real-modem")
+	flag.BoolVar(&o.allowRealDial, "allow-real-dial", false, "required before a real-modem run may dial")
+	flag.StringVar(&o.oneShot, "oneshot-number", "", "destination confirmation; must equal call.authorized_number")
+	flag.BoolVar(&o.dryRun, "dry-run", false, "run startup checks, report them, then exit")
+	flag.StringVar(&o.logLevel, "log-level", "info", "log level: info or debug (debug may expose SIP details)")
+	flag.Parse()
+	if err := run(o); err != nil {
+		fmt.Fprintln(os.Stderr, "gateway:", err)
+		os.Exit(1)
+	}
+}
+
+func run(o options) error {
+	if o.configPath == "" {
+		return errors.New("-config is required")
+	}
+	cfg, err := loadConfig(o.configPath)
+	if err != nil {
+		return err
+	}
+	if o.modeOverride != "" {
+		cfg.Mode = o.modeOverride
+		if err = cfg.validate(); err != nil {
+			return err
+		}
+	}
+	level := slog.LevelInfo
+	if strings.EqualFold(o.logLevel, "debug") {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	if o.oneShot != "" && o.oneShot != cfg.Call.AuthorizedNumber {
+		return errors.New("-oneshot-number must equal call.authorized_number")
+	}
+	if cfg.Mode == modeRealModem && o.allowRealDial && o.oneShot == "" {
+		return errors.New("real dial requires both -allow-real-dial and -oneshot-number")
+	}
+	secret, err := readSecret(cfg.SIP.PasswordFile)
+	if err != nil {
+		return err
+	}
+	auth, err := gateway.NewAuthenticator(cfg.SIP.User, secret, cfg.SIP.Realm)
+	if err != nil {
+		return err
+	}
+	networks := make([]*net.IPNet, 0, len(cfg.SIP.LANCIDRs))
+	for _, cidr := range cfg.SIP.LANCIDRs {
+		_, n, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return err
+		}
+		networks = append(networks, n)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	app := &gatewayRuntime{cfg: cfg, log: log, auth: auth, networks: networks,
+		allowRealDial: o.allowRealDial, oneShotConfirmed: o.oneShot != "", started: time.Now()}
+	defer app.close()
+
+	if cfg.Mode != modeEcho {
+		client, err := gateway.NewBrokerClient(cfg.Broker.Socket, time.Duration(cfg.Broker.TimeoutMS)*time.Millisecond)
+		if err != nil {
+			return err
+		}
+		app.broker = client
+		status, err := client.Status(ctx)
+		if err != nil {
+			return fmt.Errorf("broker unreachable: %w", err)
+		}
+		log.Info("broker status", "connected", status.Connected, "ambiguous", status.Ambiguous)
+		if !status.Connected {
+			return errors.New("broker reports no serial connection")
+		}
+		cell := gateway.NewBrokerCell(client)
+		if err = cell.ConfirmIdle(ctx); err != nil {
+			return fmt.Errorf("cellular line is not idle: %w", err)
+		}
+		coord, err := gateway.NewOutboundCoordinator(cfg.Call.AuthorizedNumber, time.Duration(cfg.Call.MaxDurationSeconds)*time.Second, cell)
+		if err != nil {
+			return err
+		}
+		app.coord = coord
+		if cfg.Mode == modeRealModem {
+			// The private audio path is pinned to one firmware revision. Log
+			// only the boolean result, never the revision string.
+			ok, err := firmwareConfirmed(client, ctx, cfg.ExpectedFirmware)
+			if err != nil {
+				return fmt.Errorf("firmware verification failed: %w", err)
+			}
+			log.Info("firmware verification", "match", ok, "runtime_ram_writes_permitted", cfg.Audio.PermitRuntimeRAMWrites)
+			if !ok {
+				return errors.New("firmware does not match the verified diagnostic audio profile")
+			}
+		}
+	}
+	if o.dryRun {
+		log.Info("startup checks passed", "mode", cfg.Mode, "sip_port", cfg.SIP.Port, "status_listen", cfg.StatusListen,
+			"dial_allowed", app.dialAllowed())
+		return nil
+	}
+
+	ua, err := sipgo.NewUA(sipgo.WithUserAgent("usb4g-lan-gateway/0.1"))
+	if err != nil {
+		return err
+	}
+	defer ua.Close()
+	server := diago.NewDiago(ua,
+		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: cfg.SIP.BindHost, BindPort: cfg.SIP.Port}),
+		diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{media.CodecAudioUlaw}}),
+		diago.WithLogger(log),
+		diago.WithServerRequestMiddleware(app.middleware),
+	)
+	if err = server.ServeBackground(ctx, app.dialog); err != nil {
+		return fmt.Errorf("sip listen: %w", err)
+	}
+	log.Info("gateway listening", "mode", cfg.Mode, "lan_only", true,
+		"max_duration_s", cfg.Call.MaxDurationSeconds, "capture_channel", cfg.Audio.CaptureChannel,
+		"dial_allowed", app.dialAllowed())
+
+	var statusServer *http.Server
+	if cfg.StatusListen != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/status", app.handleStatus)
+		statusServer = &http.Server{Addr: cfg.StatusListen, Handler: mux, ReadHeaderTimeout: 2 * time.Second}
+		go func() {
+			if err := statusServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("status listener", "err", err)
+			}
+		}()
+	}
+
+	<-ctx.Done()
+	log.Info("shutting down")
+	if statusServer != nil {
+		shutdown, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = statusServer.Shutdown(shutdown)
+	}
+	app.wait()
+	app.report()
+	return nil
+}
+
+type gatewayRuntime struct {
+	cfg      *Config
+	log      *slog.Logger
+	auth     *gateway.Authenticator
+	networks []*net.IPNet
+	broker   *gateway.BrokerClient
+	coord    *gateway.OutboundCoordinator
+	started  time.Time
+
+	allowRealDial    bool
+	oneShotConfirmed bool
+
+	line       sync.Mutex
+	accepted   atomic.Uint64
+	denied     atomic.Uint64
+	packetsIn  atomic.Uint64
+	packetsOut atomic.Uint64
+	lastErr    atomic.Value
+	lastCall   atomic.Value
+	wg         sync.WaitGroup
+	closed     atomic.Bool
+}
+
+// middleware enforces the LAN boundary on every request and digest auth on
+// INVITE. Diago answers unsupported methods; middleware must not consume ACK.
+func (r *gatewayRuntime) middleware(next sipgo.RequestHandler) sipgo.RequestHandler {
+	return func(req *sip.Request, tx sip.ServerTransaction) {
+		host, _, err := net.SplitHostPort(req.Source())
+		if err != nil {
+			r.denied.Add(1)
+			_ = tx.Respond(sip.NewResponseFromRequest(req, 403, "Forbidden Source", nil))
+			return
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || !r.inLAN(ip) {
+			r.denied.Add(1)
+			r.log.Info("refused request: source outside LAN")
+			_ = tx.Respond(sip.NewResponseFromRequest(req, 403, "Forbidden Source", nil))
+			return
+		}
+		if req.Method == sip.INVITE && !r.auth.Verify(req, ip) {
+			chal, err := r.auth.Challenge(ip)
+			if err != nil {
+				_ = tx.Respond(sip.NewResponseFromRequest(req, 500, "Internal Error", nil))
+				return
+			}
+			res := sip.NewResponseFromRequest(req, 401, "Unauthorized", nil)
+			res.AppendHeader(sip.NewHeader("WWW-Authenticate", chal.String()))
+			r.denied.Add(1)
+			_ = tx.Respond(res)
+			return
+		}
+		next(req, tx)
+	}
+}
+func (r *gatewayRuntime) inLAN(ip net.IP) bool {
+	for _, n := range r.networks {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+func (r *gatewayRuntime) dialAllowed() bool {
+	if r.cfg.Mode == modeRealModem {
+		return r.allowRealDial && r.oneShotConfirmed
+	}
+	return r.cfg.Mode == modeMockModem || r.cfg.Mode == modeEcho
+}
+
+// dialog runs one SIP session. The cellular path is single line and one shot;
+// the coordinator owns dialing, hangup and uncertain-state locking.
+func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
+	if !r.line.TryLock() {
+		r.denied.Add(1)
+		_ = d.Respond(486, "Busy Here", nil)
+		return
+	}
+	defer r.line.Unlock()
+	r.wg.Add(1)
+	defer r.wg.Done()
+
+	if r.cfg.Mode == modeEcho {
+		r.accepted.Add(1)
+		if err := r.echo(d); err != nil {
+			r.record(err)
+		}
+		return
+	}
+	if d.ToUser() != r.cfg.Call.AuthorizedNumber {
+		r.denied.Add(1)
+		r.log.Info("refused call: destination not authorized")
+		_ = d.Respond(403, "Forbidden Destination", nil)
+		return
+	}
+	if !r.dialAllowed() {
+		r.denied.Add(1)
+		r.log.Info("refused call: dial not authorized for this run")
+		_ = d.Respond(403, "Dial Not Authorized", nil)
+		return
+	}
+	if err := d.Ringing(); err != nil {
+		r.record(err)
+		return
+	}
+	err := r.coord.Run(d.Context(), d.ToUser(), func(run context.Context) error {
+		med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
+		if err != nil {
+			return err
+		}
+		r.accepted.Add(1)
+		adapted, err := gateway.NewNegotiatedPCMU(med)
+		if err != nil {
+			_ = med.Close()
+			return err
+		}
+		modem, err := r.openModemAudio(run)
+		if err != nil {
+			_ = med.Close()
+			return err
+		}
+		bridge, err := gateway.NewAudioBridge(adapted, modem, r.cfg.Audio.CaptureChannel, med.Close)
+		if err != nil {
+			_ = med.Close()
+			_ = modem.Close()
+			return err
+		}
+		began := time.Now()
+		runErr := bridge.Run(run)
+		stats := bridge.Stats()
+		r.packetsIn.Add(stats.PacketsIn)
+		r.packetsOut.Add(stats.PacketsOut)
+		r.lastCall.Store(map[string]any{
+			"seconds":         time.Since(began).Round(time.Millisecond).String(),
+			"rtp_in":          stats.PacketsIn,
+			"rtp_out":         stats.PacketsOut,
+			"ended_cleanly":   runErr == nil,
+			"capture_channel": r.cfg.Audio.CaptureChannel,
+		})
+		return runErr
+	})
+	if err != nil {
+		r.record(err)
+	} else {
+		r.log.Info("call completed")
+	}
+}
+
+// echo mirrors the caller's own PCMU back on the LAN. It proves Diago media
+// plumbing and phone interoperability, not the cellular audio path.
+func (r *gatewayRuntime) echo(d *diago.DialogServerSession) error {
+	med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
+	if err != nil {
+		return err
+	}
+	defer med.Close()
+	adapted, err := gateway.NewNegotiatedPCMU(med)
+	if err != nil {
+		return err
+	}
+	packet := make([]byte, 160)
+	for {
+		if err = d.Context().Err(); err != nil {
+			return nil
+		}
+		n, err := adapted.Reader.Read(packet)
+		if err != nil {
+			return nil
+		}
+		if n != len(packet) {
+			continue
+		}
+		if _, err = adapted.Writer.Write(packet[:n]); err != nil {
+			return nil
+		}
+		r.packetsIn.Add(1)
+		r.packetsOut.Add(1)
+	}
+}
+
+// openModemAudio runs only after the cellular controller confirmed active, so
+// AudioPermit.ActiveCallConfirmed is backed by an independent CLCC check.
+func (r *gatewayRuntime) openModemAudio(ctx context.Context) (gateway.ModemAudio, error) {
+	if r.cfg.Mode == modeMockModem {
+		return newPacingModem(ctx), nil
+	}
+	if !r.cfg.Audio.PermitRuntimeRAMWrites {
+		return nil, errors.New("real diagnostic audio needs audio.permit_runtime_ram_writes")
+	}
+	query := newBrokerATQuery(r.broker, ctx, time.Duration(r.cfg.Broker.TimeoutMS)*time.Millisecond)
+	return gateway.OpenVerifiedAudio(ctx, r.cfg.Audio.ATDevice, query, gateway.AudioPermit{
+		RuntimeRAMWritesAccepted: true,
+		ActiveCallConfirmed:      true,
+	})
+}
+func (r *gatewayRuntime) record(err error) {
+	r.lastErr.Store(fmt.Sprint(err))
+	r.log.Info("call ended with error", "err", classify(err))
+}
+func (r *gatewayRuntime) wait() { r.wg.Wait() }
+func (r *gatewayRuntime) close() {
+	// The broker owns the AT port. Ending this process must not hang up a call
+	// that the broker itself cannot confirm; the broker's owner guard does that.
+	r.closed.Store(true)
+}
+func (r *gatewayRuntime) report() {
+	rss, cpu := selfUsage()
+	r.log.Info("gateway summary", "accepted", r.accepted.Load(), "denied", r.denied.Load(),
+		"rtp_in", r.packetsIn.Load(), "rtp_out", r.packetsOut.Load(),
+		"rss_kb", rss, "cpu_ms", cpu, "uptime", time.Since(r.started).Round(time.Second).String())
+}
+func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) {
+	rss, cpu := selfUsage()
+	lastCall, _ := r.lastCall.Load().(map[string]any)
+	lastErr, _ := r.lastErr.Load().(string)
+	body := map[string]any{
+		"mode":         r.cfg.Mode,
+		"uptime_s":     int(time.Since(r.started).Seconds()),
+		"accepted":     r.accepted.Load(),
+		"denied":       r.denied.Load(),
+		"rtp_in":       r.packetsIn.Load(),
+		"rtp_out":      r.packetsOut.Load(),
+		"last_error":   lastErr,
+		"last_call":    lastCall,
+		"rss_kb":       rss,
+		"cpu_ms":       cpu,
+		"dial_allowed": r.dialAllowed(),
+		"goroutines":   goruntime.NumGoroutine(),
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := jsonEncode(w, body); err != nil {
+		r.log.Error("status encode", "err", err)
+	}
+}
+
+// classify keeps a stable short reason in the log and status output instead of
+// broker or SIP text that could carry a caller number.
+func classify(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, gateway.ErrBrokerOutcomeUncertain):
+		return "cellular state uncertain"
+	default:
+		return "media or call failure"
+	}
+}
+
+// parsePort is used by the tests and startup checks.
+func parsePort(s string) (int, error) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 65535 {
+		return 0, errors.New("invalid port")
+	}
+	return n, nil
+}

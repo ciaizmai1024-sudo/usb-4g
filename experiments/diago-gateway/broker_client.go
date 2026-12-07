@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -67,13 +68,15 @@ func (b *BrokerClient) Status(ctx context.Context) (BrokerStatus, error) {
 }
 
 type brokerRequest struct {
-	ID     uint64 `json:"id"`
-	Method string `json:"method"`
-	Number string `json:"number,omitempty"`
+	ID      uint64 `json:"id"`
+	Method  string `json:"method"`
+	Number  string `json:"number,omitempty"`
+	Command string `json:"command,omitempty"`
 }
 type brokerResult struct {
 	Final     string   `json:"final"`
 	Calls     []string `json:"calls"`
+	Lines     []string `json:"lines"`
 	Connected *bool    `json:"connected,omitempty"`
 	Ambiguous *bool    `json:"ambiguous,omitempty"`
 }
@@ -89,6 +92,39 @@ type brokerResponse struct {
 var ErrBrokerOutcomeUncertain = errors.New("broker operation outcome uncertain")
 
 func (b *BrokerClient) request(ctx context.Context, method, number string) (brokerResult, error) {
+	return b.requestWith(ctx, method, number, "")
+}
+
+// queryPattern mirrors the broker-side read-only allowlist. AT*REGRW keeps its
+// case-sensitive operation letter, so the client must not upper-case commands.
+var queryPattern = regexp.MustCompile(`^(?:AT\+(?:CGMR|CSQ|COPS\?|CREG\?|CEREG\?|CGATT\?|CGDCONT\?)|AT\*REGRW=r,[0-9A-Fa-f]{8})$`)
+
+// Query performs a bounded read-only AT round trip through the broker. It is
+// deliberately not marked uncertain on transport failure: the modem state does
+// not change, so the caller may retry or fail closed. Replies are upper-case
+// ASCII lines already bounded by the broker.
+func (b *BrokerClient) Query(ctx context.Context, command string) ([]string, error) {
+	if !queryPattern.MatchString(command) {
+		return nil, errors.New("query not permitted by client policy")
+	}
+	res, err := b.requestWith(ctx, "at.query", "", command)
+	if err != nil {
+		return nil, err
+	}
+	if res.Final != "OK" || res.Calls != nil || res.Connected != nil || res.Ambiguous != nil || res.Lines == nil {
+		return nil, errors.New("query result schema unexpected")
+	}
+	if len(res.Lines) > 32 {
+		return nil, errors.New("query reply too many lines")
+	}
+	for _, l := range res.Lines {
+		if len(l) > 256 {
+			return nil, errors.New("query line too long")
+		}
+	}
+	return res.Lines, nil
+}
+func (b *BrokerClient) requestWith(ctx context.Context, method, number, command string) (brokerResult, error) {
 	var empty brokerResult
 	uncertain := func(err error) (brokerResult, error) { return empty, errors.Join(ErrBrokerOutcomeUncertain, err) }
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
@@ -109,7 +145,7 @@ func (b *BrokerClient) request(ctx context.Context, method, number string) (brok
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	id := b.next.Add(1)
-	data, err := json.Marshal(brokerRequest{id, method, number})
+	data, err := json.Marshal(brokerRequest{ID: id, Method: method, Number: number, Command: command})
 	if err != nil {
 		return empty, err
 	}

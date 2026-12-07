@@ -1,0 +1,308 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	gateway "example.com/usb4g/diago-gateway"
+)
+
+func writeConfig(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	dirChmod := os.Chmod(dir, 0o700)
+	if dirChmod != nil {
+		t.Fatal(dirChmod)
+	}
+	secret := filepath.Join(dir, "secret")
+	if err := os.WriteFile(secret, []byte("0123456789abcdef0123456789\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(strings.ReplaceAll(body, "%s", secret)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+const baseConfig = `{
+ "mode":"mock-modem",
+ "sip":{"bind_host":"127.0.0.1","port":5060,"realm":"lan","user":"iphone","password_file":"%s","lan_cidrs":["172.20.10.0/28"]},
+ "call":{"authorized_number":"10010","max_duration_seconds":45},
+ "broker":{"socket":"/run/usb4g-atbroker.sock"},
+ "audio":{"capture_channel":0},
+ "expected_firmware":"ML307A-DSLN-MTSH1S00"
+}`
+
+func TestLoadConfigValidAndDefaults(t *testing.T) {
+	path := writeConfig(t, baseConfig)
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Broker.TimeoutMS != 3000 || cfg.StatusListen != "127.0.0.1:8898" {
+		t.Fatalf("defaults not applied: %+v", cfg)
+	}
+	if cfg.Call.AuthorizedNumber != "10010" {
+		t.Fatal(cfg.Call.AuthorizedNumber)
+	}
+}
+
+func TestLoadConfigRefusesPublicBindAndBadInput(t *testing.T) {
+	cases := []string{
+		`{"mode":"echo","sip":{"bind_host":"8.8.8.8","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"max_duration_seconds":45}}`,
+		`{"mode":"diago","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"max_duration_seconds":45}}`,
+		`{"mode":"echo","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["8.8.8.0/24"]},"call":{"max_duration_seconds":45}}`,
+		`{"mode":"real-modem","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"authorized_number":"10010","max_duration_seconds":45},"broker":{"socket":"/run/x.sock"},"audio":{"capture_channel":0,"at_device":"/tmp/not-dev"}}`,
+		`{"mode":"mock-modem","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"authorized_number":"10010","max_duration_seconds":45},"broker":{"socket":"relative.sock"},"audio":{"capture_channel":0}}`,
+		`{"mode":"echo","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"max_duration_seconds":45},"unknown_key":1}`,
+		`{"mode":"echo","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"max_duration_seconds":45},"status_listen":"0.0.0.0:8899"}`,
+	}
+	for i, body := range cases {
+		path := writeConfig(t, body)
+		if _, err := loadConfig(path); err == nil {
+			t.Fatalf("case %d accepted: %s", i, body)
+		}
+	}
+}
+
+func TestConfigAndSecretPermissions(t *testing.T) {
+	path := writeConfig(t, baseConfig)
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(path); err == nil {
+		t.Fatal("world-readable config accepted")
+	}
+	cfg, err := loadConfig(writeConfig(t, baseConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := cfg.SIP.PasswordFile
+	if err = os.Chmod(secret, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = readSecret(secret); err == nil {
+		t.Fatal("group-readable secret accepted")
+	}
+	if err = os.WriteFile(secret, []byte("short\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = readSecret(secret); err == nil {
+		t.Fatal("short secret accepted")
+	}
+}
+
+func TestDialAllowedMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		mode   string
+		allow  bool
+		oneShot bool
+		want   bool
+	}{
+		{modeEcho, false, false, true},
+		{modeMockModem, false, false, true},
+		{modeRealModem, false, false, false},
+		{modeRealModem, true, false, false},
+		{modeRealModem, false, true, false},
+		{modeRealModem, true, true, true},
+	} {
+		r := &gatewayRuntime{cfg: &Config{Mode: tc.mode}, allowRealDial: tc.allow, oneShotConfirmed: tc.oneShot}
+		if got := r.dialAllowed(); got != tc.want {
+			t.Fatalf("mode=%s allow=%v oneShot=%v got=%v want=%v", tc.mode, tc.allow, tc.oneShot, got, tc.want)
+		}
+	}
+}
+
+func TestATEchoAndResponseMapping(t *testing.T) {
+	value, err := atLinesToText("AT+CGMR", []string{"", "+CGMR: ML307A-DSLN-MTSH1S00", ""})
+	if err != nil || value != "ML307A-DSLN-MTSH1S00" {
+		t.Fatalf("%q %v", value, err)
+	}
+	value, err = atLinesToText("AT*REGRW=r,8030F2B8", []string{"*REGRW: 8030F2B8, 7E4065DC"})
+	if err != nil || value != "*REGRW: 8030F2B8, 7E4065DC" {
+		t.Fatalf("%q %v", value, err)
+	}
+	if _, err = atLinesToText("AT+CGMR", []string{"+COPS: 0"}); err == nil {
+		t.Fatal("missing response line accepted")
+	}
+	if _, err = atLinesToText("ATZ", nil); err == nil {
+		t.Fatal("non AT+ / AT* command mapped")
+	}
+}
+
+func TestFirmwareConfirmedAgainstStubBroker(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "broker.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID      uint64 `json:"id"`
+				Method  string `json:"method"`
+				Command string `json:"command"`
+			}
+			if err = json.NewDecoder(conn).Decode(&req); err != nil {
+				conn.Close()
+				continue
+			}
+			lines := []string{"+CGMR: ML307A-DSLN-MTSH1S00"}
+			if req.Command == "AT+CGMM" {
+				lines = []string{"+CGMM: OTHER"}
+			}
+			_ = json.NewEncoder(conn).Encode(map[string]any{"id": req.ID, "result": map[string]any{"final": "OK", "lines": lines}})
+			conn.Close()
+		}
+	}()
+	client, err := gateway.NewBrokerClient(socket, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ok, err := firmwareConfirmed(client, ctx, "ML307A-DSLN-MTSH1S00")
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	ok, err = firmwareConfirmed(client, ctx, "ML307A-OTHER")
+	if err != nil || ok {
+		t.Fatalf("mismatch accepted: ok=%v err=%v", ok, err)
+	}
+	// The client mirrors the broker allowlist; an unbounded read is refused
+	// before any socket write.
+	if _, err = client.Query(ctx, "AT+CGSN"); err == nil {
+		t.Fatal("AT+CGSN unexpectedly permitted")
+	}
+	if _, err = client.Query(ctx, "AT*REGRW=w,8030F2B8"); err == nil {
+		t.Fatal("REGRW write permitted by client policy")
+	}
+	if _, err = client.Query(ctx, "AT+CGMR;+CME=1"); err == nil {
+		t.Fatal("compound query permitted")
+	}
+}
+
+func TestBrokerATQueryKeepsDiagnosticReadCase(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "broker.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	received := make(chan string, 4)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID      uint64 `json:"id"`
+				Method  string `json:"method"`
+				Command string `json:"command"`
+			}
+			if err = json.NewDecoder(conn).Decode(&req); err == nil {
+				received <- req.Command
+				_ = json.NewEncoder(conn).Encode(map[string]any{"id": req.ID, "result": map[string]any{"final": "OK", "lines": []string{"*REGRW: 8030F2B8, 7E4065DC"}}})
+			}
+			conn.Close()
+			if req.Command == "" {
+				return
+			}
+		}
+	}()
+	client, err := gateway.NewBrokerClient(socket, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	query := newBrokerATQuery(client, ctx, 2*time.Second)
+	value, err := query("AT*REGRW=r,8030F2B8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value != "*REGRW: 8030F2B8, 7E4065DC" {
+		t.Fatalf("value=%q", value)
+	}
+	if got := <-received; got != "AT*REGRW=r,8030F2B8" {
+		t.Fatalf("broker saw %q; case must not be normalized", got)
+	}
+	if _, err = query("AT*REGRW=R,8030F2B8"); err == nil {
+		t.Fatal("uppercase operation letter passed client policy")
+	}
+}
+
+func TestQueryLineLimitsAndPacingModem(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	modem := newPacingModem(ctx)
+	frame := make([]int16, 640)
+	n, err := modem.Capture(ctx, frame)
+	if err != nil || n != 640 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	for _, v := range frame {
+		if v != 0 {
+			t.Fatal("mock capture must be silence")
+		}
+	}
+	if err = modem.Inject(ctx, make([]int16, 80)); err != nil {
+		t.Fatal(err)
+	}
+	if err = modem.Inject(ctx, make([]int16, 160)); err == nil {
+		t.Fatal("wrong inject frame accepted")
+	}
+	if err = modem.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = modem.Capture(ctx, frame); err == nil {
+		t.Fatal("capture after close accepted")
+	}
+	captured, injected := modem.Stats()
+	if captured != 1 || injected != 1 {
+		t.Fatalf("captured=%d injected=%d", captured, injected)
+	}
+}
+
+func TestClassifyAndUsageAreTotal(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, "none"},
+		{context.Canceled, "cancelled"},
+		{context.DeadlineExceeded, "timeout"},
+		{errors.Join(gateway.ErrBrokerOutcomeUncertain, errors.New("x")), "cellular state uncertain"},
+		{errors.New("boom"), "media or call failure"},
+	} {
+		if got := classify(tc.err); got != tc.want {
+			t.Fatalf("classify(%v)=%s want %s", tc.err, got, tc.want)
+		}
+	}
+	selfUsage()
+	if _, err := parsePort("0"); err == nil {
+		t.Fatal("port 0 accepted")
+	}
+}

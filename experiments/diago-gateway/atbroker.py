@@ -52,6 +52,14 @@ UPSTREAM_AT_COMMANDS=(
  'AT+MHTTPCFG="timeout",','AT+MHTTPCONTENT=','AT+MHTTPCREATE ','AT+MHTTPCREATE="','AT+MHTTPDEL=',
  'AT+MHTTPHEADER=','AT+MHTTPREAD=','AT+MHTTPREQUEST=','AT+MHTTPTERM','AT+MHTTPTERM=')
 ALWAYS_BLOCKED=(b'CMGD',b'CMGW',b'CMSS',b'CNMA',b'CFUN',b'CEMODE',b'REGRW')
+# Read-only AT available to IPC callers. It exists so the gateway can verify
+# the diagnostic audio firmware (AT+CGMR plus fixed-address RAM reads) without
+# owning the port. Writes, subscriber identifiers and unbounded reads are
+# excluded on purpose; AT*REGRW is accepted only in its read form.
+READONLY_AT=re.compile(rb'^(?:AT\+CGMR|AT\+CSQ|AT\+COPS\?|AT\+CREG\?|AT\+CEREG\?|AT\+CGATT\?|AT\+CGDCONT\?)$')
+# AT*REGRW is case sensitive: r/w/e select read, write or ease. Only the exact
+# read form with a fixed 8-hex-digit address is accepted, never as a prefix.
+READONLY_RAM_READ=re.compile(rb'^AT\*REGRW=r,[0-9A-Fa-f]{8}$')
 # Compat mode mirrors the deployed bridge more closely but keeps a small set of
 # radio/SIM-altering writes blocked until each is individually reviewed.
 COMPAT_BLOCKED=(b'CMGD',b'CFUN',b'CEMODE',b'REGRW')
@@ -199,7 +207,7 @@ class Broker:
         try:
             obj=json.loads(line)
             if not isinstance(obj,dict) or not isinstance(obj.get('id'),(str,int)) or isinstance(obj.get('id'),bool):raise ValueError()
-            if not set(obj).issubset({'id','method','number'}) or not {'id','method'}.issubset(obj):raise ValueError()
+            if not set(obj).issubset({'id','method','number','command'}) or not {'id','method'}.issubset(obj):raise ValueError()
             ident=obj['id'];method=obj.get('method')
             if not isinstance(ident,(str,int)) or len(str(ident))>64:raise ValueError()
             if self.clients[c]['busy']:
@@ -210,6 +218,24 @@ class Broker:
             if method=='modem.status':
                 if 'number' in obj:raise ValueError()
                 self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous}});return
+            if method=='at.query':
+                # Read-only queries stay available while a call is active and
+                # even while hangup confirmation is pending; they never change
+                # modem state, so no lease is required.
+                query=obj.get('command')
+                raw=query.strip().encode('ascii','ignore') if isinstance(query,str) else b''
+                if 'number' in obj or not isinstance(query,str) or len(query)>64 or not (
+                        READONLY_AT.fullmatch(raw.upper()) or READONLY_RAM_READ.fullmatch(raw)):
+                    self.reply(c,{'id':ident,'error':'query not allowed'});return
+                # Validate the case-sensitive form exactly, then transmit as
+                # sent: AT*REGRW is case sensitive in its operation letter.
+                command=raw+b'\r'
+                if not command.startswith(b'AT'): self.reply(c,{'id':ident,'error':'query not allowed'});return
+                if self.cleanup_pending or (self.sms_continuation and self.active) or self.failed or self.ambiguous or not self.identity_ok():
+                    self.reply(c,{'id':ident,'error':'serial state unavailable'});return
+                if len(self.queue)>=MAX_QUEUE:self.reply(c,{'id':ident,'error':'queue full'});return
+                self.clients[c]['busy']=True
+                self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method='at.query'));self.pump();return
             number=obj.get('number','')
             if not isinstance(number,str):raise ValueError()
             if method not in ('call.status','call.dial','call.hangup'):
@@ -328,6 +354,14 @@ class Broker:
             if tx is None or tx.owner=='app':self.appout.extend(wire)
             elif line in (b'RING',b'NO CARRIER') or line.startswith(URC_PREFIX):self.appout.extend(wire)
             elif tx and tx.owner=='ipc' and line and not final:
+                if tx.method=='at.query':
+                    # Query replies are plain ASCII text; control bytes, an
+                    # over-long line or too many lines mean the response is not
+                    # trusted. Original case is preserved for the caller.
+                    text=bytes(raw).strip()
+                    if len(tx.lines)>=32 or len(text)>254 or any(b<32 or b>126 for b in text):
+                        self.fail('query reply not printable or too long');return
+                    tx.lines.append(text.decode('ascii'));continue
                 # Unknown data could be SMS or an unmodeled URC; never leak it
                 # through IPC or use its following line as a command final.
                 self.appout.extend(wire);self.fail('unclassified modem response');return
@@ -378,7 +412,12 @@ class Broker:
                     # definitive idle result or release ownership solely from
                     # a response whose delivery cannot be established.
                     self.reply(tx.client,{'id':tx.ident,'error':'idle unconfirmed; lease ack unavailable'});self.active=None;self.pump();continue
-                if tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines}})
+                if tx.owner=='ipc' and tx.method=='at.query':
+                    if line!=b'OK' or tx.client not in self.clients:
+                        self.reply(tx.client,{'id':tx.ident,'error':'query not confirmed'})
+                    else:
+                        self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'lines':tx.lines}})
+                elif tx.owner=='ipc':self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines}})
                 self.active=None;self.pump()
         if self.active and self.active.method=='call.dial' and self.active.stage=='preflight_tail':
             self.fail('dial preflight boundary unconfirmed')

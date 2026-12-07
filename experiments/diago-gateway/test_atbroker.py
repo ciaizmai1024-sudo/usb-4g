@@ -38,6 +38,61 @@ class BrokerTest(unittest.TestCase):
         req={'id':id,'method':method}
         if number is not None:req['number']=number
         self.client.sendall(json.dumps(req).encode()+b'\n')
+    def test_at_query_readonly_returns_bounded_lines(self):
+        self.client.sendall(json.dumps({'id':7,'method':'at.query','command':'AT+CGMR'}).encode()+b'\n')
+        self.assertIn(b'AT+CGMR',self.read(self.master,b'\r'))
+        os.write(self.master,b'\r\n+CGMR: ML307A-DSLN-MTSH1S00\r\nOK\r\n')
+        result=json.loads(self.client.recv(4096))
+        self.assertEqual(result['result']['final'],'OK')
+        self.assertEqual(result['result']['lines'],['+CGMR: ML307A-DSLN-MTSH1S00'])
+        self.assertNotIn('calls',result['result'])
+    def test_at_query_preserves_regrw_read_case(self):
+        self.client.sendall(json.dumps({'id':8,'method':'at.query','command':'AT*REGRW=r,8030F2B8'}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT*REGRW=r,8030F2B8\r')
+        os.write(self.master,b'\r\n*REGRW: 8030F2B8, 7E4065DC\r\nOK\r\n')
+        result=json.loads(self.client.recv(4096))
+        self.assertEqual(result['result']['lines'],['*REGRW: 8030F2B8, 7E4065DC'])
+        # The canonical form is required: the operation letter is significant,
+        # so the harness does not normalize the caller's diagnostic read.
+        self.client.sendall(json.dumps({'id':9,'method':'at.query','command':'at*regrw=r,8030f2b8'}).encode()+b'\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'query not allowed')
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
+    def test_at_query_allowlist_refuses_writes_and_identifiers(self):
+        for bad in ('AT+CGSN','AT+CIMI','AT+MCCID','AT*REGRW=w,802B06A8','AT*REGRW=e,802B06A8','AT*REGRW=R,802B06A8','AT*REGRW=r,802B06A8,1','AT*REGRW','AT+CMGD=1','AT+CSQ;+COPS?','AT+CGMR=1','ATD10010;','at+cgsn','AT+CSQ X','AT+CGMR extra'):
+            self.client.sendall(json.dumps({'id':11,'method':'at.query','command':bad}).encode()+b'\n')
+            answer=json.loads(self.client.recv(4096))
+            self.assertEqual(answer['error'],'query not allowed',bad)
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
+    def test_at_query_waits_for_app_command(self):
+        os.write(self.app,b'AT+CSQ\r');self.assertIn(b'AT+CSQ',self.read(self.master,b'\r'))
+        self.client.sendall(json.dumps({'id':15,'method':'at.query','command':'AT+COPS?'}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'AT+COPS',.1),b'')
+        os.write(self.master,b'\r\n+CSQ: 10,99\r\nOK\r\n');self.assertIn(b'AT+COPS?',self.read(self.master,b'AT+COPS?'))
+        os.write(self.master,b'\r\n+COPS: 0\r\nOK\r\n')
+        result=json.loads(self.client.recv(4096));self.assertEqual(result['result']['lines'],['+COPS: 0'])
+    def test_at_query_non_printable_reply_fails_closed(self):
+        self.client.sendall(json.dumps({'id':12,'method':'at.query','command':'AT+CGMR'}).encode()+b'\n')
+        self.assertIn(b'AT+CGMR',self.read(self.master,b'\r'))
+        os.write(self.master,b'\r\n\x01\x02garbage\r\nOK\r\n')
+        answer=json.loads(self.client.recv(4096))
+        self.assertEqual(answer['error'],'query reply not printable or too long')
+        self.assertIsNotNone(self.b.failed)
+        # The in-flight final must not be reused as a safe synchronization point.
+        self.assertTrue(self.b.ambiguous or self.b.failed)
+    def test_at_query_excess_lines_fail_closed(self):
+        self.client.sendall(json.dumps({'id':16,'method':'at.query','command':'AT+CGMR'}).encode()+b'\n')
+        self.assertIn(b'AT+CGMR',self.read(self.master,b'\r'))
+        os.write(self.master,b'\r\n'+b'\r\n'.join(b'+CGMR: x%d'%i for i in range(40))+b'\r\nOK\r\n')
+        answer=json.loads(self.client.recv(4096))
+        self.assertEqual(answer['error'],'query reply not printable or too long')
+        self.assertIsNotNone(self.b.failed)
+    def test_at_query_blocked_while_serial_state_ambiguous(self):
+        os.write(self.app,b'AT+CMGS=4\r');self.read(self.master,b'\r');os.write(self.master,b'\r\n> ');self.read(self.app,b'>')
+        os.write(self.app,b'ABCD\x1a');self.assertIn(b'ABCD\x1a',self.read(self.master,b'\x1a'))
+        os.write(self.master,b'\r\n+CMGS: 8\r\n')
+        self.client.sendall(json.dumps({'id':14,'method':'at.query','command':'AT+CSQ'}).encode()+b'\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'serial state unavailable')
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
     def test_pty_command_and_ipc_are_serialized(self):
         os.write(self.app,b'AT+CSQ\r');self.assertIn(b'AT+CSQ',self.read(self.master,b'\r'))
         self.request(1,'call.status');self.assertEqual(self.read(self.master,b'AT+CLCC',.1),b'')

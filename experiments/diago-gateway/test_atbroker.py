@@ -76,6 +76,8 @@ class BrokerTest(unittest.TestCase):
         os.write(self.master,b'\r\nNO CARRIER\r\n');self.client.settimeout(.15)
         with self.assertRaises(TimeoutError):self.client.recv(4096)
         self.client.settimeout(2);os.write(self.master,b'\r\nOK\r\n');self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
+        forwarded=self.read(self.app,b'NO CARRIER',.2)+self.read(self.app,b'NO CARRIER',.1)
+        self.assertEqual(forwarded.count(b'NO CARRIER'),1)
     def test_fake_dial_refuses_existing_call(self):
         self.request(5,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
         os.write(self.master,b'\r\n+CLCC: 1,1,4,0,0\r\nOK\r\n')
@@ -228,6 +230,15 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r');os.write(self.master,b'\r\nOK\r\n')
         self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r');os.write(self.master,b'\r\nOK\r\n')
         time.sleep(.1);self.assertFalse(self.b.dial_started)
+    def test_orphan_final_stops_future_commands(self):
+        os.write(self.master,b'\r\nOK\r\n');self.assertIn(b'OK',self.read(self.app,b'OK'))
+        self.request(110,'call.status');self.assertIn('unavailable',json.loads(self.client.recv(4096))['error'])
+        self.assertEqual(self.read(self.master,b'AT+CLCC',.1),b'');self.assertEqual(self.b.failed,'orphan modem final')
+    def test_sms_continuation_ring_is_not_call_urc(self):
+        self.request(111,'call.status');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CMT: 4\r\nRING\r\nOK\r\n')
+        result=json.loads(self.client.recv(4096));self.assertEqual(result['result']['final'],'OK')
+        self.assertEqual(self.b.call_activity_epoch,0);self.assertIn(b'RING',self.read(self.app,b'RING'))
     def test_real_serial_path_refused(self):
         with self.assertRaises(ValueError):Broker('/dev/ttyUSB2',self.path)
 if __name__=='__main__':unittest.main()

@@ -204,15 +204,15 @@ class Broker:
         while b'\n' in self.modbuf:
             raw,_,tail=self.modbuf.partition(b'\n');self.modbuf=bytearray(tail);line=bytes(raw).strip().upper();wire=bytes(raw)+b'\n'
             final=line in FINAL or line.startswith((b'+CME ERROR',b'+CMS ERROR'))
+            if self.sms_continuation:
+                self.sms_continuation=False;self.appout.extend(wire);self.pump();continue
+            if line.startswith((b'+CMT:',b'+CDS:',b'+CBM:')):
+                self.sms_continuation=True;self.appout.extend(wire);continue
             if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CEND:',b'+CCWA:')) or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'):
                 self.call_urc_epoch+=1
                 if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CCWA:')):self.call_activity_epoch+=1
                 if self.active and self.active.method=='call.dial' and self.active.stage=='preflight':
                     self.active.stage='preflight_dirty'
-            if self.sms_continuation:
-                self.sms_continuation=False;self.appout.extend(wire);self.pump();continue
-            if line.startswith((b'+CMT:',b'+CDS:',b'+CBM:')):
-                self.sms_continuation=True;self.appout.extend(wire);continue
             if self.ambiguous:
                 self.appout.extend(wire)
                 # An arbitrary final could be a URC or response to an app
@@ -220,6 +220,11 @@ class Broker:
                 # boundary from it. Recovery requires an audited reconnect.
                 continue
             tx=self.active
+            if tx is None and final:
+                # A late/unsolicited final can otherwise be misattributed to
+                # the next command. NO CARRIER etc. are also URCs, but without
+                # a synchronization proof the harness must conservatively stop.
+                self.appout.extend(wire);self.fail('orphan modem final');return
             if tx is None or tx.owner=='app':self.appout.extend(wire)
             elif line in (b'RING',b'NO CARRIER') or line.startswith(URC_PREFIX):self.appout.extend(wire)
             elif tx and tx.owner=='ipc' and line and not final:
@@ -234,7 +239,7 @@ class Broker:
                 # OK must not be misattributed to a following transaction.
                 self.active=None;self.ambiguous=True;continue
             if tx and tx.method in ('call.hangup','owner.cleanup') and line==b'NO CARRIER':
-                self.appout.extend(wire);continue
+                continue
             if tx and final:
                 if tx.method=='owner.cleanup':
                     if line!=b'OK':self.fail('owner cleanup hangup unconfirmed');continue

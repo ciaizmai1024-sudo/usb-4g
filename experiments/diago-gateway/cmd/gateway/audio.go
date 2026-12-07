@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -125,6 +128,43 @@ func atEcho(command string) (string, error) {
 		return "", errors.New("cannot derive response prefix")
 	}
 	return prefix + name + ":", nil
+}
+
+// audioGenerationMatches binds the private audio device to the exact AT device
+// generation the broker reported at startup, so audio cannot be opened against
+// a modem that was re-enumerated after the broker took the port. The broker's
+// real-mode generation is "nonce;rdev-hex;usb-topology".
+func audioGenerationMatches(generation, atDevice string) error {
+	parts := strings.Split(generation, ";")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return errors.New("broker generation cannot bind audio")
+	}
+	if parts[1] == "fake" {
+		return errors.New("fake broker cannot authorize real audio")
+	}
+	want, err := strconv.ParseUint(parts[1], 16, 64)
+	if err != nil {
+		return errors.New("broker generation rdev unreadable")
+	}
+	target, err := filepath.EvalSymlinks(atDevice)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeCharDevice == 0 {
+		return errors.New("audio at_device is not a character device")
+	}
+	got, ok := fileRdev(info)
+	if !ok {
+		return errors.New("device generation unreadable on this platform")
+	}
+	if got != want {
+		return errors.New("audio device generation differs from the broker AT device")
+	}
+	return nil
 }
 
 // newBrokerATQuery binds a bounded read-only AT channel to the run context.

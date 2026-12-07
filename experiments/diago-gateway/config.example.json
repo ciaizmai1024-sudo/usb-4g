@@ -1,12 +1,26 @@
 {
-  "mode": "mock-modem",
-  "sip_listen": "127.0.0.1:5062",
-  "sip_user": "usb4g",
-  "sip_password_file": "/run/usb4g/sip-secret",
-  "at_broker_socket": "/run/usb4g/modem.sock",
-  "audio_backend": "disabled",
-  "authorized_test_number": "",
-  "max_call_seconds": 60,
-  "audio_buffer_frames": 10,
-  "log_level": "info"
+  "mode": "echo",
+  "sip": {
+    "bind_host": "172.20.10.2",
+    "port": 5060,
+    "realm": "usb4g-lan",
+    "user": "iphone",
+    "password_file": "/etc/usb4g/sip-secret",
+    "lan_cidrs": ["172.20.10.0/28"]
+  },
+  "call": {
+    "authorized_number": "10010",
+    "max_duration_seconds": 60
+  },
+  "broker": {
+    "socket": "/run/usb4g-atbroker.sock",
+    "timeout_ms": 3000
+  },
+  "audio": {
+    "capture_channel": 0,
+    "at_device": "/dev/serial/by-id/usb-CMIOT_ML307A_200806006809080000-if02-port0",
+    "permit_runtime_ram_writes": false
+  },
+  "status_listen": "127.0.0.1:8898",
+  "expected_firmware": "ML307A-DSLN-MTSH1S00"
 }

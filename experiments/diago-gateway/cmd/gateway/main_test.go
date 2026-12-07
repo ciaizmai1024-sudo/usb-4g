@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -102,10 +103,10 @@ func TestConfigAndSecretPermissions(t *testing.T) {
 
 func TestDialAllowedMatrix(t *testing.T) {
 	for _, tc := range []struct {
-		mode   string
-		allow  bool
+		mode    string
+		allow   bool
 		oneShot bool
-		want   bool
+		want    bool
 	}{
 		{modeEcho, false, false, true},
 		{modeMockModem, false, false, true},
@@ -304,5 +305,40 @@ func TestClassifyAndUsageAreTotal(t *testing.T) {
 	selfUsage()
 	if _, err := parsePort("0"); err == nil {
 		t.Fatal("port 0 accepted")
+	}
+}
+
+func TestAudioGenerationBinding(t *testing.T) {
+	if _, err := os.Stat("/dev/null"); err != nil {
+		t.Skip("no character device available for the binding test")
+	}
+	info, err := os.Stat("/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd, ok := fileRdev(info)
+	if !ok {
+		t.Skip("rdev unavailable on this platform")
+	}
+	matching := "abcd1234;" + strconv.FormatUint(rd, 16) + ";usb1/1-1/1-1.4/1-1.4:1.2/ttyUSB2"
+	if err := audioGenerationMatches(matching, "/dev/null"); err != nil {
+		t.Fatalf("matching generation rejected: %v", err)
+	}
+	if err := audioGenerationMatches("abcd1234;0;usb", "/dev/null"); err == nil {
+		t.Fatal("different device generation accepted")
+	}
+	if err := audioGenerationMatches("abcd1234;fake", "/dev/null"); err == nil {
+		t.Fatal("fake broker authorized real audio")
+	}
+	if err := audioGenerationMatches("abcd1234", "/dev/null"); err == nil {
+		t.Fatal("short generation accepted")
+	}
+	if err := audioGenerationMatches(matching, t.TempDir()+"/missing-port"); err == nil {
+		t.Fatal("missing device accepted")
+	}
+	if _, err := os.Stat("/dev/zero"); err == nil {
+		if err := audioGenerationMatches(matching, "/dev/zero"); err == nil {
+			t.Fatal("wrong character device accepted")
+		}
 	}
 }

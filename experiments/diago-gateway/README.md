@@ -1,16 +1,54 @@
-# Diago migration experiment — not a phone gateway
+# Diago migration experiment — LAN gateway, not yet a working phone gateway
 
-This is an isolated Go module pinned to **Diago v0.42.2**, with checksums in `go.sum`. It contains an **untested-on-hardware** adapter for the firmware-specific upstream diagnostic audio implementation, plus a fake-tested PCMU bridge. Real Diago SIP/RTP, a simulated cellular coordinator, and the PTY broker have been joined in loopback tests; there is no runnable SIP registrar, no real-modem controller process, and it cannot yet place or answer real calls. `atbroker.py` fake mode accepts only a PTY; real device mode is opt-in and incomplete. It does not replace `../sip-gateway`; do not expose or install it as a service.
+This isolated Go module is pinned to **Diago v0.42.2** (checksums in `go.sum`).
+`cmd/gateway` is a **runnable** LAN gateway with three modes (`echo`,
+`mock-modem`, `real-modem`); `cmd/brokercheck` is a read-only broker status
+probe. Loopback tests join real Diago
+SIP/RTP, the digest boundary, the coordinator, the AT broker and an audio
+bridge. **No real cellular call has been placed through this code yet.** It
+does not replace `../sip-gateway`; do not install it as a service or expose it
+to a WAN.
 
-- `ModemAudio` documents the measured format; `OpenVerifiedAudio` wraps AGPL-licensed upstream code and can write runtime RAM. No real gateway calls it; the adapter has not been tested on hardware. USB loss may leave restoration unconfirmed; the user has accepted the observed power risk for a bounded future test, not a production cutover.
-- `NewNegotiatedPCMU` uses the v0.42.2 returned `*diago.DialogMedia`; `AudioReader/AudioWriter` carry **encoded audio**, not PCM. `AudioBridge` converts fixed PCM/PCMU frames and has fake-device tests, but real-time hardware timing, jitter, full duplex and recovery are not validated.
-- 16 kHz capture is two planar channels in native diagnostic records, rearranged by the upstream extractor into interleaved stereo s16le frames; uplink is mono 4 kHz s16le. The audible direction of capture channels has not been independently mapped.
-- The existing SMS bridge remains the only owner of the modem AT port. The Python IPC experiment now has a separate opt-in **real device mode** (`--real-device` plus `--acknowledge-real-device`) that takes an exclusive lock, re-checks device identity, and refuses to run while another AT owner holds the port. It performs no SMS initialization and no SMS application protocol, so it is still not a production replacement; see `../../docs/diago/32-real-mode-first-steps.md`. `AT+CMGS` without final `OK` keeps cross-transaction synchronization unresolved; see `../../docs/diago/22-late-response-and-cleanup.md`.
-- `real_preflight.py` is a read-only hardware precheck: it prints the masked char device and USB topology tail, then reports whether the port lock is free or busy. It sends no AT and starts no broker.
+- `ModemAudio` documents the measured format; `OpenVerifiedAudio` wraps
+  AGPL-licensed upstream code and can write runtime RAM. The adapter has not
+  been exercised on hardware by this gateway. USB loss may leave restoration
+  unconfirmed.
+- `NewNegotiatedPCMU` uses the v0.42.2 returned `*diago.DialogMedia`;
+  `AudioReader/AudioWriter` carry **encoded audio**, not PCM. `AudioBridge`
+  converts fixed PCM/PCMU frames; real-time hardware timing, jitter, full
+  duplex and recovery are not validated.
+- 16 kHz capture is two planar channels rearranged into interleaved stereo
+  s16le; uplink is mono 4 kHz s16le. The audible direction of the capture
+  channels is not mapped, so `audio.capture_channel` must be set explicitly.
+- `atbroker.py` fake mode accepts only a PTY. Opt-in **real device mode**
+  (`--real-device --acknowledge-real-device`) takes the exclusive lock, refuses
+  to run while another AT owner holds the port, re-checks device identity,
+  exposes only read-only `at.query`, and issues a call lease bound to this
+  broker start plus the device generation. It runs no SMS initialization and no
+  SMS application protocol, so it is not yet a production replacement.
+  `AT+CMGS` without a final `OK` stays unresolved.
+- `real_preflight.py` is a read-only precheck (identity plus lock state); it
+  sends no AT. `scripts/real_call_window.sh check` runs the read-only window
+  prechecks and writes a verified backup; `apply` is the only mode that stops
+  SMS services, and it always restores them.
 
 ```sh
-export CGO_ENABLED=0
-GOMAXPROCS=1 go test -p 1 ./...
+# offline checks on this host (Pi 3B: expect several minutes)
+export CGO_ENABLED=0 GOMAXPROCS=1
+go test -p 1 ./...
+python3 -m unittest test_atbroker test_real_preflight test_at_compatibility
+
+# runnable gateway: startup checks only, then serving
+go build -o gateway ./cmd/gateway
+./gateway -config /etc/usb4g/gateway.json -dry-run
+./gateway -config /etc/usb4g/gateway.json                 # echo or mock-modem
+./gateway -config /etc/usb4g/gateway.json -mode real-modem \
+  -allow-real-dial -oneshot-number 10010                  # two explicit confirmations
 ```
 
-Minimum Go version in Diago's tagged module and its selected dependencies is 1.24.0; tested here with Go 1.27.4. Building the dependency graph can take many minutes on a Pi 3B. See `../../docs/diago/` for audit, staged plan and measured results. Do not confuse a compiler/unit-test pass with LAN, cellular, Internet, TLS/SRTP, DTMF or full-duplex acceptance.
+Minimum Go version in Diago's tagged module and its selected dependencies is
+1.24.0; tested here with Go 1.27.4 and cross-built for linux/arm v6/v7 and
+linux/arm64. See `../../docs/STATUS-MATRIX.md` for what is real versus
+simulated, and `../../docs/diago/33-gateway-command.md`,
+`../../docs/diago/34-call-lease.md`. A compiler or unit-test pass is not
+cellular, full-duplex, TLS/SRTP or DTMF acceptance.

@@ -121,6 +121,7 @@ func run(o options) error {
 		if !status.Connected {
 			return errors.New("broker reports no serial connection")
 		}
+		app.brokerGeneration = status.Generation
 		cell := gateway.NewBrokerCell(client)
 		if err = cell.ConfirmIdle(ctx); err != nil {
 			return fmt.Errorf("cellular line is not idle: %w", err)
@@ -140,6 +141,11 @@ func run(o options) error {
 			log.Info("firmware verification", "match", ok, "runtime_ram_writes_permitted", cfg.Audio.PermitRuntimeRAMWrites)
 			if !ok {
 				return errors.New("firmware does not match the verified diagnostic audio profile")
+			}
+			// Bind the audio target to the broker's device generation before any
+			// diagnostic write can happen.
+			if err = audioGenerationMatches(app.brokerGeneration, cfg.Audio.ATDevice); err != nil {
+				return fmt.Errorf("audio device binding: %w", err)
 			}
 		}
 	}
@@ -200,6 +206,7 @@ type gatewayRuntime struct {
 	coord    *gateway.OutboundCoordinator
 	started  time.Time
 
+	brokerGeneration string
 	allowRealDial    bool
 	oneShotConfirmed bool
 
@@ -379,6 +386,9 @@ func (r *gatewayRuntime) openModemAudio(ctx context.Context) (gateway.ModemAudio
 	}
 	if !r.cfg.Audio.PermitRuntimeRAMWrites {
 		return nil, errors.New("real diagnostic audio needs audio.permit_runtime_ram_writes")
+	}
+	if err := audioGenerationMatches(r.brokerGeneration, r.cfg.Audio.ATDevice); err != nil {
+		return nil, err
 	}
 	query := newBrokerATQuery(r.broker, ctx, time.Duration(r.cfg.Broker.TimeoutMS)*time.Millisecond)
 	return gateway.OpenVerifiedAudio(ctx, r.cfg.Audio.ATDevice, query, gateway.AudioPermit{

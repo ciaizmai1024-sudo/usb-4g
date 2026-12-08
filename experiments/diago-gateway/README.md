@@ -63,6 +63,18 @@ go build -o gateway ./cmd/gateway
 # Incoming ATA/CHUP in real-modem mode needs the separate -allow-real-incoming opt-in
 ```
 
+Call policy has two modes. The default pins one destination
+(`call.authorized_number`) and caps each answered call
+(`call.max_duration_seconds`, 15..120). For a trusted LAN the open policy is
+selected by leaving `call.authorized_number` empty (any dialable number, calls
+may repeat) and setting `call.max_duration_seconds` to 0 (no gateway-side
+timeout); the broker must then be started with `--allow-any-number`, and it
+keeps a hard `--call-max-seconds` watchdog (1..7200) so a stuck gateway cannot
+hold the line forever. Digest authentication, `sip.lan_cidrs`, the single-line
+lock, pre-dial idle confirmation, leases, confirmed hangup and the disabled
+automatic redial are unchanged. See
+`../../docs/diago/44-open-destinations-unlimited-call-2026-12-08.md`.
+
 Minimum Go version in Diago's tagged module and its selected dependencies is
 1.24.0; tested here with Go 1.27.4 and cross-built for linux/arm v6/v7 and
 linux/arm64. See `../../docs/STATUS-MATRIX.md` for what is real versus

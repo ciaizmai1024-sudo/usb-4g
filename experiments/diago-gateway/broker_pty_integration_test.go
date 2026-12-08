@@ -230,3 +230,152 @@ while True:
 		t.Fatal("one-shot reused")
 	}
 }
+
+// The open destination policy is the trusted-LAN mode: the dialed number comes
+// from the authenticated SIP request, and one gateway start may place more than
+// one call. This runs the real PTY broker with --allow-any-number.
+func TestBrokerCellOpenDestinationPolicyWithActualPTYHarness(t *testing.T) {
+	if _, e := exec.LookPath("python3"); e != nil {
+		t.Skip("python3 missing")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "open.sock")
+	script := `import os,pty,sys,tty,select
+m,s=pty.openpty();tty.setraw(s)
+print(os.ttyname(s),flush=True)
+active=False;buf=b''
+while True:
+ r,_,_=select.select([m],[],[],.1)
+ if not r: continue
+ try: b=os.read(m,4096)
+ except OSError: break
+ if not b: break
+ buf+=b
+ while b'\r' in buf:
+  cmd,buf=buf.split(b'\r',1)
+  if cmd==b'AT+CLCC': os.write(m,b'\r\n'+(b'+CLCC: 1,0,0,0,0\r\n' if active else b'')+b'OK\r\n')
+  elif cmd.startswith(b'ATD') and cmd.endswith(b';'): active=True;os.write(m,b'\r\nOK\r\n')
+  elif cmd==b'AT+CHUP': active=False;os.write(m,b'\r\nNO CARRIER\r\nOK\r\n')
+  else: os.write(m,b'\r\nERROR\r\n')`
+	modem := exec.CommandContext(ctx, "python3", "-u", "-c", script)
+	out, e := modem.StdoutPipe()
+	if e != nil {
+		t.Fatal(e)
+	}
+	modem.Stderr = os.Stderr
+	if e = modem.Start(); e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = modem.Process.Kill(); _ = modem.Wait() }()
+	line, e := bufio.NewReader(out).ReadString('\n')
+	if e != nil {
+		t.Fatal(e)
+	}
+	broker := exec.CommandContext(ctx, "python3", "-u", "atbroker.py", "--fake-pty", strings.TrimSpace(line),
+		"--socket", path, "--allow-any-number", "--call-max-seconds", "3600")
+	bp, e := broker.StdoutPipe()
+	if e != nil {
+		t.Fatal(e)
+	}
+	broker.Stderr = os.Stderr
+	if e = broker.Start(); e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = broker.Process.Kill(); _ = broker.Wait() }()
+	ready, e := bufio.NewReader(bp).ReadString('\n')
+	if e != nil || !strings.HasPrefix(ready, "FAKE_APP_PTY=") {
+		t.Fatalf("broker start %q %v", ready, e)
+	}
+	client, e := NewBrokerClientForProcess(path, time.Second, uint32(os.Geteuid()), int32(broker.Process.Pid))
+	if e != nil {
+		t.Fatal(e)
+	}
+	cell := newBrokerCell(client)
+	cell.poll = 20 * time.Millisecond
+	// Empty destination plus zero limit is the open, unlimited policy.
+	c, e := NewOutboundCoordinator("", 0, cell)
+	if e != nil {
+		t.Fatal(e)
+	}
+
+	probe, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	port := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+	ua, e := sipgo.NewUA()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer ua.Close()
+	finished := make(chan error, 4)
+	dg := diago.NewDiago(ua, diago.WithTransport(diago.Transport{Transport: "udp", BindHost: "127.0.0.1", BindPort: port}),
+		diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{media.CodecAudioUlaw}}))
+	if e = dg.ServeBackground(ctx, func(d *diago.DialogServerSession) {
+		// The media callback blocks until the SIP leg ends, so the cellular call
+		// lifetime follows the dialog instead of a gateway timer.
+		finished <- c.Run(d.Context(), d.ToUser(), func(run context.Context) error {
+			med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
+			if err != nil {
+				return err
+			}
+			defer med.Close()
+			<-run.Done()
+			return nil
+		})
+	}); e != nil {
+		t.Fatal(e)
+	}
+	clientUA, e := sipgo.NewUA()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer clientUA.Close()
+	dialer := diago.NewDiago(clientUA, diago.WithTransport(diago.Transport{Transport: "udp", BindHost: "127.0.0.1"}),
+		diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{media.CodecAudioUlaw}}))
+
+	call := func(number string) {
+		inviteCtx, inviteCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer inviteCancel()
+		dialog, med, e := dialer.Invite(inviteCtx, sip.Uri{User: number, Host: "127.0.0.1", Port: port},
+			diago.InviteOptions{Username: "iphone", Password: "12345678901234567890"})
+		if e != nil {
+			t.Fatalf("invite %s: %v", number, e)
+		}
+		defer dialog.Close()
+		defer med.Close()
+		// Let the ACK settle before tearing the dialog down: an immediate BYE can
+		// cross the ACK and make the server report an unacknowledged answer.
+		time.Sleep(300 * time.Millisecond)
+		if err := dialog.Hangup(inviteCtx); err != nil {
+			t.Fatalf("hangup %s: %v", number, err)
+		}
+		select {
+		case err := <-finished:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("call %s did not finish cleanly: %v", number, err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("call %s cleanup timeout", number)
+		}
+		if phase, _ := c.machine.State(); phase != CallIdle {
+			t.Fatalf("after %s the line is %v", number, phase)
+		}
+	}
+	call("10086")
+	call("10010")
+
+	// A destination that is not dialable must never reach the modem.
+	badCtx, badCancel := context.WithTimeout(ctx, 3*time.Second)
+	_, _, e = dialer.Invite(badCtx, sip.Uri{User: "not-a-number", Host: "127.0.0.1", Port: port},
+		diago.InviteOptions{Username: "iphone", Password: "12345678901234567890"})
+	badCancel()
+	if e == nil {
+		t.Fatal("non-dialable destination was accepted")
+	}
+	if phase, _ := c.machine.State(); phase != CallIdle {
+		t.Fatalf("a refused destination must leave the line idle: %v", phase)
+	}
+}

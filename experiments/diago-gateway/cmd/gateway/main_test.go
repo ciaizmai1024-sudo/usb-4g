@@ -212,18 +212,42 @@ func TestDialAllowedMatrix(t *testing.T) {
 		mode    string
 		allow   bool
 		oneShot bool
+		pin     string
 		want    bool
 	}{
-		{modeEcho, false, false, true},
-		{modeMockModem, false, false, true},
-		{modeRealModem, false, false, false},
-		{modeRealModem, true, false, false},
-		{modeRealModem, false, true, false},
-		{modeRealModem, true, true, true},
+		{modeEcho, false, false, "", true},
+		{modeMockModem, false, false, "", true},
+		// A pinned destination keeps the two-factor confirmation: the CLI flag
+		// plus a matching -oneshot-number.
+		{modeRealModem, false, false, "10010", false},
+		{modeRealModem, true, false, "10010", false},
+		{modeRealModem, false, true, "10010", false},
+		{modeRealModem, true, true, "10010", true},
+		// The open destination policy has no single number to echo back, so the
+		// explicit -allow-real-dial opt-in is the confirmation.
+		{modeRealModem, false, false, "", false},
+		{modeRealModem, false, true, "", false},
+		{modeRealModem, true, true, "", true},
 	} {
-		r := &gatewayRuntime{cfg: &Config{Mode: tc.mode}, allowRealDial: tc.allow, oneShotConfirmed: tc.oneShot}
+		r := &gatewayRuntime{cfg: &Config{Mode: tc.mode, Call: CallConfig{AuthorizedNumber: tc.pin}},
+			allowRealDial: tc.allow, oneShotConfirmed: tc.oneShot}
 		if got := r.dialAllowed(); got != tc.want {
-			t.Fatalf("mode=%s allow=%v oneShot=%v got=%v want=%v", tc.mode, tc.allow, tc.oneShot, got, tc.want)
+			t.Fatalf("mode=%s allow=%v oneShot=%v pin=%q got=%v want=%v", tc.mode, tc.allow, tc.oneShot, tc.pin, got, tc.want)
+		}
+	}
+}
+
+// An open policy must reject a number that is not dialable rather than passing
+// it to the cellular side.
+func TestOpenPolicyRejectsNonDialableDestination(t *testing.T) {
+	for _, number := range []string{"", "12", "10010a", "+1-10010", "10010;extra"} {
+		if validDialNumber(number) {
+			t.Fatalf("open policy accepted %q", number)
+		}
+	}
+	for _, number := range []string{"10010", "+8618811939349"} {
+		if !validDialNumber(number) {
+			t.Fatalf("open policy rejected %q", number)
 		}
 	}
 }

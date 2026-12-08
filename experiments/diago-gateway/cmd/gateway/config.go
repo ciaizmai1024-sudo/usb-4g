@@ -17,3 +17,7 @@ const (
 
 func loadConfig(path string) (*Config, error) { return appconfig.Load(path) }
 func readSecret(path string) (string, error)  { return appconfig.ReadSecret(path) }
+
+// validDialNumber mirrors the destination pattern enforced by configuration and
+// the cellular policy.
+func validDialNumber(number string) bool { return appconfig.ValidNumber(number) }

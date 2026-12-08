@@ -131,7 +131,7 @@ def device_identity(path, allow_pty=False):
     return {'path':real,'rdev':info.st_rdev,'usb':usb}
 
 class Broker:
-    def __init__(self,port,sock,ready=None,authorized_number=None,real=False,allow_pty_for_real_tests=False,app_filter='strict'):
+    def __init__(self,port,sock,ready=None,authorized_number=None,real=False,allow_pty_for_real_tests=False,app_filter='strict',allow_any_number=False,call_max_seconds=60):
         # Fake mode only accepts a pseudo terminal. Real mode is a separate,
         # opt-in path: it still refuses /dev/pts (except an explicit test-only
         # override) and takes an exclusive advisory lock, so it cannot silently
@@ -141,15 +141,19 @@ class Broker:
         if not real and not re.fullmatch(r'/dev/pts/[0-9]+',port):
             raise ValueError('prototype requires /dev/pts/N fake modem')
         if real:
-            if authorized_number is None: raise ValueError('real device requires an explicit one-shot number')
+            if authorized_number is None and not allow_any_number:
+                raise ValueError('real device requires an explicit one-shot number or --allow-any-number')
             identity=device_identity(port, allow_pty_for_real_tests)
             port=identity['path']
         if authorized_number is not None and not re.fullmatch(r'\+?[0-9]{3,15}',authorized_number):
             raise ValueError('invalid test number')
+        if not isinstance(call_max_seconds,(int,float)) or not 1<=call_max_seconds<=7200:
+            raise ValueError('call_max_seconds must be between 1 and 7200')
+        self.allow_any_number=bool(allow_any_number)
         self.port=port;self.sockpath=sock;self.ready=ready;self.authorized_number=authorized_number
         self.dial_used=False;self.dial_pending=False;self.dial_started=False;self.call_urc_epoch=0;self.hangup_confirming=False
         self.call_activity_epoch=0
-        self.call_owner_pid=None;self.call_owner_start=None;self.call_max=60;self.call_deadline=None;self.cleanup_pending=False
+        self.call_owner_pid=None;self.call_owner_start=None;self.call_max=call_max_seconds;self.call_deadline=None;self.cleanup_pending=False
         self.cleanup_deadline=None
         self.call_foreign=False;self.call_identity_uncertain=False;self.call_index=None
         self.call_direction=None;self.call_identity_tag=None;self.call_event_id=None;self.call_remote_ended=False
@@ -325,7 +329,13 @@ class Broker:
             elif 'event_id' in obj:
                 raise ValueError()
             if method=='call.dial':
-                if not self.authorized_number or number!=self.authorized_number or self.dial_used or self.dial_pending or self.clients[c]['start'] is None:
+                # The one-shot number stays the default. An open destination
+                # policy is only active when the operator started the broker with
+                # --allow-any-number; the number is still validated and only one
+                # dial may be in flight at a time.
+                open_ok=self.allow_any_number and bool(re.fullmatch(r'\+?[0-9]{3,15}',number))
+                pinned_ok=self.authorized_number is not None and number==self.authorized_number and not self.dial_used
+                if not (open_ok or pinned_ok) or self.dial_pending or self.clients[c]['start'] is None:
                     self.reply(c,{'id':ident,'error':'test dial denied'});return
             elif number:
                 self.reply(c,{'id':ident,'error':'unexpected number'});return
@@ -795,7 +805,9 @@ def main(argv=None):
     argv=sys.argv[1:] if argv is None else argv
     parser=argparse.ArgumentParser(prog='atbroker.py',description='offline AT broker test harness; real device mode is separate and opt-in')
     parser.add_argument('--fake-pty');parser.add_argument('--socket',required=True)
-    parser.add_argument('--authorized-test-number',default=None,help='exact one-shot number; required in real mode')
+    parser.add_argument('--authorized-test-number',default=None,help='exact one-shot number; required in real mode unless --allow-any-number is given')
+    parser.add_argument('--allow-any-number',action='store_true',help='open destination policy: any valid number, repeatable dials (trusted LAN only)')
+    parser.add_argument('--call-max-seconds',type=float,default=60,help='hard broker-side call guard in seconds (1..7200)')
     parser.add_argument('--real-device',default=None,help='real AT device path (exclusive with --fake-pty)')
     parser.add_argument('--acknowledge-real-device',action='store_true',help='required to open a real device')
     parser.add_argument('--app-filter',choices=('strict','compat'),default='strict',help='app AT surface; strict is the default and is not SMSATBOX-compatible')
@@ -803,8 +815,9 @@ def main(argv=None):
     a=parser.parse_args(argv)
     if bool(a.fake_pty)==bool(a.real_device):parser.error('exactly one of --fake-pty or --real-device is required')
     if a.real_device and not a.acknowledge_real_device:parser.error('--acknowledge-real-device is required')
+    if not 1<=a.call_max_seconds<=7200:parser.error('--call-max-seconds must be between 1 and 7200')
     port=a.real_device or a.fake_pty
-    b=Broker(port,a.socket,lambda p:print('FAKE_APP_PTY='+p,flush=True),a.authorized_test_number,real=bool(a.real_device),allow_pty_for_real_tests=a.test_allow_pty_as_real_device,app_filter=a.app_filter)
+    b=Broker(port,a.socket,lambda p:print('FAKE_APP_PTY='+p,flush=True),a.authorized_test_number,real=bool(a.real_device),allow_pty_for_real_tests=a.test_allow_pty_as_real_device,app_filter=a.app_filter,allow_any_number=a.allow_any_number,call_max_seconds=a.call_max_seconds)
     def stop(*_):
         # The select loop polls every 50 ms, so a plain flag keeps cleanup (and
         # the socket unlink) inside the normal finally path.

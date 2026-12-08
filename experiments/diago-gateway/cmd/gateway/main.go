@@ -86,11 +86,15 @@ func run(o options) error {
 	if o.allowRealIncoming && cfg.Mode != modeRealModem {
 		return errors.New("-allow-real-incoming is valid only in real-modem mode")
 	}
-	if o.oneShot != "" && o.oneShot != cfg.Call.AuthorizedNumber {
-		return errors.New("-oneshot-number must equal call.authorized_number")
+	if o.oneShot != "" && (cfg.Call.AuthorizedNumber == "" || o.oneShot != cfg.Call.AuthorizedNumber) {
+		return errors.New("-oneshot-number must equal a non-empty call.authorized_number")
 	}
-	if cfg.Mode == modeRealModem && o.allowRealDial && o.oneShot == "" {
-		return errors.New("real dial requires both -allow-real-dial and -oneshot-number")
+	if cfg.Mode == modeRealModem && o.allowRealDial && cfg.Call.AuthorizedNumber != "" && o.oneShot == "" {
+		return errors.New("real dial to a pinned destination requires both -allow-real-dial and -oneshot-number")
+	}
+	if cfg.OpenDestinations() && cfg.Mode != modeEcho {
+		log.Warn("open destination policy", "note",
+			"any dialable number may be called and calls may repeat; this is only safe on a trusted LAN with digest-authenticated clients")
 	}
 	accountConfigs := append([]SIPAccountConfig(nil), cfg.SIP.Accounts...)
 	if cfg.SIP.User != "" || cfg.SIP.PasswordFile != "" {
@@ -551,8 +555,12 @@ func (r *gatewayRuntime) inLAN(ip net.IP) bool {
 }
 
 // retryBudget bounds the whole retry sequence, including the gaps, so a held
-// SIP dialog can never outlive the configured call policy.
+// SIP dialog can never outlive the configured call policy. Zero means the open
+// destination/unlimited duration policy: the dialog itself is the limit.
 func (r *gatewayRuntime) retryBudget() time.Duration {
+	if r.cfg.Call.MaxDurationSeconds == 0 {
+		return 0
+	}
 	seconds := (r.cfg.Call.MaxDurationSeconds + r.cfg.Call.RetryGapSeconds) * r.cfg.Call.MaxAttempts
 	if seconds < r.cfg.Call.MaxDurationSeconds {
 		seconds = r.cfg.Call.MaxDurationSeconds
@@ -562,7 +570,9 @@ func (r *gatewayRuntime) retryBudget() time.Duration {
 
 func (r *gatewayRuntime) dialAllowed() bool {
 	if r.cfg.Mode == modeRealModem {
-		return r.allowRealDial && r.oneShotConfirmed
+		// An open destination policy has no single number to confirm, so the
+		// explicit -allow-real-dial opt-in plus the broker's own dial gate applies.
+		return r.allowRealDial && (r.cfg.OpenDestinations() || r.oneShotConfirmed)
 	}
 	return r.cfg.Mode == modeMockModem || r.cfg.Mode == modeEcho
 }
@@ -910,7 +920,14 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 		}
 		return
 	}
-	if d.ToUser() != r.cfg.Call.AuthorizedNumber {
+	if r.cfg.Call.AuthorizedNumber == "" {
+		if !validDialNumber(d.ToUser()) {
+			r.denied.Add(1)
+			r.log.Info("refused call: destination is not a dialable number")
+			_ = d.Respond(403, "Bad Destination", nil)
+			return
+		}
+	} else if d.ToUser() != r.cfg.Call.AuthorizedNumber {
 		r.denied.Add(1)
 		r.log.Info("refused call: destination not authorized")
 		_ = d.Respond(403, "Forbidden Destination", nil)
@@ -925,8 +942,13 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 	// One 180 Ringing per cellular attempt: it keeps a softphone waiting while the
 	// coordinator retries an unanswered call, and it is the only ringing signal.
 	r.coord.OnAttempt = func(int) { _ = d.Ringing() }
-	runCtx, stopBudget := context.WithTimeout(d.Context(), r.retryBudget())
-	defer stopBudget()
+	budget := r.retryBudget()
+	runCtx := d.Context()
+	if budget > 0 {
+		var stopBudget context.CancelFunc
+		runCtx, stopBudget = context.WithTimeout(d.Context(), budget)
+		defer stopBudget()
+	}
 	err := r.coord.RunRetry(runCtx, d.ToUser(), r.cfg.Call.MaxAttempts,
 		time.Duration(r.cfg.Call.RetryGapSeconds)*time.Second, func(run context.Context) error {
 			med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
@@ -1119,6 +1141,7 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 		"rss_kb":            rss,
 		"cpu_ms":            cpu,
 		"dial_allowed":      r.dialAllowed(),
+		"open_destinations": r.cfg.OpenDestinations(),
 		"goroutines":        goruntime.NumGoroutine(),
 	}
 	w.Header().Set("Content-Type", "application/json")

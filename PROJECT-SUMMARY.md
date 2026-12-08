@@ -17,6 +17,7 @@
 | SIP ↔ 蜂窝呼出 | 单次 HW 呼叫建立/挂断确认；语音 E2E 未通过 | 2026-12-08 Ubuntu 真实模组窗口：Go `cmd/gateway` real-modem + Python real-device broker，Digest UAC 呼叫得到 answered；双向 RTP/AudioBridge 计数非零。15 秒总预算触发 timeout，媒体约 7.8 秒；随后 `call.status` `final=OK,calls=[]`。无录音/远端听感确认，不能标记完整通话或可懂双工 PASS。详见 `docs/diago/38-ubuntu-real-call-2026-12-08.md`。 |
 | 呼出状态可确认性 | 模拟 PASS | broker 下发与进程/代际绑定的通话 lease,挂断必须出示 lease,释放需应答真正送达;PTY 集成断言清理进入 `CallIdle`。 |
 | SIP Registrar | 模拟通过（本次新增） | Digest REGISTER 支持最多 32 账号、每 AOR 最多 8 个多 Contact、短期内存绑定/expiry/CSeq/通配符注销；不提供持久化或 NAT 路由，未做设备互通验收。详见 `docs/diago/39-lan-sip-registrar-2026-12-08.md`。 |
+| SIP ↔ 蜂窝呼出 | hw(单次呼出 + 首次人工听感确认) | Ubuntu 局域网部署：一次 10010 呼出持续 13.3 秒，`rtp_in=248`/`rtp_out=664`，操作者确认可懂(听到对端)。旧一次(18811939349)未获 SIP 应答与 RTP，不计入通话证据。呼出策略可为固定号码+15..120s 上限，或可信 LAN 下开放目的+不限时(broker 3600s 看门狗)，后者真机长通话未实测。见 `docs/diago/38`、`docs/diago/44`。 |
 | SIP ↔ 蜂窝呼入 | sim+PTY/loopback；HW 未测 | 二进制测试用 Digest REGISTER 的本地 SIP UAS 验证事件轮询、Contact INVITE、SIP 接听后 ATA/lease、媒体桥启动及 BYE/CHUP/空闲确认。当前仅首个允许的 UDP/LAN Contact；NAT 与并行振铃未实现；real-modem 答接需要显式 `-allow-real-incoming`。详见 `docs/diago/43-sip-incoming-loopback-2026-12-08.md`。 |
 
 ## 架构

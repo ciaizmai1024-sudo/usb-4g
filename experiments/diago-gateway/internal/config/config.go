@@ -53,11 +53,19 @@ type SIPAccountConfig struct {
 }
 
 type CallConfig struct {
-	AuthorizedNumber           string `json:"authorized_number"`
-	MaxDurationSeconds         int    `json:"max_duration_seconds"`
-	MaxAttempts                int    `json:"max_attempts"`
-	RetryGapSeconds            int    `json:"retry_gap_seconds"`
-	IncomingRingTimeoutSeconds int    `json:"incoming_ring_timeout_seconds"`
+	// AuthorizedNumber pins the only dialable destination for the process.
+	// Empty means the open destination policy: any syntactically valid number
+	// may be dialed, repeatedly, which is only appropriate on a trusted LAN
+	// with digest-authenticated SIP clients. The broker keeps its own dial
+	// authorization, so an empty value here never removes that boundary.
+	AuthorizedNumber string `json:"authorized_number"`
+	// MaxDurationSeconds bounds one answered call. 0 removes the gateway-side
+	// limit; the broker still enforces its own hard call guard so a stuck
+	// gateway cannot hold the line forever.
+	MaxDurationSeconds         int `json:"max_duration_seconds"`
+	MaxAttempts                int `json:"max_attempts"`
+	RetryGapSeconds            int `json:"retry_gap_seconds"`
+	IncomingRingTimeoutSeconds int `json:"incoming_ring_timeout_seconds"`
 }
 
 type BrokerConfig struct {
@@ -128,8 +136,8 @@ func (c *Config) Validate() error {
 			return errors.New("sip.incoming_user must be a configured SIP account")
 		}
 	}
-	if c.Call.MaxDurationSeconds < 15 || c.Call.MaxDurationSeconds > 120 {
-		return errors.New("call.max_duration_seconds must be between 15 and 120")
+	if c.Call.MaxDurationSeconds != 0 && (c.Call.MaxDurationSeconds < 15 || c.Call.MaxDurationSeconds > 120) {
+		return errors.New("call.max_duration_seconds must be 0 (no gateway-side limit) or between 15 and 120")
 	}
 	if c.Call.IncomingRingTimeoutSeconds == 0 {
 		c.Call.IncomingRingTimeoutSeconds = 20
@@ -151,7 +159,7 @@ func (c *Config) Validate() error {
 	if c.Call.RetryGapSeconds < 5 || c.Call.RetryGapSeconds > 120 {
 		return errors.New("call.retry_gap_seconds must be between 5 and 120")
 	}
-	if c.Call.MaxAttempts*(c.Call.MaxDurationSeconds+c.Call.RetryGapSeconds) > 1800 {
+	if c.Call.MaxAttempts*(c.Call.MaxDurationSeconds+c.Call.RetryGapSeconds) > 1800 && c.Call.MaxDurationSeconds != 0 {
 		return errors.New("call sequence is too long: max_attempts times (max_duration_seconds plus retry_gap_seconds) must stay under 1800s")
 	}
 	if c.Call.AuthorizedNumber != "" && !numberPattern.MatchString(c.Call.AuthorizedNumber) {
@@ -161,9 +169,8 @@ func (c *Config) Validate() error {
 		if !strings.HasPrefix(c.Broker.Socket, "/") {
 			return errors.New("broker.socket must be an absolute unix socket path")
 		}
-		if c.Call.AuthorizedNumber == "" {
-			return errors.New("call.authorized_number is required when a cellular controller is used")
-		}
+		// An empty call.authorized_number is the deliberate open destination
+		// policy; the broker still gates every dial with its own authorization.
 	}
 	if c.Broker.TimeoutMS == 0 {
 		c.Broker.TimeoutMS = 3000
@@ -193,6 +200,13 @@ func (c *Config) Validate() error {
 	}
 	return nil
 }
+
+// ValidNumber reports whether s is a dialable destination for the open
+// destination policy. It mirrors the number pattern used for configuration.
+func ValidNumber(s string) bool { return numberPattern.MatchString(s) }
+
+// OpenDestinations reports whether the process accepts any dialable number.
+func (c *Config) OpenDestinations() bool { return c.Call.AuthorizedNumber == "" }
 
 // Load reads a private JSON file, rejects unknown/trailing data and validates
 // policy before returning. It never opens or probes a modem.

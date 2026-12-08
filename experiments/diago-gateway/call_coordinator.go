@@ -36,12 +36,19 @@ type BrokerCellController interface {
 type oneShotPolicy struct {
 	mu     sync.Mutex
 	number string
+	open   bool
 	used   bool
 }
 
 var allowedNumber = regexp.MustCompile(`^\+?[0-9]{3,15}$`)
 
+// newOneShotPolicy pins one destination. An empty number selects the open
+// destination policy: any dialable number, repeated use allowed. That policy is
+// for a trusted LAN only; the broker keeps its own dial authorization.
 func newOneShotPolicy(n string) (*oneShotPolicy, error) {
+	if n == "" {
+		return &oneShotPolicy{open: true}, nil
+	}
 	if !allowedNumber.MatchString(n) {
 		return nil, errors.New("explicit destination required")
 	}
@@ -50,6 +57,12 @@ func newOneShotPolicy(n string) (*oneShotPolicy, error) {
 func (p *oneShotPolicy) consume(n string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.open {
+		if !allowedNumber.MatchString(n) {
+			return errors.New("destination denied: not a dialable number")
+		}
+		return nil
+	}
 	if p.used || n != p.number {
 		return errors.New("destination denied or authorization consumed")
 	}
@@ -63,6 +76,9 @@ func (p *oneShotPolicy) consume(n string) error {
 func (p *oneShotPolicy) rearm() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.open {
+		return nil
+	}
 	if !p.used {
 		return errors.New("authorization was not consumed")
 	}
@@ -94,7 +110,9 @@ type OutboundCoordinator struct {
 }
 
 func NewOutboundCoordinator(number string, max time.Duration, cell CellController) (*OutboundCoordinator, error) {
-	if cell == nil || max < 15*time.Second || max > 2*time.Minute {
+	// max == 0 removes the gateway-side per-call limit. The broker still guards
+	// the line so a stuck gateway cannot hold it forever.
+	if cell == nil || (max != 0 && (max < 15*time.Second || max > 2*time.Minute)) {
 		return nil, errors.New("invalid cell controller or call limit")
 	}
 	p, e := newOneShotPolicy(number)
@@ -134,7 +152,10 @@ func (c *OutboundCoordinator) Run(ctx context.Context, number string, media func
 		_ = c.machine.Transition(token, CallIdle)
 		return err
 	}
-	run, cancel := context.WithTimeout(ctx, c.max)
+	run, cancel := context.WithCancel(ctx)
+	if c.max > 0 {
+		run, cancel = context.WithTimeout(ctx, c.max)
+	}
 	defer cancel()
 	// If no dial was attempted the line remains unused, but authorization is
 	// consumed to avoid reuse after races/cancellations.

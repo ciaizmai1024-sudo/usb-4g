@@ -38,7 +38,7 @@ func (c *CallMachine) Begin(incoming bool, now time.Time, max time.Duration) (ui
 	if c.phase != CallIdle {
 		return 0, errors.New("line unavailable")
 	}
-	if max < 15*time.Second || max > 2*time.Minute {
+	if max != 0 && (max < 15*time.Second || max > 2*time.Minute) {
 		return 0, errors.New("invalid maximum call duration")
 	}
 	if c.exhausted || c.generation == ^uint64(0) {
@@ -46,7 +46,13 @@ func (c *CallMachine) Begin(incoming bool, now time.Time, max time.Duration) (ui
 		return 0, errors.New("call generation exhausted")
 	}
 	c.generation++
-	c.deadline = now.Add(max)
+	// A zero max is the open-ended call policy: no machine deadline is set, so
+	// the call ends only when its SIP or cellular leg does.
+	if max == 0 {
+		c.deadline = time.Time{}
+	} else {
+		c.deadline = now.Add(max)
+	}
 	if incoming {
 		c.phase = CallIncomingRinging
 	} else {

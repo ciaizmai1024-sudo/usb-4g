@@ -83,3 +83,34 @@ func TestReadSecretRequiresPrivatePermissionsAndValidContent(t *testing.T) {
 		t.Fatalf("ReadSecret() = %q, %v", got, err)
 	}
 }
+
+func TestOpenDestinationsAndUnlimitedCallDuration(t *testing.T) {
+	base := `{"mode":"real-modem","sip":{"bind_host":"192.168.0.10","port":5060,"realm":"lan","user":"iphone","password_file":"secret","lan_cidrs":["192.168.0.0/24"]},` +
+		`"call":{"authorized_number":"","max_duration_seconds":0},` +
+		`"broker":{"socket":"/run/x.sock"},"audio":{"capture_channel":0,"at_device":"/dev/ttyUSB2"},"expected_firmware":"REV"}`
+	path := writePrivate(t, "open.json", base, 0600)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("open policy config rejected: %v", err)
+	}
+	if !cfg.OpenDestinations() {
+		t.Fatal("empty authorized_number must mean the open destination policy")
+	}
+	if cfg.Call.MaxDurationSeconds != 0 {
+		t.Fatalf("zero must stay zero (no gateway-side limit): %d", cfg.Call.MaxDurationSeconds)
+	}
+
+	for _, bad := range []string{"1", "5", "13", "121", "-5"} {
+		body := strings.Replace(base, `"max_duration_seconds":0`, `"max_duration_seconds":`+bad, 1)
+		p := writePrivate(t, "limit.json", body, 0600)
+		if _, err = Load(p); err == nil {
+			t.Fatalf("max_duration_seconds=%s accepted", bad)
+		}
+	}
+	// An authorized number, when present, must still be a real destination.
+	body := strings.Replace(base, `"authorized_number":""`, `"authorized_number":"10010;ATD9"`+".dummy", 1)
+	p := writePrivate(t, "bad-number.json", body, 0600)
+	if _, err = Load(p); err == nil {
+		t.Fatal("malformed authorized_number accepted")
+	}
+}

@@ -719,6 +719,111 @@ class BrokerTest(unittest.TestCase):
         os.write(self.app,b'at+cgdcont=1,"ip","cmnet"\r');self.assertEqual(self.read(self.master,b'\r'),b'at+cgdcont=1,"ip","cmnet"\r')
 
 
+class OpenDestinationTest(unittest.TestCase):
+    """Trusted-LAN open policy: any valid number, repeatable dials.
+
+    The one-shot number stays the default; this class exists to pin what the
+    explicit --allow-any-number policy does and, just as importantly, does not
+    change: dial gating, number validation and the single-call guard.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = self.tmp.name + '/open.sock'
+        self.master, self.slave = pty.openpty()
+        tty.setraw(self.slave)
+        self.ready = threading.Event()
+        self.appname = None
+        self.b = Broker(os.ttyname(self.slave), self.path, lambda name: (setattr(self, 'appname', name), self.ready.set()),
+                        authorized_number=None, allow_any_number=True, app_filter='strict')
+        self.thread = threading.Thread(target=self.b.run, daemon=True)
+        self.thread.start()
+        self.assertTrue(self.ready.wait(2))
+        self.app = os.open(self.appname, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        tty.setraw(self.app)
+        self.client = socket.socket(socket.AF_UNIX)
+        self.client.settimeout(2)
+        self.client.connect(self.path)
+
+    def tearDown(self):
+        self.b.closed = True
+        self.thread.join(3)
+        self.client.close()
+        os.close(self.app)
+        os.close(self.master)
+        os.close(self.slave)
+        self.tmp.cleanup()
+
+    def read(self, fd, contains, timeout=2):
+        data = b''
+        end = time.monotonic() + timeout
+        while contains not in data and time.monotonic() < end:
+            r, _, _ = select.select([fd], [], [], max(0, end - time.monotonic()))
+            if r:
+                data += os.read(fd, 4096)
+        return data
+
+    def dial(self, ident, number):
+        self.client.sendall(json.dumps({'id': ident, 'method': 'call.dial', 'number': number}).encode() + b'\n')
+        self.assertEqual(self.read(self.master, b'\r'), b'AT+CLCC\r')
+        os.write(self.master, b'\r\nOK\r\n')
+        sent = self.read(self.master, b'\r')
+        if sent != b'ATD' + number.encode() + b';\r':
+            return None, sent
+        os.write(self.master, b'\r\nOK\r\n')
+        return json.loads(self.client.recv(4096)), sent
+
+    def test_open_policy_dials_different_numbers_in_sequence(self):
+        first, _ = self.dial(1, '10010')
+        self.assertIn('result', first)
+        token = first['result']['lease']
+        self.assertTrue(token)
+        # A second dial while the first call is live must still be refused: the
+        # open policy removes the number pin, never the single-line guard.
+        self.client.sendall(json.dumps({'id': 2, 'method': 'call.dial', 'number': '10086'}).encode() + b'\n')
+        self.assertEqual(self.read(self.master, b'\r'), b'AT+CLCC\r')
+        os.write(self.master, b'\r\n+CLCC: 1,0,0,0,0,"10010",145\r\nOK\r\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'], 'call not confirmed idle')
+        # Close the first call, then the next number may be dialed.
+        self.client.sendall(json.dumps({'id': 3, 'method': 'call.hangup', 'lease': token}).encode() + b'\n')
+        self.assertEqual(self.read(self.master, b'\r'), b'AT+CHUP\r')
+        os.write(self.master, b'\r\nNO CARRIER\r\nOK\r\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['result']['final'], 'OK')
+        self.client.sendall(json.dumps({'id': 4, 'method': 'call.status', 'lease': token}).encode() + b'\n')
+        self.assertEqual(self.read(self.master, b'\r'), b'AT+CLCC\r')
+        os.write(self.master, b'\r\nOK\r\n')
+        self.assertTrue(json.loads(self.client.recv(4096))['result']['lease_released'])
+        deadline = time.monotonic() + 1
+        while self.b.call_lease is not None and time.monotonic() < deadline:
+            time.sleep(.01)
+        second, _ = self.dial(5, '10086')
+        self.assertIn('result', second)
+        self.assertTrue(second['result']['lease'])
+
+    def test_open_policy_still_validates_numbers_and_keeps_one_shot_default(self):
+        for bad in ('', '12', 'abc', '10010;ATD9'):
+            self.client.sendall(json.dumps({'id': 6, 'method': 'call.dial', 'number': bad}).encode() + b'\n')
+            self.assertEqual(json.loads(self.client.recv(4096))['error'], 'test dial denied', repr(bad))
+        self.assertEqual(self.read(self.master, b'\r', .1), b'')
+        # Without --allow-any-number a real device still needs a pinned number.
+        with self.assertRaises(ValueError):
+            Broker(os.ttyname(self.slave), self.path + '.pinned', lambda name: None, real=True,
+                   allow_pty_for_real_tests=True)
+
+    def test_call_guard_is_configurable_but_bounded(self):
+        # The guard is a safety net for a stuck owner, so an operator may raise
+        # it for long calls but never remove it.
+        long_guard = Broker(os.ttyname(self.slave), self.path + '.long', lambda name: None,
+                            allow_any_number=True, call_max_seconds=3600)
+        self.assertEqual(long_guard.call_max, 3600)
+        self.assertEqual(long_guard.authorized_number, None)
+        self.assertTrue(long_guard.allow_any_number)
+        for bad in (0, 7201, -1):
+            with self.assertRaises(ValueError):
+                Broker(os.ttyname(self.slave), self.path + '.guard', lambda name: None,
+                       allow_any_number=True, call_max_seconds=bad)
+
+
 class CompatHarnessTest(BrokerTest):
     """Same harness with the wider app surface; SMS paths must still work."""
     app_filter='compat'

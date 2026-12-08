@@ -245,3 +245,51 @@ func TestCoordinatorRetryDeniesOtherDestinations(t *testing.T) {
 		t.Fatalf("dialed a number that was never authorized: %d", f.dials)
 	}
 }
+
+// The open destination policy is the trusted-LAN mode: the destination is taken
+// from the SIP request instead of configuration, and calls may repeat.
+func TestCoordinatorOpenPolicyAllowsRepeatedDestinations(t *testing.T) {
+	f := &fakeController{}
+	c, err := NewOutboundCoordinator("", 30*time.Second, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, number := range []string{"10010", "+8618811939349", "10010"} {
+		ran := false
+		if err = c.Run(context.Background(), number, func(context.Context) error { ran = true; return nil }); err != nil || !ran {
+			t.Fatalf("open policy rejected %q: %v", number, err)
+		}
+	}
+	if f.dials != 3 || f.hangs != 3 {
+		t.Fatalf("dials=%d hangs=%d want 3 each", f.dials, f.hangs)
+	}
+	if err = c.Run(context.Background(), "not-a-number", func(context.Context) error { return nil }); err == nil {
+		t.Fatal("open policy accepted a non-dialable destination")
+	}
+	if f.dials != 3 {
+		t.Fatalf("a rejected destination must not reach the cellular side: dials=%d", f.dials)
+	}
+}
+
+// A zero limit means the gateway imposes no per-call deadline: the call ends
+// with its SIP or cellular leg, never by a gateway timer.
+func TestCoordinatorUnlimitedCallHasNoDeadline(t *testing.T) {
+	f := &fakeController{}
+	c, err := NewOutboundCoordinator("10010", 0, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadlineSet := true
+	if err = c.Run(context.Background(), "10010", func(run context.Context) error {
+		_, deadlineSet = run.Deadline()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if deadlineSet {
+		t.Fatal("unlimited call received a deadline")
+	}
+	if phase, _ := c.machine.State(); phase != CallIdle {
+		t.Fatalf("line must return to idle: %s", phase)
+	}
+}

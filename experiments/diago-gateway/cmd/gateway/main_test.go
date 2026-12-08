@@ -18,8 +18,10 @@ import (
 	"github.com/emiago/diago"
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
+	"github.com/icholy/digest"
 
 	gateway "example.com/usb4g/diago-gateway"
+	"example.com/usb4g/diago-gateway/internal/sip/registrar"
 )
 
 func writeConfig(t *testing.T, body string) string {
@@ -471,7 +473,11 @@ func TestRegistrationOverUDPThroughDiago(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, lan, _ := net.ParseCIDR("127.0.0.0/8")
-	r := &gatewayRuntime{cfg: &Config{SIP: SIPConfig{User: "iphone"}}, auth: auth, networks: []*net.IPNet{lan}, log: log}
+	registrations, err := registrar.New(registerMaxExpires*time.Second, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &gatewayRuntime{cfg: &Config{SIP: SIPConfig{User: "iphone"}}, auth: auth, registrations: registrations, networks: []*net.IPNet{lan}, log: log}
 	ua, err := sipgo.NewUA()
 	if err != nil {
 		t.Fatal(err)
@@ -504,21 +510,137 @@ func TestRegistrationOverUDPThroughDiago(t *testing.T) {
 	if err = conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	request := fmt.Sprintf("REGISTER sip:127.0.0.1:%d SIP/2.0\r\nVia: SIP/2.0/UDP %s;branch=z9hG4bK-register-test;rport\r\nMax-Forwards: 70\r\nFrom: <sip:iphone@127.0.0.1>;tag=test\r\nTo: <sip:iphone@127.0.0.1>\r\nCall-ID: register-test@127.0.0.1\r\nCSeq: 1 REGISTER\r\nContact: <sip:iphone@%s>\r\nExpires: 120\r\nContent-Length: 0\r\n\r\n", port, conn.LocalAddr(), conn.LocalAddr())
-	if _, err = conn.Write([]byte(request)); err != nil {
-		t.Fatal(err)
+	makeRegister := func(cseq int, branch, authorization, contact, expires string) string {
+		authHeader := ""
+		if authorization != "" {
+			authHeader = "Authorization: " + authorization + "\r\n"
+		}
+		return fmt.Sprintf("REGISTER sip:127.0.0.1:%d SIP/2.0\r\nVia: SIP/2.0/UDP %s;branch=%s;rport\r\nMax-Forwards: 70\r\nFrom: <sip:iphone@127.0.0.1>;tag=test\r\nTo: <sip:iphone@127.0.0.1>\r\nCall-ID: register-test@127.0.0.1\r\nCSeq: %d REGISTER\r\nContact: %s\r\nExpires: %s\r\n%sContent-Length: 0\r\n\r\n", port, conn.LocalAddr(), branch, cseq, contact, expires, authHeader)
 	}
 	buf := make([]byte, 4096)
+	if _, err = conn.Write([]byte(makeRegister(1, "z9hG4bK-register-test-1", "", fmt.Sprintf("<sip:iphone@%s>, <sip:iphone@127.0.0.1:5062>;expires=90", conn.LocalAddr()), "120"))); err != nil {
+		t.Fatal(err)
+	}
 	n, err := conn.Read(buf)
 	if err != nil {
 		t.Fatal(err)
 	}
+	challengeResponse := string(buf[:n])
+	if !strings.HasPrefix(challengeResponse, "SIP/2.0 401 ") || !strings.Contains(challengeResponse, "WWW-Authenticate:") {
+		t.Fatalf("REGISTER did not receive digest challenge: %q", challengeResponse)
+	}
+	challengeLine := strings.SplitN(strings.SplitN(challengeResponse, "WWW-Authenticate:", 2)[1], "\r\n", 2)[0]
+	challenge, err := digest.ParseChallenge(strings.TrimSpace(challengeLine))
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := digest.Digest(challenge, digest.Options{Method: "REGISTER", URI: fmt.Sprintf("sip:127.0.0.1:%d", port), Username: "iphone", Password: "test-password", Cnonce: "register-test", Count: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := sip.NewRequest(sip.REGISTER, sip.Uri{Host: "127.0.0.1", Port: port})
+	probe.AppendHeader(sip.NewHeader("Authorization", credentials.String()))
+	if !r.auth.Verify(probe, net.ParseIP("127.0.0.1")) {
+		t.Fatal("locally generated REGISTER digest did not verify")
+	}
+	credentials, err = digest.Digest(challenge, digest.Options{Method: "REGISTER", URI: fmt.Sprintf("sip:127.0.0.1:%d", port), Username: "iphone", Password: "test-password", Cnonce: "register-test", Count: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.Write([]byte(makeRegister(2, "z9hG4bK-register-test-2", credentials.String(), fmt.Sprintf("<sip:iphone@%s>, <sip:iphone@127.0.0.1:5062>;expires=90", conn.LocalAddr()), "120"))); err != nil {
+		t.Fatal(err)
+	}
+	n, err = conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
 	response := string(buf[:n])
-	if !strings.HasPrefix(response, "SIP/2.0 200 ") || !strings.Contains(response, "Expires: 120") {
-		t.Fatalf("unexpected REGISTER response: %q", response)
+	if !strings.HasPrefix(response, "SIP/2.0 200 ") || !strings.Contains(response, "Expires: 120") || !strings.Contains(response, "Contact:") {
+		t.Fatalf("unexpected authenticated REGISTER response: %q", response)
 	}
 	if got := r.regCount.Load(); got != 1 {
 		t.Fatalf("registration count: %d", got)
+	}
+	if got := registrations.Lookup("iphone@127.0.0.1"); len(got) != 2 {
+		t.Fatalf("multi-contact registration returned %d bindings", len(got))
+	}
+	credentials, err = digest.Digest(challenge, digest.Options{Method: "REGISTER", URI: fmt.Sprintf("sip:127.0.0.1:%d", port), Username: "iphone", Password: "test-password", Cnonce: "register-test", Count: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.Write([]byte(makeRegister(3, "z9hG4bK-register-test-3", credentials.String(), "*", "0"))); err != nil {
+		t.Fatal(err)
+	}
+	n, err = conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(buf[:n]), "SIP/2.0 200 ") || len(registrations.Lookup("iphone@127.0.0.1")) != 0 {
+		t.Fatalf("authenticated wildcard unregistration failed: %q", buf[:n])
+	}
+}
+
+func TestParseExpiresAcceptsOnlyDecimalSeconds(t *testing.T) {
+	if got, err := parseExpires("120"); err != nil || got != 120 {
+		t.Fatalf("valid Expires=%d, err=%v", got, err)
+	}
+	for _, value := range []string{"", "-1", "+1", "1.5", "1x"} {
+		if _, err := parseExpires(value); err == nil {
+			t.Fatalf("invalid Expires %q accepted", value)
+		}
+	}
+}
+
+func TestMultiAccountAuthenticatedRegistrations(t *testing.T) {
+	alice, err := gateway.NewAuthenticator("alice", "alice-secret-value", "lan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := gateway.NewAuthenticator("bob", "bob-secret-value", "lan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, lan, err := net.ParseCIDR("127.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registrations, err := registrar.New(registerMaxExpires*time.Second, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &gatewayRuntime{cfg: &Config{SIP: SIPConfig{Realm: "lan"}}, auth: alice,
+		authenticators: map[string]*gateway.Authenticator{"alice": alice, "bob": bob},
+		registrations:  registrations, networks: []*net.IPNet{lan}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	handler := r.middleware(func(*sip.Request, sip.ServerTransaction) {})
+	for _, account := range []struct {
+		user string
+		auth *gateway.Authenticator
+	}{{"alice", alice}, {"bob", bob}} {
+		request := sip.NewRequest(sip.REGISTER, sip.Uri{Host: "127.0.0.1"})
+		request.SetSource("127.0.0.1:5060")
+		request.AppendHeader(sip.NewHeader("From", fmt.Sprintf("<sip:%s@127.0.0.1>;tag=1", account.user)))
+		request.AppendHeader(sip.NewHeader("To", fmt.Sprintf("<sip:%s@127.0.0.1>", account.user)))
+		request.AppendHeader(&sip.ContactHeader{Address: sip.Uri{User: account.user, Host: "127.0.0.1", Port: 5061}})
+		request.AppendHeader(sip.NewHeader("Call-ID", account.user+"-register"))
+		request.AppendHeader(sip.NewHeader("CSeq", "1 REGISTER"))
+		request.AppendHeader(sip.NewHeader("Expires", "90"))
+		challenge, err := account.auth.Challenge(net.ParseIP("127.0.0.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		credentials, err := digest.Digest(&challenge, digest.Options{Method: "REGISTER", URI: request.Recipient.String(), Username: account.user, Password: account.user + "-secret-value", Cnonce: "multi-account", Count: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.AppendHeader(sip.NewHeader("Authorization", credentials.String()))
+		tx := &recordingTx{}
+		handler(request, tx)
+		if len(tx.res) != 1 || tx.res[0].StatusCode != 200 {
+			t.Fatalf("%s registration rejected: %+v", account.user, tx.res)
+		}
+	}
+	if got := registrations.Snapshot(); len(got) != 2 || len(got["alice@127.0.0.1"]) != 1 || len(got["bob@127.0.0.1"]) != 1 {
+		t.Fatalf("accounts were not isolated: %#v", got)
 	}
 }
 
@@ -531,8 +653,12 @@ func TestRegistrationKeepaliveAndDigestBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registrations, err := registrar.New(registerMaxExpires*time.Second, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := &gatewayRuntime{cfg: &Config{SIP: SIPConfig{User: "iphone", Realm: "usb4g-lan"}},
-		auth: auth, networks: []*net.IPNet{lan}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		auth: auth, registrations: registrations, networks: []*net.IPNet{lan}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	handler := r.middleware(func(*sip.Request, sip.ServerTransaction) {})
 
 	makeReq := func(method sip.RequestMethod, user, src string) *sip.Request {
@@ -544,8 +670,19 @@ func TestRegistrationKeepaliveAndDigestBoundaries(t *testing.T) {
 	reg := makeReq(sip.REGISTER, "iphone", "172.20.10.5:5060")
 	reg.AppendHeader(sip.NewHeader("From", "<sip:iphone@172.20.10.2>;tag=1"))
 	reg.AppendHeader(sip.NewHeader("To", "<sip:iphone@172.20.10.2>"))
-	reg.AppendHeader(sip.NewHeader("Contact", "<sip:iphone@172.20.10.5:5060>"))
+	reg.AppendHeader(&sip.ContactHeader{Address: sip.Uri{User: "iphone", Host: "172.20.10.5", Port: 5060}})
 	reg.AppendHeader(sip.NewHeader("Expires", "600"))
+	reg.AppendHeader(sip.NewHeader("Call-ID", "test-register"))
+	reg.AppendHeader(sip.NewHeader("CSeq", "1 REGISTER"))
+	challenge, err := auth.Challenge(net.ParseIP("172.20.10.5"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := digest.Digest(&challenge, digest.Options{Method: "REGISTER", URI: reg.Recipient.String(), Username: "iphone", Password: "zzz888ZZZ", Cnonce: "registration-test", Count: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.AppendHeader(sip.NewHeader("Authorization", credentials.String()))
 	tx := &recordingTx{}
 	handler(reg, tx)
 	if len(tx.res) != 1 || tx.res[0].StatusCode != 200 {
@@ -586,6 +723,7 @@ func TestRegistrationKeepaliveAndDigestBoundaries(t *testing.T) {
 
 	// Registration and keepalives are answered, but dialling still requires digest.
 	inv := makeReq(sip.INVITE, "10010", "172.20.10.5:5060")
+	inv.AppendHeader(sip.NewHeader("From", "<sip:iphone@172.20.10.2>;tag=4"))
 	invTX := &recordingTx{}
 	handler(inv, invTX)
 	if len(invTX.res) != 1 || invTX.res[0].StatusCode != 401 || len(invTX.res[0].GetHeaders("WWW-Authenticate")) == 0 {

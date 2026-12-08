@@ -4,6 +4,7 @@ import appconfig "example.com/usb4g/diago-gateway/internal/config"
 
 type Config = appconfig.Config
 type SIPConfig = appconfig.SIPConfig
+type SIPAccountConfig = appconfig.SIPAccountConfig
 type CallConfig = appconfig.CallConfig
 type BrokerConfig = appconfig.BrokerConfig
 type AudioConfig = appconfig.AudioConfig

@@ -13,6 +13,7 @@
 | 通话 lease 与 generation 绑定 | sim+一次 HW | 本次 Go gateway/Broker real-mode 使用代际绑定完成拨号与清理；事后 call.status 对同一 generation 返回空 CLCC。Broker 重启、崩溃恢复和跨 owner 仍未验证 |
 | `AT+CMGS` 缺最终 `OK` 的同步边界 | fail-closed | 设计上锁死,**未**证明短信与通话可安全并发 |
 | Digest 认证(CSPRNG nonce、qop=auth、nc 重放、源 IP 绑定) | sim+一次 localhost HW 呼出 | Digest UAC 对 real-modem gateway 完成 loopback SIP 呼叫；不是 iPhone/Linphone 互通或远程 LAN 安全验收 |
+| SIP Registrar（Digest REGISTER、多账号/多 Contact、expiry/CSeq） | sim | UDP loopback 挑战/注册/多 Contact/通配符注销通过；绑定仅内存、重启丢失、NAT 路由未实现。详见 `docs/diago/39-lan-sip-registrar-2026-12-08.md` |
 | Diago v0.42.2 协商与 `DialogMedia` 编码 I/O | sim+host | 回环 INVITE/SDP/ACK/RTP/BYE;API 契约测试 |
 | AudioBridge:PCMU↔PCM、16k→8k→4k、限长抖动缓冲 | sim | 500 帧双向假设备压力测试 |
 | 私有诊断音频**上行**(4kHz 单声道注入) | hw | 真机通话中对方听到注入音(`ml307a-volte-lab/reports/15`) |
@@ -20,7 +21,7 @@
 | 注入采样率能否高于 4kHz | 证据不足 | pinned 代码只允许向 HAL 采样率地址写 4000 或固件默认 8000,其他值直接拒绝;16k 注入需要重新核算帧几何与缓冲(`docs/diago/35-audio-rate-evidence.md`) |
 | SIP↔蜂窝实时双向媒体帧 | HW(一次短测，未完整验收) | 同一真实通话内 SIP/RTP 双向计数非零：`rtp_rx=396,rtp_tx=390`，AudioBridge `387/390`；媒体约 7.8 秒后 15 秒总预算超时。没有录音/远端听感确认，故可懂度、时延、丢包及持续双工仍未验收 |
 | 采集声道选择正确性 | impl | `capture_channel` 必须显式指定,但 0/1 语义未实测 |
-| 呼入(RING/CRING/CLIP/CLCC → SIP INVITE → ATA) | — | 只有事件解析与模拟协调,无真实呼入 |
+| 呼入(RING/CRING/CLIP/CLCC → ATA → 向 Registrar Contact 发 SIP INVITE) | — | Registrar 已保存短期内存 Contact，但 Python broker 没有结构化呼入事件/`call.answer` RPC，Go 网关无真实呼入及媒体路由。未做硬件呼入测试 |
 | 可运行网关命令(echo/mock/real、状态端点、优雅退出) | sim+HW(单次) | PTY 二进制回环通过；Ubuntu real-modem 启动预检/固件匹配通过并承载一次真实呼出。硬件执行超时，不代表完整可靠性验收 |
 | 真实蜂窝拨号(SIP → ATD) | HW(呼叫建立/挂断单次通过，媒体受时限) | Ubuntu 一次授权呼叫：Digest SIP UAC 得到 answered，真实 modem 预检固件匹配；单次呼叫 15 秒预算结束后 gateway 报 timeout。随后 broker `call.status`=`final=OK,calls=[]` 确认空闲。历史 10010 失败案例仍保留；本次非 E2E 语音质量验收 |
 | 短信与通话同时可用(生产 broker) | — | 生产 broker 未实现;窗口内短信会中断 |

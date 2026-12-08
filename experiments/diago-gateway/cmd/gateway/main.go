@@ -29,10 +29,12 @@ import (
 	"time"
 
 	gateway "example.com/usb4g/diago-gateway"
+	"example.com/usb4g/diago-gateway/internal/sip/registrar"
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
+	"github.com/icholy/digest"
 )
 
 type options struct {
@@ -84,19 +86,33 @@ func run(o options) error {
 	if cfg.Mode == modeRealModem && o.allowRealDial && o.oneShot == "" {
 		return errors.New("real dial requires both -allow-real-dial and -oneshot-number")
 	}
-	secret, err := readSecret(cfg.SIP.PasswordFile)
-	if err != nil {
-		return err
+	accountConfigs := append([]SIPAccountConfig(nil), cfg.SIP.Accounts...)
+	if cfg.SIP.User != "" || cfg.SIP.PasswordFile != "" {
+		accountConfigs = append([]SIPAccountConfig{{User: cfg.SIP.User, PasswordFile: cfg.SIP.PasswordFile}}, accountConfigs...)
 	}
-	auth, err := gateway.NewAuthenticator(cfg.SIP.User, secret, cfg.SIP.Realm)
-	if err != nil {
-		return err
+	authenticators := make(map[string]*gateway.Authenticator, len(accountConfigs))
+	for _, account := range accountConfigs {
+		secret, err := readSecret(account.PasswordFile)
+		if err != nil {
+			return fmt.Errorf("SIP account %q secret: %w", account.User, err)
+		}
+		auth, err := gateway.NewAuthenticator(account.User, secret, cfg.SIP.Realm)
+		if err != nil {
+			return fmt.Errorf("SIP account %q: %w", account.User, err)
+		}
+		authenticators[account.User] = auth
+		if len(secret) < 20 {
+			log.Warn("digest secret is short", "user", account.User, "chars", len(secret),
+				"note", "MD5 digest proves knowledge of the secret but does not encrypt SIP or RTP; keep it off the public network")
+		}
 	}
-	if len(secret) < 20 {
-		// Digest over a trusted LAN is a gate, not encryption; a short secret is
-		// acceptable only while SIP stays inside the private network.
-		log.Warn("digest secret is short", "chars", len(secret),
-			"note", "MD5 digest proves knowledge of the secret but does not encrypt SIP or RTP; keep it off the public network")
+	defaultUser := cfg.SIP.User
+	if defaultUser == "" && len(accountConfigs) > 0 {
+		defaultUser = accountConfigs[0].User
+	}
+	auth := authenticators[defaultUser]
+	if auth == nil {
+		return errors.New("default SIP authenticator is unavailable")
 	}
 	networks := make([]*net.IPNet, 0, len(cfg.SIP.LANCIDRs))
 	for _, cidr := range cfg.SIP.LANCIDRs {
@@ -110,8 +126,13 @@ func run(o options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	app := &gatewayRuntime{cfg: cfg, log: log, auth: auth, networks: networks,
+	registrations, err := registrar.New(registerMaxExpires*time.Second, 8)
+	if err != nil {
+		return fmt.Errorf("registrar: %w", err)
+	}
+	app := &gatewayRuntime{cfg: cfg, log: log, auth: auth, authenticators: authenticators, registrations: registrations, networks: networks,
 		allowRealDial: o.allowRealDial, oneShotConfirmed: o.oneShot != "", started: time.Now()}
+	go registrations.Run(ctx, time.Second)
 	defer app.close()
 
 	if cfg.Mode != modeEcho {
@@ -212,13 +233,14 @@ func run(o options) error {
 }
 
 type gatewayRuntime struct {
-	cfg      *Config
-	log      *slog.Logger
-	auth     *gateway.Authenticator
-	networks []*net.IPNet
-	broker   *gateway.BrokerClient
-	coord    *gateway.OutboundCoordinator
-	started  time.Time
+	cfg            *Config
+	log            *slog.Logger
+	auth           *gateway.Authenticator
+	authenticators map[string]*gateway.Authenticator
+	networks       []*net.IPNet
+	broker         *gateway.BrokerClient
+	coord          *gateway.OutboundCoordinator
+	started        time.Time
 
 	brokerGeneration string
 	allowRealDial    bool
@@ -228,6 +250,7 @@ type gatewayRuntime struct {
 	accepted      atomic.Uint64
 	denied        atomic.Uint64
 	regCount      atomic.Uint64
+	registrations *registrar.Store
 	packetsIn     atomic.Uint64
 	packetsOut    atomic.Uint64
 	lastErr       atomic.Value
@@ -238,36 +261,111 @@ type gatewayRuntime struct {
 	closed        atomic.Bool
 }
 
-// middleware enforces the LAN boundary on every request and digest auth on
-// INVITE. Diago answers unsupported methods; middleware must not consume ACK.
-// registerMaxExpires bounds a softphone registration. There is no registrar
-// state yet (inbound calls are not routed), but Linphone refuses to place calls
-// while its account looks failed, so answer honestly with a bounded lifetime.
+// REGISTER bindings are deliberately short-lived and memory-only. They are
+// authenticated and LAN-restricted; durable registrar storage and inbound
+// cellular call signaling remain separate work.
 const registerMaxExpires = 120
 
-// registerResponse answers REGISTER. Registration is a LAN convenience and is
-// not digest-authenticated; dialling (INVITE) still is.
 func (r *gatewayRuntime) registerResponse(req *sip.Request) (*sip.Response, int) {
-	from := req.From()
-	if from == nil || from.Address.User != r.cfg.SIP.User {
+	from, to := req.From(), req.To()
+	if from == nil || to == nil || from.Address.User == "" || from.Address.User != to.Address.User {
 		r.denied.Add(1)
 		return sip.NewResponseFromRequest(req, 403, "Forbidden User", nil), 0
 	}
-	expires := registerMaxExpires
-	if hs := req.GetHeaders("Expires"); len(hs) > 0 {
-		if v, err := strconv.Atoi(hs[0].Value()); err == nil {
-			expires = v
-		}
+	if r.authenticator(from.Address.User) == nil {
+		r.denied.Add(1)
+		return sip.NewResponseFromRequest(req, 403, "Forbidden User", nil), 0
 	}
-	if expires < 0 {
-		expires = 0
+	callID, cseq := req.CallID(), req.CSeq()
+	if callID == nil || cseq == nil || cseq.MethodName != sip.REGISTER {
+		return sip.NewResponseFromRequest(req, 400, "Bad REGISTER", nil), 0
+	}
+	aor, err := registrar.NormalizeAOR(to.Address.User, to.Address.Host)
+	if err != nil {
+		return sip.NewResponseFromRequest(req, 400, "Bad Address Of Record", nil), 0
+	}
+
+	expires := registerMaxExpires
+	expiresHeaders := req.GetHeaders("Expires")
+	if len(expiresHeaders) > 1 {
+		return sip.NewResponseFromRequest(req, 400, "Bad Expires", nil), 0
+	}
+	if len(expiresHeaders) == 1 {
+		expires, err = parseExpires(expiresHeaders[0].Value())
+		if err != nil {
+			return sip.NewResponseFromRequest(req, 400, "Bad Expires", nil), 0
+		}
 	}
 	if expires > registerMaxExpires {
 		expires = registerMaxExpires
 	}
+
+	contactHeaders := req.GetHeaders("Contact")
+	if len(contactHeaders) == 0 || len(contactHeaders) > 8 {
+		return sip.NewResponseFromRequest(req, 400, "Bad Contact", nil), 0
+	}
+	updates := make([]registrar.ContactUpdate, 0, len(contactHeaders))
+	wildcard := false
+	for _, header := range contactHeaders {
+		contact, ok := header.(*sip.ContactHeader)
+		if !ok {
+			return sip.NewResponseFromRequest(req, 400, "Bad Contact", nil), 0
+		}
+		if contact.Address.Wildcard {
+			wildcard = true
+			continue
+		}
+		if contact.Address.Host == "" || contact.Address.Password != "" || (contact.Address.Scheme != "" && !strings.EqualFold(contact.Address.Scheme, "sip")) {
+			return sip.NewResponseFromRequest(req, 400, "Unsupported Contact URI", nil), 0
+		}
+		params := contact.Params.Clone()
+		for _, key := range params.Keys() {
+			if strings.EqualFold(key, "expires") {
+				params.Remove(key)
+			}
+		}
+		update := registrar.ContactUpdate{URI: fmt.Sprintf("<%s>%s", contact.Address.String(), params.ToString(';')), Received: req.Source()}
+		if value, ok := contactParam(contact.Params, "expires"); ok {
+			if contactParamCount(contact.Params, "expires") != 1 {
+				return sip.NewResponseFromRequest(req, 400, "Bad Contact Expires", nil), 0
+			}
+			update.ExpiresSeconds, err = parseExpires(value)
+			if err != nil {
+				return sip.NewResponseFromRequest(req, 400, "Bad Contact Expires", nil), 0
+			}
+			update.ExpiresSet = true
+		}
+		update.Instance, _ = contactParam(contact.Params, "+sip.instance")
+		update.RegID, _ = contactParam(contact.Params, "reg-id")
+		updates = append(updates, update)
+	}
+	if wildcard && (len(contactHeaders) != 1 || expires != 0) {
+		return sip.NewResponseFromRequest(req, 400, "Bad Wildcard Contact", nil), 0
+	}
+	if wildcard {
+		expires = 0
+	}
+	bindings, err := r.registrations.Register(registrar.RegisterRequest{
+		AOR: aor, CallID: callID.Value(), CSeq: cseq.SeqNo, ExpiresSeconds: expires,
+		Wildcard: wildcard, Contacts: updates,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, registrar.ErrStaleCSeq):
+			return sip.NewResponseFromRequest(req, 500, "CSeq Out of Order", nil), 0
+		case errors.Is(err, registrar.ErrTooManyContacts):
+			return sip.NewResponseFromRequest(req, 403, "Contact Limit Exceeded", nil), 0
+		default:
+			return sip.NewResponseFromRequest(req, 400, "Bad REGISTER", nil), 0
+		}
+	}
 	res := sip.NewResponseFromRequest(req, 200, "OK", nil)
-	if hs := req.GetHeaders("Contact"); len(hs) > 0 {
-		res.AppendHeader(sip.NewHeader("Contact", hs[0].Value()))
+	for _, binding := range bindings {
+		remaining := int(time.Until(binding.ExpiresAt).Seconds())
+		if remaining < 0 {
+			remaining = 0
+		}
+		res.AppendHeader(sip.NewHeader("Contact", fmt.Sprintf("%s;expires=%d", binding.URI, remaining)))
 	}
 	res.AppendHeader(sip.NewHeader("Expires", strconv.Itoa(expires)))
 	return res, expires
@@ -298,10 +396,14 @@ func (r *gatewayRuntime) middleware(next sipgo.RequestHandler) sipgo.RequestHand
 		}
 		switch req.Method {
 		case sip.REGISTER:
+			if !r.authenticate(req, ip, tx) {
+				return
+			}
 			res, expires := r.registerResponse(req)
 			if res.StatusCode == 200 {
 				r.regCount.Add(1)
-				r.log.Info("registration accepted", "expires_s", expires)
+				r.log.Info("registration accepted", "expires_s", expires,
+					"active_contacts", len(r.registrations.Lookup(registrarAOR(req.To()))))
 			}
 			_ = tx.Respond(res)
 			return
@@ -313,21 +415,108 @@ func (r *gatewayRuntime) middleware(next sipgo.RequestHandler) sipgo.RequestHand
 			_ = tx.Respond(res)
 			return
 		}
-		if req.Method == sip.INVITE && !r.auth.Verify(req, ip) {
-			chal, err := r.auth.Challenge(ip)
-			if err != nil {
-				_ = tx.Respond(sip.NewResponseFromRequest(req, 500, "Internal Error", nil))
-				return
-			}
-			res := sip.NewResponseFromRequest(req, 401, "Unauthorized", nil)
-			res.AppendHeader(sip.NewHeader("WWW-Authenticate", chal.String()))
-			r.denied.Add(1)
-			_ = tx.Respond(res)
+		if req.Method == sip.INVITE && !r.authenticate(req, ip, tx) {
 			return
 		}
 		next(req, tx)
 	}
 }
+
+func (r *gatewayRuntime) authenticator(user string) *gateway.Authenticator {
+	if auth := r.authenticators[user]; auth != nil {
+		return auth
+	}
+	if r.auth != nil && (r.cfg == nil || r.cfg.SIP.User == "" || user == r.cfg.SIP.User) {
+		return r.auth
+	}
+	return nil
+}
+
+func (r *gatewayRuntime) authenticate(req *sip.Request, ip net.IP, tx sip.ServerTransaction) bool {
+	user := ""
+	if req.Method == sip.REGISTER {
+		from := req.From()
+		if from != nil {
+			user = from.Address.User
+		}
+		if r.authenticator(user) == nil {
+			r.denied.Add(1)
+			_ = tx.Respond(sip.NewResponseFromRequest(req, 403, "Forbidden User", nil))
+			return false
+		}
+	} else if header := req.GetHeader("Authorization"); header != nil {
+		if credentials, err := digest.ParseCredentials(header.Value()); err == nil {
+			user = credentials.Username
+		}
+	}
+	if user == "" {
+		if from := req.From(); from != nil {
+			user = from.Address.User
+		}
+	}
+	auth := r.authenticator(user)
+	if auth == nil && req.Method != sip.REGISTER {
+		auth = r.auth // challenge the configured default account for initial INVITEs with arbitrary From users
+	}
+	if auth == nil {
+		r.denied.Add(1)
+		_ = tx.Respond(sip.NewResponseFromRequest(req, 403, "Forbidden User", nil))
+		return false
+	}
+	if auth.Verify(req, ip) {
+		return true
+	}
+	challenge, err := auth.Challenge(ip)
+	if err != nil {
+		_ = tx.Respond(sip.NewResponseFromRequest(req, 500, "Internal Error", nil))
+		return false
+	}
+	res := sip.NewResponseFromRequest(req, 401, "Unauthorized", nil)
+	res.AppendHeader(sip.NewHeader("WWW-Authenticate", challenge.String()))
+	r.denied.Add(1)
+	_ = tx.Respond(res)
+	return false
+}
+
+func parseExpires(value string) (int, error) {
+	if value == "" {
+		return 0, errors.New("empty expiry")
+	}
+	for _, digit := range value {
+		if digit < '0' || digit > '9' {
+			return 0, errors.New("expiry must be decimal seconds")
+		}
+	}
+	return strconv.Atoi(value)
+}
+
+func contactParamCount(params sip.HeaderParams, name string) int {
+	count := 0
+	for _, param := range params {
+		if strings.EqualFold(param.K, name) {
+			count++
+		}
+	}
+	return count
+}
+
+func contactParam(params sip.HeaderParams, name string) (string, bool) {
+	for _, param := range params {
+		if strings.EqualFold(param.K, name) {
+			return param.V, true
+		}
+	}
+	return "", false
+}
+
+func registrarAOR(to *sip.ToHeader) string {
+	if to == nil {
+		return ""
+	}
+	aor, _ := registrar.NormalizeAOR(to.Address.User, to.Address.Host)
+	return aor
+}
+
 func (r *gatewayRuntime) inLAN(ip net.IP) bool {
 	for _, n := range r.networks {
 		if n.Contains(ip) {
@@ -560,11 +749,18 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 		rx, tx = adapted.RTPStats()
 	}
 	body := map[string]any{
-		"mode":              r.cfg.Mode,
-		"uptime_s":          int(time.Since(r.started).Seconds()),
-		"accepted":          r.accepted.Load(),
-		"denied":            r.denied.Load(),
-		"registrations":     r.regCount.Load(),
+		"mode":          r.cfg.Mode,
+		"uptime_s":      int(time.Since(r.started).Seconds()),
+		"accepted":      r.accepted.Load(),
+		"denied":        r.denied.Load(),
+		"registrations": r.regCount.Load(),
+		"active_bindings": func() int {
+			total := 0
+			for _, bindings := range r.registrations.Snapshot() {
+				total += len(bindings)
+			}
+			return total
+		}(),
 		"rtp_in":            r.packetsIn.Load(),
 		"rtp_out":           r.packetsOut.Load(),
 		"rtp_rx":            rx,

@@ -16,7 +16,8 @@
 | iPhone ↔ Pi SIP/RTP | 回声 PASS | 用户确认本地 PCMU 回声；不连接蜂窝模组。 |
 | SIP ↔ 蜂窝呼出 | 单次 HW 呼叫建立/挂断确认；语音 E2E 未通过 | 2026-12-08 Ubuntu 真实模组窗口：Go `cmd/gateway` real-modem + Python real-device broker，Digest UAC 呼叫得到 answered；双向 RTP/AudioBridge 计数非零。15 秒总预算触发 timeout，媒体约 7.8 秒；随后 `call.status` `final=OK,calls=[]`。无录音/远端听感确认，不能标记完整通话或可懂双工 PASS。详见 `docs/diago/38-ubuntu-real-call-2026-12-08.md`。 |
 | 呼出状态可确认性 | 模拟 PASS | broker 下发与进程/代际绑定的通话 lease,挂断必须出示 lease,释放需应答真正送达;PTY 集成断言清理进入 `CallIdle`。 |
-| SIP ↔ 蜂窝呼入 | 未实现 | 只有事件解析与模拟协调,无真实呼入协调器。 |
+| SIP Registrar | 模拟通过（本次新增） | Digest REGISTER 支持最多 32 账号、每 AOR 最多 8 个多 Contact、短期内存绑定/expiry/CSeq/通配符注销；不提供持久化或 NAT 路由，未做设备互通验收。详见 `docs/diago/39-lan-sip-registrar-2026-12-08.md`。 |
+| SIP ↔ 蜂窝呼入 | 未实现 | 虽已保存注册 Contact，broker 还没有结构化 `RING/CRING` 事件或 `call.answer` API；未实现 ATA、INVITE 路由和入呼媒体桥。 |
 
 ## 架构
 

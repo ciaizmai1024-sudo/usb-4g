@@ -19,7 +19,10 @@ const (
 	ModeRealModem = "real-modem"
 )
 
-var numberPattern = regexp.MustCompile(`^\+?[0-9]{3,15}$`)
+var (
+	numberPattern  = regexp.MustCompile(`^\+?[0-9]{3,15}$`)
+	sipUserPattern = regexp.MustCompile(`^[A-Za-z0-9_.!~*'&=+$-]{1,64}$`)
+)
 
 // Config is the gateway's whole authority for a run. Unknown JSON keys are
 // rejected so typos cannot silently select a different mode or policy.
@@ -34,12 +37,18 @@ type Config struct {
 }
 
 type SIPConfig struct {
-	BindHost     string   `json:"bind_host"`
-	Port         int      `json:"port"`
-	Realm        string   `json:"realm"`
-	User         string   `json:"user"`
-	PasswordFile string   `json:"password_file"`
-	LANCIDRs     []string `json:"lan_cidrs"`
+	BindHost     string             `json:"bind_host"`
+	Port         int                `json:"port"`
+	Realm        string             `json:"realm"`
+	User         string             `json:"user"`
+	PasswordFile string             `json:"password_file"`
+	Accounts     []SIPAccountConfig `json:"accounts,omitempty"`
+	LANCIDRs     []string           `json:"lan_cidrs"`
+}
+
+type SIPAccountConfig struct {
+	User         string `json:"user"`
+	PasswordFile string `json:"password_file"`
 }
 
 type CallConfig struct {
@@ -88,11 +97,26 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("sip.lan_cidrs entry %q is not a private network", cidr)
 		}
 	}
-	if c.SIP.User == "" || c.SIP.Realm == "" || strings.ContainsAny(c.SIP.Realm, " \t\"") {
-		return errors.New("sip.user and a quote-free sip.realm are required")
+	if c.SIP.Realm == "" || strings.ContainsAny(c.SIP.Realm, " \t\"\\\r\n") {
+		return errors.New("a quote-free sip.realm is required")
 	}
-	if c.SIP.PasswordFile == "" {
-		return errors.New("sip.password_file is required; the secret is never stored in this file")
+	accounts := make([]SIPAccountConfig, 0, len(c.SIP.Accounts)+1)
+	if c.SIP.User != "" || c.SIP.PasswordFile != "" {
+		accounts = append(accounts, SIPAccountConfig{User: c.SIP.User, PasswordFile: c.SIP.PasswordFile})
+	}
+	accounts = append(accounts, c.SIP.Accounts...)
+	if len(accounts) == 0 || len(accounts) > 32 {
+		return errors.New("configure between 1 and 32 SIP accounts")
+	}
+	seenUsers := make(map[string]struct{}, len(accounts))
+	for _, account := range accounts {
+		if !sipUserPattern.MatchString(account.User) || account.PasswordFile == "" {
+			return errors.New("each SIP account needs a valid user and private password_file")
+		}
+		if _, exists := seenUsers[account.User]; exists {
+			return fmt.Errorf("duplicate SIP account user %q", account.User)
+		}
+		seenUsers[account.User] = struct{}{}
 	}
 	if c.Call.MaxDurationSeconds < 15 || c.Call.MaxDurationSeconds > 120 {
 		return errors.New("call.max_duration_seconds must be between 15 and 120")

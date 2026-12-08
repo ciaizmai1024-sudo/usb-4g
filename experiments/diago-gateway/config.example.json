@@ -4,8 +4,10 @@
   "bind_host": "172.20.10.2",
   "port": 5060,
   "realm": "usb4g-lan",
-  "user": "iphone",
-  "password_file": "/etc/usb4g/sip-secret",
+  "accounts": [
+   {"user": "iphone", "password_file": "/etc/usb4g/sip-iphone-secret"},
+   {"user": "desk", "password_file": "/etc/usb4g/sip-desk-secret"}
+  ],
   "lan_cidrs": [
    "172.20.10.0/28"
   ]

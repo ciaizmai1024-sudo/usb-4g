@@ -71,27 +71,44 @@ func TestGatewayBinaryWithPTYBroker(t *testing.T) {
 	}
 
 	// Fake modem that also answers the read-only diagnostic queries.
+	incomingR, incomingW, e := os.Pipe()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer incomingW.Close()
 	modemScript := `import os,pty,sys,tty,select
 m,s=pty.openpty();tty.setraw(s)
+trigger=int(sys.argv[1])
 print(os.ttyname(s),flush=True)
-active=False
+active=False;incoming=False;answered=False
 buf=b''
 while True:
- r,_,_=select.select([m],[],[],.1)
- if not r: continue
+ r,_,_=select.select([m,trigger],[],[],.1)
+ if trigger in r:
+  data=os.read(trigger,64)
+  if data:
+   incoming=True;answered=False
+   os.write(m,b'\r\nRING\r\n+CRING: VOICE\r\n+CLIP: "+12025550123",145\r\n')
+ if m not in r: continue
  try: b=os.read(m,4096)
  except OSError: break
  if not b: break
  buf+=b
  while b'\r' in buf:
   cmd,buf=buf.split(b'\r',1)
-  if cmd==b'AT+CLCC': os.write(m,b'\r\n'+(b'+CLCC: 1,0,0,0,0\r\n' if active else b'')+b'OK\r\n')
+  if cmd==b'AT+CLCC':
+   if incoming and not answered: line=b'+CLCC: 1,1,4,0,0,"+12025550123",145\r\n'
+   elif incoming and answered: line=b'+CLCC: 1,1,0,0,0,"+12025550123",145\r\n'
+   else: line=b'+CLCC: 1,0,0,0,0\r\n' if active else b''
+   os.write(m,b'\r\n'+line+b'OK\r\n')
+  elif cmd==b'ATA': answered=True;active=True;os.write(m,b'\r\nOK\r\n')
   elif cmd==b'ATD10010;': active=True;os.write(m,b'\r\nOK\r\n');print('EVENT dial',flush=True)
-  elif cmd==b'AT+CHUP': active=False;os.write(m,b'\r\nNO CARRIER\r\nOK\r\n');print('EVENT hangup',flush=True)
+  elif cmd==b'AT+CHUP': active=False;incoming=False;answered=False;os.write(m,b'\r\nNO CARRIER\r\nOK\r\n');print('EVENT hangup',flush=True)
   elif cmd==b'AT+CGMR': os.write(m,b'\r\n+CGMR: ML307A-DSLN-MTSH1S00\r\nOK\r\n')
   elif cmd.startswith(b'AT*REGRW=r,'): os.write(m,b'\r\n*REGRW: 8030F2B8, 7E4065DC\r\nOK\r\n')
   else: os.write(m,b'\r\nERROR\r\n')`
-	modem := exec.CommandContext(ctx, "python3", "-u", "-c", modemScript)
+	modem := exec.CommandContext(ctx, "python3", "-u", "-c", modemScript, "3")
+	modem.ExtraFiles = []*os.File{incomingR}
 	modemOut, e := modem.StdoutPipe()
 	if e != nil {
 		t.Fatal(e)
@@ -100,6 +117,7 @@ while True:
 	if e = modem.Start(); e != nil {
 		t.Fatal(e)
 	}
+	_ = incomingR.Close()
 	defer func() { _ = modem.Process.Kill(); _ = modem.Wait() }()
 	modemReader := bufio.NewReader(modemOut)
 	line, e := modemReader.ReadString('\n')
@@ -141,6 +159,33 @@ while True:
 	incoming, e := incomingClient.IncomingCall(ctx)
 	if e != nil || incoming.State != "none" || incoming.Generation == "" {
 		t.Fatalf("unexpected initial incoming-call snapshot: %+v, %v", incoming, e)
+	}
+	if _, e = incomingW.Write([]byte("ring")); e != nil {
+		t.Fatal(e)
+	}
+	incomingDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(incomingDeadline) {
+		incoming, e = incomingClient.IncomingCall(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if incoming.State == "ringing" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if incoming.State != "ringing" || incoming.Caller != "+12025550123" {
+		t.Fatalf("incoming event not normalized: %+v", incoming)
+	}
+	cell := newBrokerCell(incomingClient)
+	if e = cell.AnswerIncoming(ctx, incoming); e != nil {
+		t.Fatalf("broker answer: %v", e)
+	}
+	if e = cell.Hangup(ctx); e != nil {
+		t.Fatalf("answered call hangup: %v", e)
+	}
+	if e = cell.ConfirmIdleAfterHangup(ctx); e != nil {
+		t.Fatalf("answered call idle confirmation: %v", e)
 	}
 
 	sipPort := freePort(t, "udp4")
@@ -318,7 +363,7 @@ while True:
 	if strings.Contains(logged, "UDP ref went negative") {
 		t.Log("known sipgo UDP shutdown warning observed")
 	}
-	// The fake modem must have seen exactly one dial and one hangup.
+	// One incoming answer/release and one outgoing dial/hangup are expected.
 	seen := events.all()
 	dials, hangs := 0, 0
 	for _, l := range seen {
@@ -329,7 +374,7 @@ while True:
 			hangs++
 		}
 	}
-	if dials != 1 || hangs != 1 {
+	if dials != 1 || hangs != 2 {
 		t.Fatalf("fake modem saw dials=%d hangups=%d events=%v", dials, hangs, seen)
 	}
 }

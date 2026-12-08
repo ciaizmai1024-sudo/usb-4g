@@ -112,6 +112,8 @@ class Transaction:
     send_epoch: int=0
     trailing_boundary: bool=False
     clcc: dict=None
+    event_id: str=''
+    incoming_ended: bool=False
 
 def device_identity(path, allow_pty=False):
     """Stable identity for an AT device path: resolved char device plus, when
@@ -150,6 +152,7 @@ class Broker:
         self.call_owner_pid=None;self.call_owner_start=None;self.call_max=60;self.call_deadline=None;self.cleanup_pending=False
         self.cleanup_deadline=None
         self.call_foreign=False;self.call_identity_uncertain=False;self.call_index=None
+        self.call_direction=None;self.call_identity_tag=None;self.call_event_id=None;self.call_remote_ended=False
         self.dial_at=None;self.call_uncertain_reason=None
         # A call lease binds one dial to one broker start (and, for a real
         # device, one USB generation). It is the only way a caller can prove it
@@ -248,7 +251,7 @@ class Broker:
             if line.startswith(b'+CLIP:'):
                 match=CLIP_NUMBER.match(line)
                 current['caller']=match.group(1).decode('ascii') if match else ''
-        elif ends and self.incoming_call is not None and self.incoming_call['state']=='ringing':
+        elif ends and self.incoming_call is not None and self.incoming_call['state'] in ('ringing','answered'):
             self.incoming_call['state']='ended';self.incoming_call['ended_at']=now
 
     def expire_incoming_event(self):
@@ -268,7 +271,7 @@ class Broker:
         try:
             obj=json.loads(line)
             if not isinstance(obj,dict) or not isinstance(obj.get('id'),(str,int)) or isinstance(obj.get('id'),bool):raise ValueError()
-            if not set(obj).issubset({'id','method','number','command','lease'}) or not {'id','method'}.issubset(obj):raise ValueError()
+            if not set(obj).issubset({'id','method','number','command','lease','event_id'}) or not {'id','method'}.issubset(obj):raise ValueError()
             ident=obj['id'];method=obj.get('method')
             if not isinstance(ident,(str,int)) or len(str(ident))>64:raise ValueError()
             if self.clients[c]['busy']:
@@ -306,8 +309,19 @@ class Broker:
                 self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method='at.query'));self.pump();return
             number=obj.get('number','')
             if not isinstance(number,str):raise ValueError()
-            if method not in ('call.status','call.dial','call.hangup'):
+            if method not in ('call.status','call.dial','call.hangup','call.answer'):
                 self.reply(c,{'id':ident,'error':'method disabled in isolated prototype'});return
+            if method=='call.answer':
+                event_id=obj.get('event_id')
+                if set(obj)!={'id','method','event_id'} or not isinstance(event_id,str) or not re.fullmatch(r'[0-9a-f]{32}',event_id):
+                    self.reply(c,{'id':ident,'error':'invalid incoming event'});return
+                current=self.incoming_call
+                if current is None or current['id']!=event_id or current['state']!='ringing':
+                    self.reply(c,{'id':ident,'error':'incoming call unavailable'});return
+                if self.dial_started or self.call_lease or self.call_foreign or self.call_identity_uncertain or self.clients[c]['start'] is None:
+                    self.reply(c,{'id':ident,'error':'call state unavailable'});return
+            elif 'event_id' in obj:
+                raise ValueError()
             if method=='call.dial':
                 if not self.authorized_number or number!=self.authorized_number or self.dial_used or self.dial_pending or self.clients[c]['start'] is None:
                     self.reply(c,{'id':ident,'error':'test dial denied'});return
@@ -335,12 +349,16 @@ class Broker:
             # app may be processing direct SMS continuation lines.
             if self.sms_continuation and self.active:self.reply(c,{'id':ident,'error':'SMS continuation in progress'});return
             if len(self.queue)>=MAX_QUEUE:self.reply(c,{'id':ident,'error':'queue full'});return
-            command = b'AT+CLCC\r' if method in ('call.status','call.dial') else b'AT+CHUP\r'
+            remote_end=(method=='call.hangup' and self.call_direction==1 and self.call_remote_ended)
+            command = b'AT+CLCC\r' if method in ('call.status','call.dial','call.answer') or remote_end else b'AT+CHUP\r'
             if method=='call.dial':
                 self.dial_pending=True
                 self.call_owner_pid=self.clients[c]['pid'];self.call_owner_start=self.clients[c]['start']
+            elif method=='call.answer':
+                self.call_owner_pid=self.clients[c]['pid'];self.call_owner_start=self.clients[c]['start']
             self.clients[c]['busy']=True
-            self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method=method,number=number,stage='preflight' if method=='call.dial' else '',lease=presenting));self.pump()
+            stage='preflight' if method=='call.dial' else ('answer_preflight' if method=='call.answer' else ('incoming_remote_end' if remote_end else ''))
+            self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method=method,number=number,stage=stage,lease=presenting,event_id=obj.get('event_id','')));self.pump()
         except (ValueError,TypeError,json.JSONDecodeError):self.reply(c,{'error':'invalid request'})
     def pump(self):
         if self.active or self.failed or self.ambiguous or self.cleanup_pending or self.appbuf or self.modbuf or self.sms_continuation or getattr(self,'_feeding_app',False) or not self.queue:return
@@ -407,14 +425,16 @@ class Broker:
                 self.call_urc_epoch+=1
                 if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CCWA:')):
                     self.call_activity_epoch+=1
-                    if self.dial_started:self.call_foreign=True
+                    same_incoming=(self.call_direction==1 and self.call_event_id and self.incoming_call and
+                                   self.incoming_call['id']==self.call_event_id and self.incoming_call['state']=='ringing')
+                    if self.dial_started and not same_incoming:self.call_foreign=True
                 if self.dial_started and (line.startswith(b'+CEND:') or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE')) and not self.hangup_requested:
-                    # A remote-end event while we still own the call means the
-                    # call we dialed is no longer the one we can account for.
-                    # While our own CHUP is already in flight the same event is
-                    # the expected completion, not a foreign call.
-                    self.call_identity_uncertain=True
-                    self.call_uncertain_reason='remote_end_while_owned'
+                    same_incoming_end=(self.call_direction==1 and self.call_event_id and self.incoming_call and
+                                       self.incoming_call['id']==self.call_event_id and self.incoming_call['state']=='ended')
+                    if same_incoming_end:self.call_remote_ended=True
+                    else:
+                        self.call_identity_uncertain=True
+                        self.call_uncertain_reason='remote_end_while_owned'
                 if self.active and self.active.method=='call.dial' and self.active.stage=='preflight':
                     self.active.stage='preflight_dirty'
             if self.ambiguous:
@@ -425,9 +445,14 @@ class Broker:
                 continue
             tx=self.active
             if tx is None and final:
-                # A late/unsolicited final can otherwise be misattributed to
-                # the next command. NO CARRIER etc. are also URCs, but without
-                # a synchronization proof the harness must conservatively stop.
+                # A matching incoming call terminal is a known URC when no AT
+                # transaction is in flight; preserve it as an event instead of
+                # mistaking it for the response to a later command. Other orphan
+                # finals remain ambiguous and stop the broker.
+                terminal=(line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'))
+                current=self.incoming_call
+                if not self.failed and terminal and current is not None and current['state']=='ended':
+                    self.appout.extend(wire);continue
                 self.appout.extend(wire);self.fail('orphan modem final');return
             if tx and tx.owner=='ipc' and tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty') and final and (self.modbuf or self.sms_continuation):
                 # Drain the rest of the serial batch into the application,
@@ -464,10 +489,9 @@ class Broker:
                 prior=tx.clcc.get(idx)
                 bad=prior is not None and prior[4]!=tag
                 if self.dial_started and tx.method=='call.status':
-                    # Only a mobile-originated call can be ours, and the only
-                    # legitimate change for one index during a single query is
-                    # our outgoing call becoming active or held.
-                    if direction!=0 or state not in (0,2,3) or mode!=0 or multi!=0:
+                    # The same indexed call must remain in its expected direction;
+                    # state changes are limited to active/held transitions.
+                    if direction!=self.call_direction or state not in (0,2,3) or mode!=0 or multi!=0:
                         bad=True
                     elif prior is None:
                         if tx.clcc or (self.call_index is not None and idx != self.call_index):bad=True
@@ -491,7 +515,55 @@ class Broker:
                     if tx.stage=='hangup':
                         tx.stage='idle';tx.command=b'AT+CLCC\r';tx.lines=[];tx.urc_epoch=self.call_activity_epoch;tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
                     if tx.lines or tx.urc_epoch!=self.call_activity_epoch:self.fail('owner cleanup idle unconfirmed');continue
-                    self.dial_started=False;self.call_deadline=None;self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_confirming=False;self.call_lease=None;self.call_index=None;self.hangup_requested=False;self.active=None;self.pump();continue
+                    self.mark_owned_incoming_ended()
+                    self.dial_started=False;self.call_deadline=None;self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_confirming=False;self.call_lease=None;self.call_index=None;self.call_direction=None;self.call_identity_tag=None;self.call_event_id=None;self.call_remote_ended=False;self.hangup_requested=False;self.active=None;self.pump();continue
+                if tx.method=='call.answer' and tx.stage=='answer_preflight':
+                    records=tx.clcc or {}
+                    current=self.incoming_call
+                    valid=(line==b'OK' and len(records)==1 and not tx.abandoned and tx.client in self.clients and
+                           current is not None and current['id']==tx.event_id and current['state']=='ringing')
+                    if valid:
+                        idx,record=next(iter(records.items()))
+                        valid=(record[0]==1 and record[1]==4 and record[2]==0 and record[3]==0)
+                    if not valid:
+                        self.reply(tx.client,{'id':tx.ident,'error':'incoming call not confirmed'})
+                        self.call_owner_pid=None;self.call_owner_start=None;self.active=None;self.pump();continue
+                    self.call_index=idx;self.call_identity_tag=record[4];self.call_event_id=tx.event_id
+                    self.call_direction=1;self.call_remote_ended=False
+                    tx.stage='answer';tx.command=b'ATA\r';tx.lines=[];tx.clcc={};tx.deadline=time.monotonic()+TIMEOUT
+                    self.modout.extend(tx.command);continue
+                if tx.method=='call.answer' and tx.stage=='answer':
+                    if line!=b'OK':
+                        # ATA may have taken effect despite an error response;
+                        # retain the owned-call state and stop rather than make
+                        # a ringing/active call look idle or permit a blind retry.
+                        self.call_identity_uncertain=True;self.call_uncertain_reason='incoming_answer_outcome_uncertain'
+                        self.fail('incoming answer outcome uncertain');continue
+                    tx.stage='answer_confirm';tx.command=b'AT+CLCC\r';tx.lines=[];tx.clcc={};tx.deadline=time.monotonic()+TIMEOUT
+                    self.modout.extend(tx.command);continue
+                if tx.method=='call.answer' and tx.stage=='answer_confirm':
+                    records=tx.clcc or {}
+                    current=self.incoming_call
+                    record=records.get(self.call_index)
+                    valid=(line==b'OK' and self.dial_started and not tx.abandoned and tx.client in self.clients and
+                           len(records)==1 and record is not None and record[0]==1 and record[1]==0 and record[2]==0 and record[3]==0 and
+                           record[4]==self.call_identity_tag and current is not None and
+                           current['id']==tx.event_id and current['state']=='ringing')
+                    if not valid:
+                        self.call_identity_uncertain=True;self.call_uncertain_reason='incoming_answer_identity_unconfirmed'
+                        self.fail('incoming answer identity unconfirmed');continue
+                    self.incoming_call['state']='answered'
+                    self.call_lease={'token':secrets.token_hex(12),'owner':(self.call_owner_pid,self.call_owner_start)}
+                    self.reply(tx.client,{'id':tx.ident,'result':{'final':'OK','calls':tx.lines,'lease':self.call_lease['token'],'generation':self.generation}})
+                    self.active=None;self.pump();continue
+                if tx.method=='call.hangup' and tx.stage=='incoming_remote_end':
+                    if line!=b'OK' or tx.lines or tx.urc_epoch!=self.call_activity_epoch:
+                        self.reply(tx.client,{'id':tx.ident,'error':'incoming call release unconfirmed'})
+                        self.call_identity_uncertain=True;self.call_uncertain_reason='incoming_release_unconfirmed'
+                        self.active=None;self.pump();continue
+                    self.hangup_confirming=True
+                    self.reply(tx.client,{'id':tx.ident,'result':{'final':'OK','calls':[],'lease':self.call_lease['token'],'generation':self.generation}})
+                    self.active=None;self.pump();continue
                 if tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty'):
                     self.dial_pending=False
                     if tx.trailing_boundary:
@@ -501,7 +573,7 @@ class Broker:
                     # Entire check-and-dial is serialized relative to app and
                     # other IPC, but it cannot atomically exclude a network
                     # arrival after CLCC. This remains PTY-only simulation.
-                    self.dial_used=True;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_activity_epoch;tx.send_epoch=self.call_urc_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
+                    self.dial_used=True;self.call_direction=0;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_activity_epoch;tx.send_epoch=self.call_urc_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
                 if tx.method=='call.dial' and tx.stage=='dial':
                     # The dial command is complete. Issue the lease only now, so
                     # it cannot be claimed before ATD was both written and
@@ -512,7 +584,11 @@ class Broker:
                     self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines,'lease':self.call_lease['token'],'generation':self.generation}})
                     self.active=None;self.pump();continue
                 if tx.method=='call.status' and self.dial_started and (line!=b'OK' or (not tx.lines and not self.hangup_confirming)):
-                    if line==b'OK' and not tx.lines and not self.hangup_confirming and self.dial_at is not None and time.monotonic()-self.dial_at<=DIAL_PENDING_GRACE:
+                    incoming_ended=(self.call_direction==1 and self.call_remote_ended and self.incoming_call is not None and
+                                    self.incoming_call['id']==self.call_event_id and self.incoming_call['state']=='ended')
+                    if line==b'OK' and not tx.lines and not self.hangup_confirming and incoming_ended:
+                        tx.incoming_ended=True
+                    elif line==b'OK' and not tx.lines and not self.hangup_confirming and self.call_direction==0 and self.dial_at is not None and time.monotonic()-self.dial_at<=DIAL_PENDING_GRACE:
                         tx.dial_pending=True
                     else:
                         self.call_identity_uncertain=True
@@ -545,18 +621,24 @@ class Broker:
                 elif tx.owner=='ipc':
                     result={'final':line.decode(),'calls':tx.lines}
                     if getattr(tx,'dial_pending',False):result['dial_pending']=True
+                    if getattr(tx,'incoming_ended',False):result['incoming_ended']=True
                     if self.call_lease:result['lease']=self.call_lease['token']
                     if self.generation:result['generation']=self.generation
                     self.reply(tx.client,{'id':tx.ident,'result':result})
                 self.active=None;self.pump()
         if self.active and self.active.method=='call.dial' and self.active.stage=='preflight_tail':
             self.fail('dial preflight boundary unconfirmed')
+    def mark_owned_incoming_ended(self):
+        if self.call_direction==1 and self.incoming_call is not None and self.incoming_call['id']==self.call_event_id and self.incoming_call['state']!='ended':
+            self.incoming_call['state']='ended';self.incoming_call['ended_at']=time.monotonic()
     def apply_release(self,tokens):
         """Close a hangup confirmation only after its reply left this broker."""
         lease=self.call_lease
         if lease is None or lease['token'] not in set(tokens):return
         if not self.hangup_confirming:return
+        self.mark_owned_incoming_ended()
         self.call_lease=None;self.dial_started=False;self.hangup_confirming=False;self.call_index=None;self.call_deadline=None
+        self.call_direction=None;self.call_identity_tag=None;self.call_event_id=None;self.call_remote_ended=False
         self.dial_at=None;self.call_uncertain_reason=None
         self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_requested=False
     def owner_alive(self):
@@ -626,6 +708,17 @@ class Broker:
                 self.expire_incoming_event()
                 self.guard_owner()
                 if len(self.appout)>65536 or len(self.modout)>65536:self.fail('output queue overflow');self.closed=True;continue
+                if self.active and self.active.method=='call.answer' and self.active.stage=='answer' and not self.dial_started:
+                    tx=self.active
+                    current=self.incoming_call
+                    if not self.identity_ok():
+                        self.fail('incoming answer send boundary unconfirmed')
+                    elif tx.abandoned or tx.client not in self.clients or current is None or current['id']!=tx.event_id or current['state']!='ringing' or self.modbuf or self.sms_continuation:
+                        self.fail('incoming answer send boundary unconfirmed')
+                    else:
+                        # Bind cleanup ownership before writing ATA. If delivery
+                        # or its response becomes ambiguous, do not invent success.
+                        self.dial_started=True;self.call_deadline=time.monotonic()+self.call_max;self.dial_at=time.monotonic()
                 if self.active and self.active.method=='call.dial' and self.active.stage=='dial' and not self.dial_started:
                     tx=self.active
                     if not self.identity_ok():

@@ -7,7 +7,7 @@
 | --- | --- | --- |
 | AT 引擎、PDU/文本短信、分段/UDH、状态报告 | sim+hw | `usb4g` 63 项测试;真机中文/长短信收发记录 |
 | SMSATBOX 保短信桥(flock、阻断 `AT+CMGD`、`+CLIP` 由 `+CLCC` 推导) | hw | 部署的 `smsatbox-serial-bridge.py`,桥与 SMSATBOX active,短信在收发 |
-| AT broker IPC(`modem.status`/`call.status`/`call.dial`/`call.hangup`/`call.incoming`/`at.query`) | sim+HW(一次受控呼出) | Python broker 新增只读 incoming URC 快照，PTY 测试通过；仍无 `call.answer`/呼入 lease。Ubuntu 上一次 Go gateway 呼出后 `call.status` 返回 `final=OK,calls=[]`。短信并发、故障恢复、长期运行未验收 |
+| AT broker IPC(`call.incoming`/`call.answer`/status/dial/hangup) | sim+HW(仅一次受控呼出) | PTY 覆盖只读来电快照、事件 ID 绑定 `ATA`、前后 `CLCC` 身份校验、lease、挂断/空闲确认及远端结束；Go client 与 Python broker PTY 回环通过。没有硬件呼入或 SIP 路由验证。Ubuntu 上一次 Go gateway 呼出后 `call.status` 返回 `final=OK,calls=[]`。
 | broker 真实设备模式(`--real-device`,字符设备校验、flock、代际绑定) | HW(一次窗口) | Ubuntu 上成功取得 `/dev/ttyUSB2` 独占；generation 与 USB 接口绑定；一次呼出后 CLCC 空闲确认。未验 USB 重连及 SMS owner 协同 |
 | 一次性号码策略、单线路、时长上限、owner 绑定、崩溃清理 | sim+一次 HW 呼出 | 本次 config/CLI 一致授权单个目标、最大 15 s、一次尝试；预算结束后线路已由 CLCC 确认为空闲。崩溃清理、USB 故障恢复仍仅模拟或未验 |
 | 通话 lease 与 generation 绑定 | sim+一次 HW | 本次 Go gateway/Broker real-mode 使用代际绑定完成拨号与清理；事后 call.status 对同一 generation 返回空 CLCC。Broker 重启、崩溃恢复和跨 owner 仍未验证 |
@@ -21,7 +21,7 @@
 | 注入采样率能否高于 4kHz | 证据不足 | pinned 代码只允许向 HAL 采样率地址写 4000 或固件默认 8000,其他值直接拒绝;16k 注入需要重新核算帧几何与缓冲(`docs/diago/35-audio-rate-evidence.md`) |
 | SIP↔蜂窝实时双向媒体帧 | HW(一次短测，未完整验收) | 同一真实通话内 SIP/RTP 双向计数非零：`rtp_rx=396,rtp_tx=390`，AudioBridge `387/390`；媒体约 7.8 秒后 15 秒总预算超时。没有录音/远端听感确认，故可懂度、时延、丢包及持续双工仍未验收 |
 | 采集声道选择正确性 | impl | `capture_channel` 必须显式指定,但 0/1 语义未实测 |
-| 呼入(RING/CRING/CLIP/CLCC → ATA → 向 Registrar Contact 发 SIP INVITE) | 部分 sim | `call.incoming` 可从 URC 产生只读、轮询式、PTY 验证快照；没有 ATA、lease、SIP INVITE/媒体路由，Go 网关还未消费该接口。未做硬件呼入测试；详见 `docs/diago/40-broker-incoming-event-snapshot-2026-12-08.md` |
+| 呼入(RING/CRING/CLIP/CLCC → ATA/lease → Registrar Contact INVITE) | broker 部分 sim；E2E 未实现 | Broker `call.answer` 会绑定 event ID，回答前后核对同一 incoming CLCC 方向/状态/身份并返回 generation-bound lease；Go `brokerCell` 可持有 lease 并 PTY 端到端验证挂断/释放。Go SIP 网关尚未消费事件，未做 reject、Contact 路由、媒体桥或硬件呼入测试；详见 `docs/diago/41-broker-incoming-answer-lease-2026-12-08.md` |
 | 可运行网关命令(echo/mock/real、状态端点、优雅退出) | sim+HW(单次) | PTY 二进制回环通过；Ubuntu real-modem 启动预检/固件匹配通过并承载一次真实呼出。硬件执行超时，不代表完整可靠性验收 |
 | 真实蜂窝拨号(SIP → ATD) | HW(呼叫建立/挂断单次通过，媒体受时限) | Ubuntu 一次授权呼叫：Digest SIP UAC 得到 answered，真实 modem 预检固件匹配；单次呼叫 15 秒预算结束后 gateway 报 timeout。随后 broker `call.status`=`final=OK,calls=[]` 确认空闲。历史 10010 失败案例仍保留；本次非 E2E 语音质量验收 |
 | 短信与通话同时可用(生产 broker) | — | 生产 broker 未实现;窗口内短信会中断 |

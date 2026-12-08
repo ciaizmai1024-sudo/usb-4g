@@ -17,7 +17,7 @@
 | SIP ↔ 蜂窝呼出 | 单次 HW 呼叫建立/挂断确认；语音 E2E 未通过 | 2026-12-08 Ubuntu 真实模组窗口：Go `cmd/gateway` real-modem + Python real-device broker，Digest UAC 呼叫得到 answered；双向 RTP/AudioBridge 计数非零。15 秒总预算触发 timeout，媒体约 7.8 秒；随后 `call.status` `final=OK,calls=[]`。无录音/远端听感确认，不能标记完整通话或可懂双工 PASS。详见 `docs/diago/38-ubuntu-real-call-2026-12-08.md`。 |
 | 呼出状态可确认性 | 模拟 PASS | broker 下发与进程/代际绑定的通话 lease,挂断必须出示 lease,释放需应答真正送达;PTY 集成断言清理进入 `CallIdle`。 |
 | SIP Registrar | 模拟通过（本次新增） | Digest REGISTER 支持最多 32 账号、每 AOR 最多 8 个多 Contact、短期内存绑定/expiry/CSeq/通配符注销；不提供持久化或 NAT 路由，未做设备互通验收。详见 `docs/diago/39-lan-sip-registrar-2026-12-08.md`。 |
-| SIP ↔ 蜂窝呼入 | 未实现（Broker 事件快照模拟通过） | Python broker 有只读轮询式 `call.incoming` URC 快照，PTY 测试通过；没有 `call.answer`、lease、ATA、INVITE 路由或媒体桥，Go 网关也未消费事件。详见 `docs/diago/40-broker-incoming-event-snapshot-2026-12-08.md`。 |
+| SIP ↔ 蜂窝呼入 | E2E 未实现（Broker answer lease 模拟通过） | Python broker 的 `call.answer` 已用事件 ID、前后 CLCC 身份检查与 ATA 确认创建 lease；Go client/controller 与 Python broker PTY 回环可接听、挂断并确认释放。Go SIP 网关仍未消费事件；无拒接、Registrar Contact INVITE 路由、媒体桥或硬件呼入验证。详见 `docs/diago/41-broker-incoming-answer-lease-2026-12-08.md`。 |
 
 ## 架构
 
@@ -30,7 +30,7 @@
       PCM ↔ 私有诊断音频(上行注入 4kHz、下行采集 16kHz 双声道,声道未定)
 ```
 
-真实接入仍需:生产级 AT broker(保留 SMSATBOX 短信语义与 `+CMGS` 无最终 OK 的同步边界)、真实呼入协调、受控诊断音频与恢复、端到端双工验收。`scripts/real_call_window.sh` 提供只读预检/备份/恢复,`apply` 才会临时交出 AT 口(窗口内短信不可用)。私有路径涉及固件特定运行时 RAM 写入,不是厂商稳定 ABI;USB 断开可能使挂断或状态恢复无法确认。应先处理反复欠压和 USB 掉线,再逐项开展明确授权的限时测试。
+真实接入仍需:生产级 AT broker(保留 SMSATBOX 短信语义与 `+CMGS` 无最终 OK 的同步边界)、SIP Registrar 呼入路由/拒接策略、受控诊断音频与恢复、端到端双工验收。`scripts/real_call_window.sh` 提供只读预检/备份/恢复,`apply` 才会临时交出 AT 口(窗口内短信不可用)。私有路径涉及固件特定运行时 RAM 写入,不是厂商稳定 ABI;USB 断开可能使挂断或状态恢复无法确认。应先处理反复欠压和 USB 掉线,再逐项开展明确授权的限时测试。
 
 `AT+CEMODE` 曾在一次授权试验中改为 0 且一个模组重启后仍为 0；不能因此认定短信故障原因、SGs 状态、IMS 可用性或断电持久性。发布快照默认不改变该配置。`AT+CLAC` 曾未返回最终响应，命令列表不完整。
 

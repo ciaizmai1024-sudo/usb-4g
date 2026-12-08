@@ -35,9 +35,10 @@ class BrokerTest(unittest.TestCase):
             r,_,_=select.select([fd],[],[],max(0,end-time.monotonic()))
             if r:data+=os.read(fd,4096)
         return data
-    def request(self,id,method,number=None,lease=None):
+    def request(self,id,method,number=None,lease=None,event_id=None):
         req={'id':id,'method':method}
         if number is not None:req['number']=number
+        if event_id is not None:req['event_id']=event_id
         # The harness may read the in-process lease token directly; a real
         # client only learns it from the dial result.
         if method in ('call.hangup','call.status') and lease is None and self.b.call_lease:lease=self.b.call_lease['token']
@@ -142,8 +143,10 @@ class BrokerTest(unittest.TestCase):
         os.write(self.master,b'OK\r\n')
         self.assertEqual(json.loads(self.client.recv(4096))['result']['final'],'OK')
     def test_unsafe_methods_disabled(self):
-        for i,name in enumerate(['call.answer','event.subscribe']):
-            self.request(i,name);self.assertIn('disabled',json.loads(self.client.recv(4096))['error'])
+        self.request(79,'call.answer')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'invalid incoming event')
+        self.request(78,'event.subscribe')
+        self.assertIn('disabled',json.loads(self.client.recv(4096))['error'])
         self.assertEqual(self.read(self.master,b'\r',.1),b'')
     def test_incoming_urc_snapshot_is_structured_and_read_only(self):
         self.request(80,'call.incoming')
@@ -180,6 +183,15 @@ class BrokerTest(unittest.TestCase):
         expired=json.loads(self.client.recv(4096))['result']
         self.assertEqual(expired['state'],'none');self.assertEqual(expired['caller'],'')
 
+    def test_incoming_terminal_urc_without_transaction_keeps_broker_healthy(self):
+        os.write(self.master,b'\r\nRING\r\n+CLIP: "+12025550123",145\r\nNO CARRIER\r\n')
+        self.assertIn(b'NO CARRIER',self.read(self.app,b'NO CARRIER'))
+        self.request(86,'call.incoming')
+        event=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(event['state'],'ended');self.assertEqual(event['caller'],'+12025550123')
+        self.assertIsNone(self.b.failed)
+        self.assertEqual(self.read(self.master,b'AT+CLCC',.1),b'')
+
     def test_incoming_snapshot_filters_untrusted_caller_id(self):
         os.write(self.master,b'\r\n+CLIP: "123;ATD10010",145\r\n')
         self.assertIn(b'+CLIP:',self.read(self.app,b'+CLIP:'))
@@ -187,6 +199,111 @@ class BrokerTest(unittest.TestCase):
         event=json.loads(self.client.recv(4096))['result']
         self.assertEqual(event['state'],'ringing');self.assertEqual(event['caller'],'')
         self.assertEqual(self.read(self.master,b'ATD',.1),b'')
+    def test_call_answer_requires_clcc_identity_then_lease_hangup(self):
+        os.write(self.master,b'\r\nRING\r\n+CLIP: "+12025550123",145\r\n')
+        self.assertIn(b'+CLIP:',self.read(self.app,b'+CLIP:'))
+        self.request(190,'call.incoming')
+        event=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(event['state'],'ringing')
+
+        self.request(191,'call.answer',event_id=event['event_id'])
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 2,1,4,0,0,"+12025550123",145\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'ATA\r')
+        self.assertFalse(self.b.dial_used)
+        os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 2,1,0,0,0,"+12025550123",145\r\nOK\r\n')
+        answer=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(answer['final'],'OK');self.assertEqual(answer['calls'],['+CLCC: 2,1,0,0,0'])
+        self.assertTrue(answer['lease']);self.assertEqual(answer['generation'],self.b.generation)
+        self.assertEqual(self.b.call_direction,1);self.assertTrue(self.b.dial_started)
+        self.assertEqual(self.b.incoming_call['state'],'answered')
+
+        self.client.sendall(json.dumps({'id':192,'method':'call.hangup','lease':'wrong'}).encode()+b'\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'call lease mismatch')
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
+        self.client.sendall(json.dumps({'id':193,'method':'call.hangup','lease':answer['lease']}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r')
+        os.write(self.master,b'\r\nNO CARRIER\r\nOK\r\n')
+        hung=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(hung['lease'],answer['lease']);self.assertTrue(self.b.hangup_confirming)
+        self.client.sendall(json.dumps({'id':194,'method':'call.status','lease':answer['lease']}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        released=json.loads(self.client.recv(4096))['result']
+        self.assertTrue(released['lease_released'])
+        deadline=time.monotonic()+1
+        while self.b.call_lease is not None and time.monotonic()<deadline:time.sleep(.01)
+        self.assertIsNone(self.b.call_lease);self.assertFalse(self.b.dial_started)
+        self.assertEqual(self.b.call_direction,None)
+        self.assertEqual(self.b.incoming_call['state'],'ended')
+
+    def test_remote_end_of_answered_incoming_call_reconciles_before_release(self):
+        os.write(self.master,b'\r\nRING\r\n')
+        self.assertIn(b'RING',self.read(self.app,b'RING'))
+        self.request(198,'call.incoming')
+        event=json.loads(self.client.recv(4096))['result']
+        self.request(199,'call.answer',event_id=event['event_id'])
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 2,1,4,0,0,"123456789",145\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'ATA\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 2,1,0,0,0,"123456789",145\r\nOK\r\n')
+        answer=json.loads(self.client.recv(4096))['result'];lease=answer['lease']
+
+        os.write(self.master,b'\r\n+CEND: 2\r\n')
+        self.assertIn(b'+CEND:',self.read(self.app,b'+CEND:'))
+        self.client.sendall(json.dumps({'id':200,'method':'call.status','lease':lease}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        status=json.loads(self.client.recv(4096))['result']
+        self.assertTrue(status['incoming_ended']);self.assertEqual(status['calls'],[])
+
+        self.client.sendall(json.dumps({'id':201,'method':'call.hangup','lease':lease}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        released=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(released['calls'],[]);self.assertEqual(released['lease'],lease)
+        self.client.sendall(json.dumps({'id':202,'method':'call.status','lease':lease}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        ack=json.loads(self.client.recv(4096))['result']
+        self.assertTrue(ack['lease_released'])
+        deadline=time.monotonic()+1
+        while self.b.call_lease is not None and time.monotonic()<deadline:time.sleep(.01)
+        self.assertIsNone(self.b.call_lease);self.assertFalse(self.b.dial_started)
+
+    def test_call_answer_error_retains_uncertain_owned_state(self):
+        os.write(self.master,b'\r\nRING\r\n')
+        self.assertIn(b'RING',self.read(self.app,b'RING'))
+        self.request(203,'call.incoming')
+        event=json.loads(self.client.recv(4096))['result']
+        self.request(204,'call.answer',event_id=event['event_id'])
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 1,1,4,0,0\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'ATA\r')
+        os.write(self.master,b'\r\nERROR\r\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'incoming answer outcome uncertain')
+        self.assertTrue(self.b.dial_started);self.assertTrue(self.b.call_identity_uncertain)
+        self.assertEqual(self.b.call_direction,1);self.assertIsNotNone(self.b.failed)
+        self.assertEqual(self.read(self.master,b'AT+CHUP',.1),b'')
+
+    def test_call_answer_refuses_stale_event_and_non_ringing_clcc(self):
+        self.request(195,'call.answer',event_id='0'*32)
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'incoming call unavailable')
+        os.write(self.master,b'\r\nRING\r\n')
+        self.assertIn(b'RING',self.read(self.app,b'RING'))
+        self.request(196,'call.incoming')
+        event=json.loads(self.client.recv(4096))['result']
+        self.request(197,'call.answer',event_id=event['event_id'])
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 1,1,0,0,0,"123456789",145\r\nOK\r\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'incoming call not confirmed')
+        self.assertEqual(self.read(self.master,b'ATA',.1),b'')
+        self.assertFalse(self.b.dial_started)
+
     def test_call_lease_round_trip_closes_confirmed(self):
         self.request(200,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
         os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')

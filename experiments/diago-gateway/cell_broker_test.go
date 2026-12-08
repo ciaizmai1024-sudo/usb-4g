@@ -24,6 +24,42 @@ func TestParseCLCCStrict(t *testing.T) {
 		t.Fatal("duplicate")
 	}
 }
+func TestBrokerCellAnswersOnlyAgainstTheEventGeneration(t *testing.T) {
+	const eventID = "0123456789abcdef0123456789abcdef"
+	const lease = "0123456789abcdef01234567"
+	requestCh := make(chan brokerRequest, 1)
+	path := fakeBroker(t, func(r brokerRequest) string {
+		requestCh <- r
+		return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":["+CLCC: 2,1,0,0,0"],"lease":%q,"generation":"g1"}}`, r.ID, lease)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	event := IncomingCall{EventID: eventID, State: "ringing", Caller: "+12025550123", Generation: "g1"}
+	if err := cell.AnswerIncoming(context.Background(), event); err != nil {
+		t.Fatal(err)
+	}
+	request := <-requestCh
+	if request.Method != "call.answer" || request.EventID != eventID {
+		t.Fatalf("answer not tied to broker event: %#v", request)
+	}
+	if cell.lease != lease || cell.generation != "g1" || cell.answering {
+		t.Fatalf("answer lease not owned: lease=%q generation=%q answering=%v", cell.lease, cell.generation, cell.answering)
+	}
+}
+
+func TestBrokerCellAnswerUncertaintyLocksLine(t *testing.T) {
+	path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"error":"ambiguous"}`, r.ID) })
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	event := IncomingCall{EventID: "0123456789abcdef0123456789abcdef", State: "ringing", Generation: "g1"}
+	if err := cell.AnswerIncoming(context.Background(), event); !errors.Is(err, ErrBrokerOutcomeUncertain) {
+		t.Fatalf("uncertain ATA result accepted: %v", err)
+	}
+	if err := cell.locked(); !errors.Is(err, ErrBrokerOutcomeUncertain) {
+		t.Fatalf("uncertain answer did not lock line: %v", err)
+	}
+}
+
 func TestBrokerCellRejectsMissingOrConflictingCallList(t *testing.T) {
 	for _, result := range []string{`{"final":"OK"}`, `{"final":"OK","calls":null}`, `{"final":"OK","calls":[],"connected":true}`, `{"final":"OK","calls":[],"generation":""}`} {
 		t.Run(result, func(t *testing.T) {

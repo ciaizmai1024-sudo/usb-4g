@@ -14,9 +14,9 @@
 
 | 组件 | 已有功能/证据 | 不应误称/主要缺口 |
 |---|---|---|
-| `experiments/diago-gateway` | 主 Go SIP 实验；固定 Diago v0.42.2；echo/mock/real 命令、Digest、呼出协调、Broker client、PCMU 音频桥、PTY/SIP/RTP 回环。2026-12-08 新增 LAN-only 内存 Registrar（多账号/多 Contact/expiry/CSeq）；真实呼出证据代码版本仍为 `2bf0e60`。 | 不是生产网关；新 Registrar 没有持久化/NAT 路由；没有真实呼入路由；real-mode 私有音频恢复/持续双工未验收；当前 real broker 服务端仍为 Python。Registrar 回归见 `docs/diago/39-lan-sip-registrar-2026-12-08.md`。 |
+| `experiments/diago-gateway` | 主 Go SIP 实验；固定 Diago v0.42.2；echo/mock/real 命令、Digest、呼出协调、Broker client、PCMU 音频桥、PTY/SIP/RTP 回环。2026-12-08 有 LAN-only 内存 Registrar 与 broker-owned incoming `ATA`/CLCC lease；真实呼出证据代码版本仍为 `2bf0e60`。 | 不是生产网关；Registrar 没有持久化/NAT 路由；incoming event 尚未接入 SIP Contact 邀请/媒体桥；real-mode 私有音频恢复/持续双工未验收；real broker 服务端仍为 Python。详见 `docs/diago/39` 和 `docs/diago/41`。 |
 | `experiments/sip-gateway` | 独立旧 sipgo v1.7.5 模块；老 echo/PCMU、鉴权与状态/桥模拟测试；8 个 Python scheduler 测试和 Go 套件保留回归。 | README 明确为模拟回声，不连接真实 modem；不能与 Diago 主线同时作为正式 SIP 服务。Go 版本要求 1.27.4；现 CI 未测试此目录（本轮补入 CI）。 |
-| `experiments/diago-gateway/atbroker.py` | PTY 测试和显式 `--real-device` 硬件模式；设备字符检查、flock、generation、呼叫 lease；Go client 可读取只读 `call.incoming` URC 快照。 | 不是统一的生产 SMS Broker；来电仍无 `call.answer`/incoming lease，SMS/CMGS 多行同步边界仍 fail-closed；并发 SMS、USB 重连及跨进程恢复不完整。不能替代 SMSATBOX。 |
+| `experiments/diago-gateway/atbroker.py` | PTY 测试和显式 `--real-device` 硬件模式；设备字符检查、flock、generation、呼叫 lease；Go client 可读取快照并请求 event-bound `call.answer`，broker 前后核验 CLCC。 | 不是统一的生产 SMS Broker；answer lease 尚未接入 SIP 路由；SMS/CMGS 多行同步边界仍 fail-closed；并发 SMS、USB 重连及跨进程恢复不完整。不能替代 SMSATBOX。 |
 | `usb4g/` Python 包 | AT、短信文本/PDU、GSM 7-bit/UCS-2、UDH 长短信、状态报告与 CLI；63 个离线测试。 | 当前实际短信 API 仍是 Python；在 Go 黄金向量和等价测试通过前不能替换或删掉。 |
 | `deploy/smsatbox-serial-bridge.py` | SMSATBOX 单 owner 桥、阻止 `AT+CMGD` 的保护，原部署/参考实现。 | 不等同于 Go broker，不能让多个进程绕过唯一串口 owner。 |
 | `internal/smspubvoice`（Diago 模块内） | 固定上游、附 AGPL-3.0 和来源，私有 ML307A 诊断接口适配，fake tests 通过；此次真实通话打开硬件路径。 | 诊断握手及采样配置会写运行时 RAM，不是稳定 USB Audio ABI；真实双工、声道语义、断连恢复和各发行版未完成验证。 |
@@ -53,7 +53,7 @@ Ubuntu 一次真实窗口完整记录见 `docs/diago/38-ubuntu-real-call-2026-12
 1. Go 运行时还分散在两个 module；没有仓库根级统一模块/依赖治理。
 2. 业务职责依赖 sysfs/serial/syscall 的边界未清楚分层；tty scanner 仅枚举，不监控热插拔。
 3. 一个串口存在两个所有权管理方式：SMSATBOX 独占桥与实验 Python real broker；没有 ModemManager D-Bus/占用检测的统一策略。不得强制争用；“ModemManager 常停”不是方案。
-4. 仅呼出尝试真实硬件；新 Registrar 为已认证的内存原型，重启丢失且 Contact/NAT 路由未接通；broker 有只读呼入事件快照，但真实呼入仍缺 answer lease、ATA 和 SIP 路由。
+4. 仅呼出尝试真实硬件；新 Registrar 为已认证的内存原型，重启丢失且 Contact/NAT 路由未接通；broker 的 incoming answer/lease 仅经 PTY 仿真，尚无 SIP Contact 路由或硬件呼入证据。
 5. 通话截止导致媒体 context timeout；尽管线路 CLCC 最终空闲，SIP BYE、呼叫预算和 cleanup 语义需要拆分。无失败恢复和状态持久化。
 6. RTP 数量不是音频质量：缺远端听感/电平、capture channel mapping、时延/丢包/jitter 长稳证据。
 7. SMS 没有 Go 生产实现；CMGS final 不确定仍不能安全穿插通话。
@@ -77,7 +77,7 @@ Ubuntu 一次真实窗口完整记录见 `docs/diago/38-ubuntu-real-call-2026-12
 2. 配置：P1.2 已把 Diago gateway 的 strict JSON/schema/权限/策略校验移入 `internal/config`，原 CLI 经薄适配保持字段/行为兼容；另修复二个合法 JSON 文档可尾随拼接而被接受的问题并加回归。尚未迁到仓库根模块或复用到 SMS/旧 SIP。
 3. 日志/错误：后续统一 slog、脱敏和稳定错误类别；号码、凭据、设备序列号及原始短信不得进入普通日志。
 4. 生命周期：统一 context cancel、串口/USB/audio close 顺序、broker owner、shutdown deadline；以 fake/PTy 验证。
-5. 每一步提交后运行全 Python 参考回归、两套 Go 测试、vet/race/cross；P1 生命周期/错误边界仍在进行，Registrar 与只读来电快照已落地，入呼主线仍待 answer lease/ATA 与 SIP 路由。
+5. 每一步提交后运行全 Python 参考回归、两套 Go 测试、vet/race/cross；P1 生命周期/错误边界仍在进行，Registrar、只读事件及 PTY answer lease 已落地，入呼主线仍待拒接策略与 SIP Contact/媒体路由。
 
 P1.1 验证：根目录 `make verify-go vet-go test-go build-go` 与 `make test-workspace-go` 全通过；Go 1.24 在 `GOWORK=off` 下 Diago 全套测试通过。
 

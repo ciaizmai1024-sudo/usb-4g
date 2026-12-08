@@ -34,12 +34,14 @@ to a WAN.
   sends no AT. `scripts/real_call_window.sh check` runs the read-only window
   prechecks and writes a verified backup; `apply` is the only mode that stops
   SMS services, and it always restores them.
-- Softphones that insist on logging in are answered: `REGISTER` gets `200 OK`
-  for the configured `sip.user` only, with `Expires` clamped to 0-120, and
-  `OPTIONS` keepalives get `200 OK` with `Allow`. Registration is LAN-gated but
-  **not** digest-authenticated, and there is no registrar state yet (inbound
-  calls are not routed). Dialling still requires digest. See
-  `../../docs/diago/36-registration-and-keepalive.md`.
+- SIP registration now uses Digest authentication and an in-memory Registrar
+  supporting configured accounts, multiple Contacts, expiry, and CSeq checks.
+  This is a prototype: bindings are lost on restart and NAT routing is not
+  implemented. The Python broker can answer a PTY-simulated incoming call with
+  an event-bound `ATA`/CLCC lease, but `cmd/gateway` does not yet route that
+  event to a Registrar Contact. No hardware incoming call was tested. See
+  `../../docs/diago/39-lan-sip-registrar-2026-12-08.md` and
+  `../../docs/diago/41-broker-incoming-answer-lease-2026-12-08.md`.
 
 ```sh
 # offline checks on this host (Pi 3B: expect several minutes)

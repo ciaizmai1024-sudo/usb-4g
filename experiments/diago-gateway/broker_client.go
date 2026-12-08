@@ -71,6 +71,12 @@ type IncomingCall struct {
 	Generation string
 }
 
+// CallLease identifies a broker-owned cellular call and its device generation.
+type CallLease struct {
+	Token      string
+	Generation string
+}
+
 func stringPointer(v *string) string {
 	if v == nil {
 		return ""
@@ -106,7 +112,34 @@ func (b *BrokerClient) IncomingCall(ctx context.Context) (IncomingCall, error) {
 	return event, nil
 }
 
-var incomingEventIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+var (
+	incomingEventIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	callLeasePattern       = regexp.MustCompile(`^[0-9a-f]{24}$`)
+)
+
+// AnswerIncoming answers exactly the still-ringing event snapshot and returns
+// its broker lease. The result is uncertain on transport or schema failure;
+// never blindly retry ATA after such an error.
+func (b *BrokerClient) AnswerIncoming(ctx context.Context, eventID string) (CallLease, error) {
+	if !incomingEventIDPattern.MatchString(eventID) {
+		return CallLease{}, errors.New("invalid incoming event ID")
+	}
+	res, err := b.requestWithEvent(ctx, "call.answer", "", "", "", eventID)
+	if err != nil {
+		return CallLease{}, err
+	}
+	if res.Final != "OK" || res.Calls == nil || len(res.Calls) != 1 || !callLeasePattern.MatchString(res.Lease) ||
+		res.Generation == "" || res.LeaseReleased || res.DialPending || res.IncomingEnded || res.Lines != nil ||
+		res.Connected != nil || res.Ambiguous != nil || res.LeasePresent != nil || res.EventID != nil ||
+		res.EventState != nil || res.Caller != nil {
+		return CallLease{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("incoming answer result unexpected"))
+	}
+	calls, err := parseCalls(res.Calls)
+	if err != nil || len(calls) != 1 || calls[0].dir != 1 || calls[0].state != 0 || calls[0].mode != 0 || calls[0].multiparty != 0 {
+		return CallLease{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("incoming call not confirmed active"))
+	}
+	return CallLease{Token: res.Lease, Generation: res.Generation}, nil
+}
 
 func (b *BrokerClient) Status(ctx context.Context) (BrokerStatus, error) {
 	res, err := b.request(ctx, "modem.status", "")
@@ -126,6 +159,7 @@ type brokerRequest struct {
 	Number  string `json:"number,omitempty"`
 	Command string `json:"command,omitempty"`
 	Lease   string `json:"lease,omitempty"`
+	EventID string `json:"event_id,omitempty"`
 }
 type brokerResult struct {
 	Final           string   `json:"final"`
@@ -135,6 +169,7 @@ type brokerResult struct {
 	Generation      string   `json:"generation"`
 	LeaseReleased   bool     `json:"lease_released"`
 	DialPending     bool     `json:"dial_pending"`
+	IncomingEnded   bool     `json:"incoming_ended,omitempty"`
 	UncertainReason *string  `json:"uncertain_reason,omitempty"`
 	Connected       *bool    `json:"connected,omitempty"`
 	Ambiguous       *bool    `json:"ambiguous,omitempty"`
@@ -211,6 +246,10 @@ func (b *BrokerClient) Query(ctx context.Context, command string) ([]string, err
 	return res.Lines, nil
 }
 func (b *BrokerClient) requestWith(ctx context.Context, method, number, command, lease string) (brokerResult, error) {
+	return b.requestWithEvent(ctx, method, number, command, lease, "")
+}
+
+func (b *BrokerClient) requestWithEvent(ctx context.Context, method, number, command, lease, eventID string) (brokerResult, error) {
 	var empty brokerResult
 	uncertain := func(err error) (brokerResult, error) { return empty, errors.Join(ErrBrokerOutcomeUncertain, err) }
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
@@ -231,7 +270,7 @@ func (b *BrokerClient) requestWith(ctx context.Context, method, number, command,
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	id := b.next.Add(1)
-	data, err := json.Marshal(brokerRequest{ID: id, Method: method, Number: number, Command: command, Lease: lease})
+	data, err := json.Marshal(brokerRequest{ID: id, Method: method, Number: number, Command: command, Lease: lease, EventID: eventID})
 	if err != nil {
 		return empty, err
 	}

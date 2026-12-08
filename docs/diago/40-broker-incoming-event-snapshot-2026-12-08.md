@@ -11,8 +11,8 @@ The Python AT broker now exposes read-only `call.incoming` over its same-UID Uni
 
 ## Evidence and limits
 
-Tests are simulation/PTY only. No physical modem, answering, dialing, SMS, or real-call operation was performed.
+The read-only snapshot increment was PTY-only. A later increment added a broker-owned `call.answer` transaction (see `docs/diago/41-broker-incoming-answer-lease-2026-12-08.md`), also tested only with PTYs. No physical modem, incoming answer, SMS, or real-call operation was performed.
 
-This does **not** answer the call or route it to SIP. `call.answer` is still disabled; there is no incoming-call lease, `ATA`/CLCC confirmation, timeout/reject flow, SIP INVITE to a registered Contact, or incoming media bridge. A gateway process does not yet poll or act on this snapshot. See `docs/diago/39-lan-sip-registrar-2026-12-08.md` for Registrar boundaries.
+The Go gateway still does **not** poll/act on incoming events or route them to SIP. There is no reject API, SIP INVITE to a registered Contact, or incoming media bridge. See `docs/diago/39-lan-sip-registrar-2026-12-08.md` for Registrar boundaries.
 
-Next increment: design and test broker-owned answer/reject ownership and CLCC identity transitions, then connect that controller to SIP Contact routing. Do not run this against a live modem for validation without explicit authorization.
+Next increment: add a bounded reject/timeout policy and connect broker incoming events to authenticated Registrar Contact routing and media handling. Do not run this against a live modem for validation without explicit authorization.

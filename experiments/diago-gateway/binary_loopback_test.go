@@ -226,6 +226,8 @@ while True:
 		packet[i] = 0xff
 	}
 	sent := 0
+	// 250 paced frames is five seconds of audio. The gateway must keep up with a
+	// real softphone's rate, not merely receive a handful of packets.
 	recvRead := make(chan int, 1)
 	go func() {
 		buf := make([]byte, media.RTPBufSize)
@@ -238,7 +240,7 @@ while True:
 		}
 		recvRead <- count
 	}()
-	for sent < 20 {
+	for sent < 250 {
 		if _, e = writer.Write(packet); e != nil {
 			t.Fatalf("rtp write: %v", e)
 		}
@@ -263,7 +265,7 @@ while True:
 		res, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/status", statusPort))
 		if err == nil {
 			if err = json.NewDecoder(res.Body).Decode(&status); err == nil {
-				if in, _ := status["rtp_in"].(float64); in >= 10 {
+				if in, _ := status["rtp_in"].(float64); in >= 200 {
 					callDone = true
 				}
 			}
@@ -274,7 +276,7 @@ while True:
 		}
 	}
 	if !callDone {
-		t.Fatalf("rtp_in counter never reached 10: %v log=%s", status, gatewayLog.String())
+		t.Fatalf("uplink did not sustain the softphone rate: %v log=%s", status, gatewayLog.String())
 	}
 	if out, _ := status["rtp_out"].(float64); out < 3 {
 		t.Fatalf("rtp_out=%v", out)

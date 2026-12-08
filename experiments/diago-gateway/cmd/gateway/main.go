@@ -231,6 +231,7 @@ type gatewayRuntime struct {
 	packetsOut    atomic.Uint64
 	lastErr       atomic.Value
 	lastErrDetail atomic.Value
+	mediaStats    atomic.Value
 	lastCall      atomic.Value
 	wg            sync.WaitGroup
 	closed        atomic.Bool
@@ -400,12 +401,35 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 				_ = med.Close()
 				return fmt.Errorf("codec negotiation: %w", err)
 			}
+			r.mediaStats.Store(adapted)
 			modem, err := r.openModemAudio(run)
 			if err != nil {
 				_ = med.Close()
 				return fmt.Errorf("modem audio: %w", err)
 			}
-			bridge, err := gateway.NewAudioBridge(adapted, modem, r.cfg.Audio.CaptureChannel, med.Close)
+			var bridge *gateway.AudioBridge
+			// Session level RTP counters compared against the bridge's own counters
+			// separate "the phone stopped sending" from "we stopped reading".
+			progressStop := make(chan struct{})
+			defer close(progressStop)
+			go func() {
+				tick := time.NewTicker(5 * time.Second)
+				defer tick.Stop()
+				for {
+					select {
+					case <-tick.C:
+						rx, tx := adapted.RTPStats()
+						s := bridge.Stats()
+						r.log.Info("call media progress", "rtp_rx", rx, "rtp_tx", tx,
+							"bridge_in", s.PacketsIn, "bridge_out", s.PacketsOut)
+					case <-progressStop:
+						return
+					case <-run.Done():
+						return
+					}
+				}
+			}()
+			bridge, err = gateway.NewAudioBridge(adapted, modem, r.cfg.Audio.CaptureChannel, med.Close)
 			if err != nil {
 				_ = med.Close()
 				_ = modem.Close()
@@ -530,6 +554,10 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 	lastCall, _ := r.lastCall.Load().(map[string]any)
 	lastErr, _ := r.lastErr.Load().(string)
 	lastDetail, _ := r.lastErrDetail.Load().(string)
+	var rx, tx uint64
+	if adapted, ok := r.mediaStats.Load().(*gateway.NegotiatedPCMU); ok {
+		rx, tx = adapted.RTPStats()
+	}
 	body := map[string]any{
 		"mode":              r.cfg.Mode,
 		"uptime_s":          int(time.Since(r.started).Seconds()),
@@ -538,6 +566,8 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 		"registrations":     r.regCount.Load(),
 		"rtp_in":            r.packetsIn.Load(),
 		"rtp_out":           r.packetsOut.Load(),
+		"rtp_rx":            rx,
+		"rtp_tx":            tx,
 		"last_error":        lastErr,
 		"last_error_detail": lastDetail,
 		"last_call":         lastCall,

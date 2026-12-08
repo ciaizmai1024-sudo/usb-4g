@@ -4,9 +4,10 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"github.com/emiago/diago"
+	diago "github.com/emiago/diago"
 	"github.com/emiago/diago/audio"
 	"github.com/emiago/diago/media"
 )
@@ -17,21 +18,37 @@ import (
 type NegotiatedPCMU struct {
 	Reader io.Reader
 	Writer io.Writer
+	// rx and tx count packets at the RTP session layer, before/after the audio
+	// reader's jitter buffer. Comparing them with the bridge's own counters shows
+	// whether a direction starves on the network or inside this process.
+	rx, tx atomic.Uint64
+}
+
+// RTPStats reports session level packet counts.
+func (n *NegotiatedPCMU) RTPStats() (rx, tx uint64) {
+	if n == nil {
+		return 0, 0
+	}
+	return n.rx.Load(), n.tx.Load()
 }
 
 func NewNegotiatedPCMU(m *diago.DialogMedia) (*NegotiatedPCMU, error) {
 	if m == nil {
 		return nil, errors.New("nil DialogMedia")
 	}
+	out := &NegotiatedPCMU{}
 	var rp, wp diago.MediaProps
 	// Explicit bounded jitter: do not rely on upstream defaults (which vary
 	// across versions). Loss is currently handled by the modem stream's
 	// timed silence when no input frame is queued.
-	r, err := m.AudioReader(diago.WithAudioReaderJitterBuffer(media.RTPJitterBufferOptions{DelayPackets: 3, MaxPackets: 10}), diago.WithAudioReaderMediaProps(&rp))
+	r, err := m.AudioReader(diago.WithAudioReaderJitterBuffer(media.RTPJitterBufferOptions{DelayPackets: 3, MaxPackets: 10}),
+		diago.WithAudioReaderMediaProps(&rp),
+		diago.WithAudioReaderRTPStats(func(s media.RTPReadStats) { out.rx.Store(s.PacketsCount) }))
 	if err != nil {
 		return nil, err
 	}
-	w, err := m.AudioWriter(diago.WithAudioWriterMediaProps(&wp))
+	w, err := m.AudioWriter(diago.WithAudioWriterMediaProps(&wp),
+		diago.WithAudioWriterRTPStats(func(s media.RTPWriteStats) { out.tx.Store(s.PacketsCount) }))
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +58,8 @@ func NewNegotiatedPCMU(m *diago.DialogMedia) (*NegotiatedPCMU, error) {
 	if r == nil || w == nil {
 		return nil, errors.New("media stream unavailable")
 	}
-	return &NegotiatedPCMU{Reader: r, Writer: w}, nil
+	out.Reader, out.Writer = r, w
+	return out, nil
 }
 func supportedPCMU(c media.Codec) bool {
 	return strings.EqualFold(c.Name, "pcmu") && c.SampleRate == 8000 && c.NumChannels == 1 && c.SampleDur == 20*time.Millisecond && c.PayloadType == 0 && c.PayloadTypeRecv() == 0

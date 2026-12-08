@@ -22,4 +22,5 @@ The broker now treats `NO CARRIER` as a remote-end hint only when an outgoing le
 - Added PTY broker coverage for the owned outgoing `NO CARRIER` → empty CLCC → lease release sequence.
 - Added Go coverage that accepts only lease-bound, generation-checked empty CLCC as a confirmed outgoing remote end; ambiguous empty status locks the controller.
 - Go and Python unit tests pass.
-- This is simulation/PTY evidence. Hardware behavior after this fix is unverified; no call was placed during this change.
+- This is simulation/PTY evidence. Hardware call behavior after this fix is unverified; no call was placed during this change.
+- The updated broker and gateway were installed at 00:56 CST. `usb4g-gateway.service` is active, firmware verification matched, and SIP is listening on `172.22.22.131:5060/UDP`; startup made no call. `Restart=no` remains in place to avoid an unbounded restart storm.

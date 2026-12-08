@@ -37,6 +37,6 @@
 
 Ubuntu 局域网 real-modem 网关完成过真实 SIP→ATD 呼叫；既有听感确认仅覆盖 modem→SIP 方向。2026-12-09 的能量遥测显示一段呼叫两向均有非静音样本，但无录音、不能证明双向语音可懂；另一段下行采集几乎静音。该次 `NO CARRIER` 触发 broker 退出的问题已在代码/PTy 中修复，硬件复测尚未进行。同日已把号码与时长限制改为显式策略（开放目的 + 网关不限时，
 broker 保留 3600 秒看门狗），该策略目前只有 Go/PTY/Python 模拟证据，真机长通话待实测。
-此前一次 18811939349 受控呼出未获 SIP 应答与任何 RTP,不计入通话证据。ModemManager 保持
+上述修复后的 broker/gateway 已部署；systemd 服务当前 active，SIP 仅监听 `172.22.22.131:5060/UDP`，`Restart=no` 仍保留以避免重启风暴。此次启动完成固件校验，未发起呼叫。此前一次 18811939349 无应答尝试与本次媒体会话分开记录。ModemManager 保持
 inactive/enabled；SMSATBOX 服务未运行,短信与通话并发未测。完整运行证据见
 `docs/diago/38-ubuntu-real-call-2026-12-08.md` 与 `docs/diago/44-open-destinations-unlimited-call-2026-12-08.md`。

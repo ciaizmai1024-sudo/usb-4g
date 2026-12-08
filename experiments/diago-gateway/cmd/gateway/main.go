@@ -219,6 +219,7 @@ type gatewayRuntime struct {
 	line       sync.Mutex
 	accepted   atomic.Uint64
 	denied     atomic.Uint64
+	regCount   atomic.Uint64
 	packetsIn  atomic.Uint64
 	packetsOut atomic.Uint64
 	lastErr    atomic.Value
@@ -229,6 +230,39 @@ type gatewayRuntime struct {
 
 // middleware enforces the LAN boundary on every request and digest auth on
 // INVITE. Diago answers unsupported methods; middleware must not consume ACK.
+// registerMaxExpires bounds a softphone registration. There is no registrar
+// state yet (inbound calls are not routed), but Linphone refuses to place calls
+// while its account looks failed, so answer honestly with a bounded lifetime.
+const registerMaxExpires = 120
+
+// registerResponse answers REGISTER. Registration is a LAN convenience and is
+// not digest-authenticated; dialling (INVITE) still is.
+func (r *gatewayRuntime) registerResponse(req *sip.Request) (*sip.Response, int) {
+	from := req.From()
+	if from == nil || from.Address.User != r.cfg.SIP.User {
+		r.denied.Add(1)
+		return sip.NewResponseFromRequest(req, 403, "Forbidden User", nil), 0
+	}
+	expires := registerMaxExpires
+	if hs := req.GetHeaders("Expires"); len(hs) > 0 {
+		if v, err := strconv.Atoi(hs[0].Value()); err == nil {
+			expires = v
+		}
+	}
+	if expires < 0 {
+		expires = 0
+	}
+	if expires > registerMaxExpires {
+		expires = registerMaxExpires
+	}
+	res := sip.NewResponseFromRequest(req, 200, "OK", nil)
+	if hs := req.GetHeaders("Contact"); len(hs) > 0 {
+		res.AppendHeader(sip.NewHeader("Contact", hs[0].Value()))
+	}
+	res.AppendHeader(sip.NewHeader("Expires", strconv.Itoa(expires)))
+	return res, expires
+}
+
 func (r *gatewayRuntime) middleware(next sipgo.RequestHandler) sipgo.RequestHandler {
 	return func(req *sip.Request, tx sip.ServerTransaction) {
 		host, _, err := net.SplitHostPort(req.Source())
@@ -242,6 +276,23 @@ func (r *gatewayRuntime) middleware(next sipgo.RequestHandler) sipgo.RequestHand
 			r.denied.Add(1)
 			r.log.Info("refused request: source outside LAN")
 			_ = tx.Respond(sip.NewResponseFromRequest(req, 403, "Forbidden Source", nil))
+			return
+		}
+		switch req.Method {
+		case sip.REGISTER:
+			res, expires := r.registerResponse(req)
+			if res.StatusCode == 200 {
+				r.regCount.Add(1)
+				r.log.Info("registration accepted", "expires_s", expires)
+			}
+			_ = tx.Respond(res)
+			return
+		case sip.OPTIONS:
+			// Keepalive probes must be answered or the softphone marks the
+			// account down and refuses to dial.
+			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
+			res.AppendHeader(sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, REGISTER, OPTIONS"))
+			_ = tx.Respond(res)
 			return
 		}
 		if req.Method == sip.INVITE && !r.auth.Verify(req, ip) {
@@ -439,18 +490,19 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 	lastCall, _ := r.lastCall.Load().(map[string]any)
 	lastErr, _ := r.lastErr.Load().(string)
 	body := map[string]any{
-		"mode":         r.cfg.Mode,
-		"uptime_s":     int(time.Since(r.started).Seconds()),
-		"accepted":     r.accepted.Load(),
-		"denied":       r.denied.Load(),
-		"rtp_in":       r.packetsIn.Load(),
-		"rtp_out":      r.packetsOut.Load(),
-		"last_error":   lastErr,
-		"last_call":    lastCall,
-		"rss_kb":       rss,
-		"cpu_ms":       cpu,
-		"dial_allowed": r.dialAllowed(),
-		"goroutines":   goruntime.NumGoroutine(),
+		"mode":          r.cfg.Mode,
+		"uptime_s":      int(time.Since(r.started).Seconds()),
+		"accepted":      r.accepted.Load(),
+		"denied":        r.denied.Load(),
+		"registrations": r.regCount.Load(),
+		"rtp_in":        r.packetsIn.Load(),
+		"rtp_out":       r.packetsOut.Load(),
+		"last_error":    lastErr,
+		"last_call":     lastCall,
+		"rss_kb":        rss,
+		"cpu_ms":        cpu,
+		"dial_allowed":  r.dialAllowed(),
+		"goroutines":    goruntime.NumGoroutine(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := jsonEncode(w, body); err != nil {

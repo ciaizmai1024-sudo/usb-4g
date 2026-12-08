@@ -5,7 +5,10 @@ This isolated Go module is pinned to **Diago v0.42.2** (checksums in `go.sum`).
 `mock-modem`, `real-modem`); `cmd/brokercheck` is a read-only broker status
 probe. Loopback tests join real Diago
 SIP/RTP, the digest boundary, the coordinator, the AT broker and an audio
-bridge. **No real cellular call has been placed through this code yet.** It
+bridge. **One bounded real `10010` call has been dialled through this code
+(2026-12-08 window): the line was verified idle afterwards, but the cellular
+to SIP direction carried media while the SIP to cellular direction starved, so
+real-time full duplex is still unproven.** It
 does not replace `../sip-gateway`; do not install it as a service or expose it
 to a WAN.
 
@@ -31,6 +34,12 @@ to a WAN.
   sends no AT. `scripts/real_call_window.sh check` runs the read-only window
   prechecks and writes a verified backup; `apply` is the only mode that stops
   SMS services, and it always restores them.
+- Softphones that insist on logging in are answered: `REGISTER` gets `200 OK`
+  for the configured `sip.user` only, with `Expires` clamped to 0-120, and
+  `OPTIONS` keepalives get `200 OK` with `Allow`. Registration is LAN-gated but
+  **not** digest-authenticated, and there is no registrar state yet (inbound
+  calls are not routed). Dialling still requires digest. See
+  `../../docs/diago/36-registration-and-keepalive.md`.
 
 ```sh
 # offline checks on this host (Pi 3B: expect several minutes)

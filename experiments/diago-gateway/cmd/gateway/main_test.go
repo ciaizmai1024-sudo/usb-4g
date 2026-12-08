@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/emiago/sipgo/sip"
 
 	gateway "example.com/usb4g/diago-gateway"
 )
@@ -420,5 +424,92 @@ func TestShippedExampleConfigMatchesLoader(t *testing.T) {
 	}
 	if cfg.Audio.CaptureChannel != 0 || cfg.Audio.ATDevice == "" || cfg.ExpectedFirmware == "" {
 		t.Fatalf("example config lacks real-mode fields: %+v", cfg)
+	}
+}
+
+type recordingTx struct {
+	res []*sip.Response
+}
+
+func (t *recordingTx) Respond(r *sip.Response) error      { t.res = append(t.res, r); return nil }
+func (t *recordingTx) Terminate()                         {}
+func (t *recordingTx) OnTerminate(sip.FnTxTerminate) bool { return false }
+func (t *recordingTx) OnCancel(sip.FnTxCancel) bool       { return false }
+func (t *recordingTx) Err() error                         { return nil }
+func (t *recordingTx) Acks() <-chan *sip.Request          { return nil }
+func (t *recordingTx) Done() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+func TestRegistrationKeepaliveAndDigestBoundaries(t *testing.T) {
+	auth, err := gateway.NewAuthenticator("iphone", "zzz888ZZZ", "usb4g-lan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, lan, err := net.ParseCIDR("172.20.10.0/28")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &gatewayRuntime{cfg: &Config{SIP: SIPConfig{User: "iphone", Realm: "usb4g-lan"}},
+		auth: auth, networks: []*net.IPNet{lan}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	handler := r.middleware(func(*sip.Request, sip.ServerTransaction) {})
+
+	makeReq := func(method sip.RequestMethod, user, src string) *sip.Request {
+		q := sip.NewRequest(method, sip.Uri{User: user, Host: "172.20.10.2"})
+		q.SetSource(src)
+		return q
+	}
+
+	reg := makeReq(sip.REGISTER, "iphone", "172.20.10.5:5060")
+	reg.AppendHeader(sip.NewHeader("From", "<sip:iphone@172.20.10.2>;tag=1"))
+	reg.AppendHeader(sip.NewHeader("To", "<sip:iphone@172.20.10.2>"))
+	reg.AppendHeader(sip.NewHeader("Contact", "<sip:iphone@172.20.10.5:5060>"))
+	reg.AppendHeader(sip.NewHeader("Expires", "600"))
+	tx := &recordingTx{}
+	handler(reg, tx)
+	if len(tx.res) != 1 || tx.res[0].StatusCode != 200 {
+		t.Fatalf("register not accepted: %+v", tx.res)
+	}
+	if got := tx.res[0].GetHeaders("Expires")[0].Value(); got != "120" {
+		t.Fatalf("requested lifetime not clamped: %s", got)
+	}
+	if len(tx.res[0].GetHeaders("Contact")) != 1 {
+		t.Fatal("contact not echoed")
+	}
+	if r.regCount.Load() != 1 {
+		t.Fatalf("registration not counted: %d", r.regCount.Load())
+	}
+
+	bad := makeReq(sip.REGISTER, "stranger", "172.20.10.5:5060")
+	bad.AppendHeader(sip.NewHeader("From", "<sip:stranger@172.20.10.2>;tag=2"))
+	badTX := &recordingTx{}
+	handler(bad, badTX)
+	if len(badTX.res) != 1 || badTX.res[0].StatusCode != 403 {
+		t.Fatalf("foreign account accepted: %+v", badTX.res)
+	}
+
+	offsite := makeReq(sip.REGISTER, "iphone", "10.77.0.9:5060")
+	offsite.AppendHeader(sip.NewHeader("From", "<sip:iphone@172.20.10.2>;tag=3"))
+	offTx := &recordingTx{}
+	handler(offsite, offTx)
+	if len(offTx.res) != 1 || offTx.res[0].StatusCode != 403 {
+		t.Fatalf("registration outside the LAN accepted: %+v", offTx.res)
+	}
+
+	opt := makeReq(sip.OPTIONS, "iphone", "172.20.10.5:5060")
+	optTX := &recordingTx{}
+	handler(opt, optTX)
+	if len(optTX.res) != 1 || optTX.res[0].StatusCode != 200 || len(optTX.res[0].GetHeaders("Allow")) != 1 {
+		t.Fatalf("keepalive not answered: %+v", optTX.res)
+	}
+
+	// Registration and keepalives are answered, but dialling still requires digest.
+	inv := makeReq(sip.INVITE, "10010", "172.20.10.5:5060")
+	invTX := &recordingTx{}
+	handler(inv, invTX)
+	if len(invTX.res) != 1 || invTX.res[0].StatusCode != 401 || len(invTX.res[0].GetHeaders("WWW-Authenticate")) == 0 {
+		t.Fatalf("INVITE skipped the digest gate: %+v", invTX.res)
 	}
 }

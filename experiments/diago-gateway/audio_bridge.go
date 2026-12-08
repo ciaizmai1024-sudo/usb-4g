@@ -24,11 +24,54 @@ type AudioBridge struct {
 	closeMedia            func() error
 	up, down              *decimator
 	packetsIn, packetsOut atomic.Uint64
-	once                  sync.Once
-	errMu                 sync.Mutex
-	result                error
+	// Energy telemetry, not audio storage: the highest absolute sample seen in
+	// each direction plus how many frames carried anything above a low voice
+	// floor. It separates "no packets" from "packets that are digital silence"
+	// without recording or logging speech.
+	downPeak, upPeak       atomic.Int64
+	downFrames, downSilent atomic.Uint64
+	upFrames, upSilent     atomic.Uint64
+	once                   sync.Once
+	errMu                  sync.Mutex
+	result                 error
 }
-type BridgeStats struct{ PacketsIn, PacketsOut uint64 }
+
+// silenceFrameFloor is deliberately low: it only distinguishes a bit-exact
+// quiet stream from anything that resembles speech or tone.
+const silenceFrameFloor = 120
+
+type BridgeStats struct {
+	PacketsIn, PacketsOut uint64
+	DownPeak              int64
+	DownFrames            uint64
+	DownSilentFrames      uint64
+	UpPeak                int64
+	UpFrames              uint64
+	UpSilentFrames        uint64
+}
+
+func observePeak(peak *atomic.Int64, frames, silent *atomic.Uint64, samples []int16) {
+	var max int64
+	for _, s := range samples {
+		v := int64(s)
+		if v < 0 {
+			v = -v
+		}
+		if v > max {
+			max = v
+		}
+	}
+	frames.Add(1)
+	if max < silenceFrameFloor {
+		silent.Add(1)
+	}
+	for {
+		old := peak.Load()
+		if max <= old || peak.CompareAndSwap(old, max) {
+			return
+		}
+	}
+}
 
 func NewAudioBridge(m *NegotiatedPCMU, d ModemAudio, channel int, closeMedia func() error) (*AudioBridge, error) {
 	if m == nil || m.Reader == nil || m.Writer == nil || d == nil || closeMedia == nil || channel < 0 || channel > 1 {
@@ -37,7 +80,9 @@ func NewAudioBridge(m *NegotiatedPCMU, d ModemAudio, channel int, closeMedia fun
 	return &AudioBridge{media: m, modem: d, channel: channel, closeMedia: closeMedia, up: newDecimator(8000), down: newDecimator(16000)}, nil
 }
 func (b *AudioBridge) Stats() BridgeStats {
-	return BridgeStats{b.packetsIn.Load(), b.packetsOut.Load()}
+	return BridgeStats{PacketsIn: b.packetsIn.Load(), PacketsOut: b.packetsOut.Load(),
+		DownPeak: b.downPeak.Load(), DownFrames: b.downFrames.Load(), DownSilentFrames: b.downSilent.Load(),
+		UpPeak: b.upPeak.Load(), UpFrames: b.upFrames.Load(), UpSilentFrames: b.upSilent.Load()}
 }
 func (b *AudioBridge) setErr(e error) {
 	if e == nil {
@@ -119,6 +164,7 @@ func (b *AudioBridge) uplink(ctx context.Context) error {
 		if !b.up.process(inject[:], samples[:]) {
 			return errors.New("invalid uplink conversion")
 		}
+		observePeak(&b.upPeak, &b.upFrames, &b.upSilent, inject[:])
 		if err = b.modem.Inject(ctx, inject[:]); err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -150,6 +196,7 @@ func (b *AudioBridge) downlink(ctx context.Context) error {
 		if err = SelectCaptureChannel(mono[:], stereo[:], b.channel); err != nil {
 			return err
 		}
+		observePeak(&b.downPeak, &b.downFrames, &b.downSilent, mono[:])
 		if !b.down.process(samples[:], mono[:]) {
 			return errors.New("invalid downlink conversion")
 		}

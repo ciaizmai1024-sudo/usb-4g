@@ -2,8 +2,10 @@ package gateway
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -217,5 +219,109 @@ func TestAudioBridgeCleanupError(t *testing.T) {
 	cancel()
 	if e := b.Run(ctx); e == nil || !errors.Is(e, context.Canceled) || !errors.Is(e, restoreErr) {
 		t.Fatal(e)
+	}
+}
+
+// The energy telemetry must separate "no packets" from "packets that are
+// digital silence", because that distinction decides whether the fault is in
+// the modem audio path or in the RTP path.
+func TestAudioBridgeEnergyTelemetry(t *testing.T) {
+	m := &channelMedia{in: make(chan []byte, 4), out: make(chan []byte, 4), closed: make(chan struct{})}
+	modem := &channelModem{capture: make(chan []int16, 4), inject: make(chan []int16, 4), closed: make(chan struct{})}
+	b, e := NewAudioBridge(&NegotiatedPCMU{Reader: m, Writer: m}, modem, 0, m.Close)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- b.Run(ctx) }()
+
+	// A silent frame in each direction.
+	silentPacket := make([]byte, 160)
+	for i := range silentPacket {
+		silentPacket[i] = 0xff // PCMU zero sample
+	}
+	select {
+	case m.in <- silentPacket:
+	case <-ctx.Done():
+		t.Fatal("uplink enqueue timeout")
+	}
+	select {
+	case <-modem.inject:
+	case <-ctx.Done():
+		t.Fatal("uplink timeout")
+	}
+	select {
+	case modem.capture <- make([]int16, 640):
+	case <-ctx.Done():
+		t.Fatal("downlink enqueue timeout")
+	}
+	select {
+	case <-m.out:
+	case <-ctx.Done():
+		t.Fatal("downlink timeout")
+	}
+	if s := b.Stats(); s.UpPeak != 0 || s.UpSilentFrames != 1 || s.DownPeak != 0 || s.DownSilentFrames != 1 {
+		t.Fatalf("silent frames not classified: %+v", s)
+	}
+
+	// A loud frame in each direction.
+	// A 400 Hz tone, not a Nyquist-alternating square: the uplink path decimates
+	// 8 kHz to 4 kHz, and a Nyquist signal would decimate away to nothing.
+	pcm := make([]byte, 320)
+	for i := 0; i < 160; i++ {
+		sample := int16(9000 * math.Sin(2*math.Pi*400*float64(i)/8000))
+		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(sample))
+	}
+	loudPacket := make([]byte, 160)
+	if err := EncodePCMU(loudPacket, pcm); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case m.in <- loudPacket:
+	case <-ctx.Done():
+		t.Fatal("loud uplink enqueue timeout")
+	}
+	select {
+	case frame := <-modem.inject:
+		if len(frame) != 80 {
+			t.Fatal("uplink frame size")
+		}
+	case <-ctx.Done():
+		t.Fatal("loud uplink timeout")
+	}
+	loudCapture := make([]int16, 640)
+	for i := range loudCapture {
+		loudCapture[i] = 5000
+	}
+	select {
+	case modem.capture <- loudCapture:
+	case <-ctx.Done():
+		t.Fatal("loud downlink enqueue timeout")
+	}
+	select {
+	case <-m.out:
+	case <-ctx.Done():
+		t.Fatal("loud downlink timeout")
+	}
+	s := b.Stats()
+	if s.UpFrames != 2 || s.DownFrames != 2 {
+		t.Fatalf("frame counts: %+v", s)
+	}
+	if s.UpSilentFrames != 1 || s.DownSilentFrames != 1 {
+		t.Fatalf("loud frames classified as silent: %+v", s)
+	}
+	if s.UpPeak < 4000 || s.DownPeak < 4000 {
+		t.Fatalf("peaks not tracked: %+v", s)
+	}
+	cancel()
+	select {
+	case e = <-done:
+		if !errors.Is(e, context.Canceled) {
+			t.Fatal(e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cleanup timeout")
 	}
 }

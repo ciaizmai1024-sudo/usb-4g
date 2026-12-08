@@ -865,6 +865,8 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	r.lastCall.Store(map[string]any{
 		"direction": "incoming", "seconds": time.Since(began).Round(time.Millisecond).String(),
 		"rtp_in": stats.PacketsIn, "rtp_out": stats.PacketsOut,
+		"capture_peak": stats.DownPeak, "capture_silent": stats.DownSilentFrames,
+		"inject_peak": stats.UpPeak, "inject_silent": stats.UpSilentFrames,
 		"ended_cleanly": runErr == nil, "capture_channel": r.cfg.Audio.CaptureChannel,
 	})
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
@@ -967,9 +969,15 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 				_ = med.Close()
 				return fmt.Errorf("modem audio: %w", err)
 			}
-			var bridge *gateway.AudioBridge
 			// Session level RTP counters compared against the bridge's own counters
-			// separate "the phone stopped sending" from "we stopped reading".
+			// separate "the phone stopped sending" from "we stopped reading", and the
+			// energy counters separate "no packets" from "silent packets".
+			bridge, err := gateway.NewAudioBridge(adapted, modem, r.cfg.Audio.CaptureChannel, med.Close)
+			if err != nil {
+				_ = med.Close()
+				_ = modem.Close()
+				return fmt.Errorf("audio bridge: %w", err)
+			}
 			progressStop := make(chan struct{})
 			defer close(progressStop)
 			go func() {
@@ -981,7 +989,9 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 						rx, tx := adapted.RTPStats()
 						s := bridge.Stats()
 						r.log.Info("call media progress", "rtp_rx", rx, "rtp_tx", tx,
-							"bridge_in", s.PacketsIn, "bridge_out", s.PacketsOut)
+							"bridge_in", s.PacketsIn, "bridge_out", s.PacketsOut,
+							"capture_peak", s.DownPeak, "capture_silent_frames", s.DownSilentFrames,
+							"inject_peak", s.UpPeak, "inject_silent_frames", s.UpSilentFrames)
 					case <-progressStop:
 						return
 					case <-run.Done():
@@ -989,12 +999,6 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 					}
 				}
 			}()
-			bridge, err = gateway.NewAudioBridge(adapted, modem, r.cfg.Audio.CaptureChannel, med.Close)
-			if err != nil {
-				_ = med.Close()
-				_ = modem.Close()
-				return fmt.Errorf("audio bridge: %w", err)
-			}
 			began := time.Now()
 			runErr := bridge.Run(run)
 			stats := bridge.Stats()
@@ -1004,6 +1008,11 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 				"seconds":         time.Since(began).Round(time.Millisecond).String(),
 				"rtp_in":          stats.PacketsIn,
 				"rtp_out":         stats.PacketsOut,
+				"capture_peak":    stats.DownPeak,
+				"capture_silent":  stats.DownSilentFrames,
+				"capture_frames":  stats.DownFrames,
+				"inject_peak":     stats.UpPeak,
+				"inject_silent":   stats.UpSilentFrames,
 				"ended_cleanly":   runErr == nil,
 				"capture_channel": r.cfg.Audio.CaptureChannel,
 			})

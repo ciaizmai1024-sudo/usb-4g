@@ -194,9 +194,19 @@ func TestBrokerClientPinsPeerPID(t *testing.T) {
 }
 func TestBrokerStatusRequiresCompleteBooleans(t *testing.T) {
 	for i, tc := range []struct {
-		result  string
-		wantErr bool
-	}{{`{"connected":true,"ambiguous":false,"generation":"g1","lease_present":false}`, false}, {`{"connected":true,"ambiguous":false}`, true}, {`{"connected":true,"ambiguous":false,"generation":"g1"}`, true}, {`{"connected":true,"ambiguous":false,"generation":"","lease_present":false}`, true}, {`{"connected":true}`, true}, {`{"ambiguous":false}`, true}, {`{}`, true}, {`{"connected":true,"ambiguous":false,"calls":[]}`, true}} {
+		result      string
+		wantErr     bool
+		wantConnect bool
+		wantFailure string
+	}{{`{"connected":true,"ambiguous":false,"generation":"g1","lease_present":false}`, false, true, ""},
+		{`{"connected":false,"ambiguous":false,"generation":"g1","lease_present":true,"failure_reason":"unclassified modem response"}`, false, false, "unclassified modem response"},
+		{`{"connected":true,"ambiguous":false}`, true, false, ""},
+		{`{"connected":true,"ambiguous":false,"generation":"g1"}`, true, false, ""},
+		{`{"connected":true,"ambiguous":false,"generation":"","lease_present":false}`, true, false, ""},
+		{`{"connected":true}`, true, false, ""},
+		{`{"ambiguous":false}`, true, false, ""},
+		{`{}`, true, false, ""},
+		{`{"connected":true,"ambiguous":false,"calls":[]}`, true, false, ""}} {
 		t.Run(fmt.Sprintf("case-%d", i), func(t *testing.T) {
 			path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":%s}`, r.ID, tc.result) })
 			b, e := NewBrokerClient(path, time.Second)
@@ -207,8 +217,11 @@ func TestBrokerStatusRequiresCompleteBooleans(t *testing.T) {
 			if (e != nil) != tc.wantErr {
 				t.Fatal(s, e)
 			}
-			if e == nil && (!s.Connected || s.Ambiguous || s.Generation != "g1") {
+			if e == nil && (s.Connected != tc.wantConnect || s.Ambiguous || s.Generation != "g1") {
 				t.Fatal(s)
+			}
+			if e == nil && tc.wantFailure != s.FailureReason {
+				t.Fatalf("failure reason %q want %q", s.FailureReason, tc.wantFailure)
 			}
 		})
 	}

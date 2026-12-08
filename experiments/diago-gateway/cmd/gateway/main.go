@@ -283,6 +283,7 @@ type gatewayRuntime struct {
 	packetsOut    atomic.Uint64
 	lastErr       atomic.Value
 	lastErrDetail atomic.Value
+	brokerFailure atomic.Value
 	mediaStats    atomic.Value
 	lastCall      atomic.Value
 	wg            sync.WaitGroup
@@ -1085,6 +1086,29 @@ func (r *gatewayRuntime) record(err error) {
 	// The label is stable for dashboards; the detail is masked so a subscriber
 	// number, IMEI or RAM address cannot reach the log or the status endpoint.
 	r.log.Info("call ended with error", "err", label, "detail", detail)
+	if errors.Is(err, gateway.ErrBrokerOutcomeUncertain) {
+		r.logBrokerFailure()
+	}
+}
+
+// logBrokerFailure asks the broker for its own fail-closed stop reason. The
+// broker keeps that reason internally, so without this lookup a locked line is
+// undiagnosable. Reasons are fixed identifiers and carry no subscriber data.
+func (r *gatewayRuntime) logBrokerFailure() {
+	if r.broker == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(r.cfg.Broker.TimeoutMS)*time.Millisecond)
+	defer cancel()
+	status, err := r.broker.Status(ctx)
+	if err != nil {
+		r.log.Info("broker status lookup failed", "err", classify(err))
+		return
+	}
+	r.brokerFailure.Store(strings.Join([]string{status.FailureReason, status.UncertainReason}, "|"))
+	r.log.Info("broker line state", "connected", status.Connected, "ambiguous", status.Ambiguous,
+		"failure_reason", status.FailureReason, "uncertain_reason", status.UncertainReason,
+		"lease_present", status.LeasePresent)
 }
 
 var (
@@ -1123,6 +1147,7 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 	lastCall, _ := r.lastCall.Load().(map[string]any)
 	lastErr, _ := r.lastErr.Load().(string)
 	lastDetail, _ := r.lastErrDetail.Load().(string)
+	brokerFailure, _ := r.brokerFailure.Load().(string)
 	var rx, tx uint64
 	if adapted, ok := r.mediaStats.Load().(*gateway.NegotiatedPCMU); ok {
 		rx, tx = adapted.RTPStats()
@@ -1146,6 +1171,7 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 		"rtp_tx":            tx,
 		"last_error":        lastErr,
 		"last_error_detail": lastDetail,
+		"broker_failure":    brokerFailure,
 		"last_call":         lastCall,
 		"rss_kb":            rss,
 		"cpu_ms":            cpu,

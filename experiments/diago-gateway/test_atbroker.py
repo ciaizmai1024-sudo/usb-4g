@@ -572,6 +572,19 @@ class BrokerTest(unittest.TestCase):
         self.client.sendall(b'{"id":91,"method":[]}\n')
         self.assertIn('invalid',json.loads(self.client.recv(4096))['error'])
         self.request(92,'modem.status');self.assertTrue(json.loads(self.client.recv(4096))['result']['connected'])
+    def test_operator_failure_reason_is_reported_and_safe(self):
+        # An unsolicited final with no transaction in flight stops the broker.
+        # The reason must then be readable by an operator, because a stopped
+        # serial state otherwise looks identical to a merely busy line.
+        os.write(self.master,b'\r\nOK\r\n')
+        deadline=time.monotonic()+2
+        while self.b.failed is None and time.monotonic()<deadline:time.sleep(.01)
+        self.assertEqual(self.b.failed,'orphan modem final')
+        self.request(93,'modem.status')
+        result=json.loads(self.client.recv(4096))['result']
+        self.assertFalse(result['connected'])
+        self.assertEqual(result['failure_reason'],'orphan modem final')
+        self.assertNotIn('10010',json.dumps(result))
     def test_canceled_preflight_never_dials(self):
         self.request(100,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
         self.client.close();time.sleep(.1);os.write(self.master,b'\r\nOK\r\n')

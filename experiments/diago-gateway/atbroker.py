@@ -205,7 +205,22 @@ class Broker:
         if current!=self.identity:
             self.fail('device generation changed');return False
         return True
+    def log_line(self,kind,raw):
+        """Operator-only diagnosis of an unmodelled modem line.
+
+        Digits are collapsed, so a subscriber number, IMEI or address cannot
+        reach the log. The shape (URC name and field layout) is what matters.
+        """
+        try:
+            text=bytes(raw).decode('ascii','replace')
+        except Exception:
+            return
+        text=re.sub(r'\s+',' ',text).strip()[:500]
+        print('BROKER %s: %s' % (kind,re.sub(r'[0-9]+','N',text)),file=sys.stderr,flush=True)
     def fail(self,reason):
+        # The reason is one of the fixed identifiers below and carries no
+        # subscriber data, so it is safe to put in the operator log.
+        print('BROKER FAIL: %s' % reason,file=sys.stderr,flush=True)
         self.failed=reason;self.modout.clear()
         # Response ambiguity must not produce a simulated OK or a retry/dial.
         if self.active and self.active.owner=='ipc':self.reply(self.active.client,{'id':self.active.ident,'error':reason})
@@ -287,7 +302,7 @@ class Broker:
             if not isinstance(method,str):raise ValueError()
             if method=='modem.status':
                 if set(obj)!={'id','method'}:raise ValueError()
-                self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous,'generation':self.generation or '','lease_present':self.call_lease is not None,'uncertain_reason':self.call_uncertain_reason}});return
+                self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous,'generation':self.generation or '','lease_present':self.call_lease is not None,'uncertain_reason':self.call_uncertain_reason,'failure_reason':self.failed}});return
             if method=='call.incoming':
                 if set(obj)!={'id','method'}:raise ValueError()
                 if self.failed or self.ambiguous or not self.identity_ok():
@@ -471,7 +486,7 @@ class Broker:
                 current=self.incoming_call
                 if not self.failed and terminal and current is not None and current['state']=='ended':
                     self.appout.extend(wire);continue
-                self.appout.extend(wire);self.fail('orphan modem final');return
+                self.appout.extend(wire);self.log_line('ORPHAN FINAL',line);self.fail('orphan modem final');return
             if tx and tx.owner=='ipc' and tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty') and final and (self.modbuf or self.sms_continuation):
                 # Drain the rest of the serial batch into the application,
                 # never emit ATD after a trailing byte or unfinished SMS URC.
@@ -489,12 +504,13 @@ class Broker:
                     tx.lines.append(text.decode('ascii'));continue
                 # Unknown data could be SMS or an unmodeled URC; never leak it
                 # through IPC or use its following line as a command final.
-                self.appout.extend(wire);self.fail('unclassified modem response');return
+                self.appout.extend(wire);self.log_line('UNMODELLED LINE',line);self.fail('unclassified modem response');return
             if tx and (tx.owner=='ipc' or tx.method=='owner.cleanup') and line.startswith(b'+CLCC:'):
                 # IPC consumers only need call index/state/type. Extract only
                 # numeric fields; never echo optional or malformed identifiers.
                 match=CLCC_CORE.match(line)
                 if not match or int(match.group(1)) not in range(1,256):
+                    self.log_line('BAD CLCC',line)
                     self.fail('malformed call record');return
                 if tx.clcc is None:tx.clcc={}
                 if len(tx.clcc)>=16:self.fail('too many call records');return

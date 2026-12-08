@@ -60,6 +60,9 @@ type BrokerStatus struct {
 	Generation      string
 	LeasePresent    bool
 	UncertainReason string
+	// FailureReason is the broker's own fail-closed stop reason (for example
+	// "unclassified modem response"). It is a fixed identifier, never modem text.
+	FailureReason string
 }
 
 // IncomingCall is the broker's latest normalized incoming-call snapshot.
@@ -169,7 +172,8 @@ func (b *BrokerClient) Status(ctx context.Context) (BrokerStatus, error) {
 		return BrokerStatus{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid broker status"))
 	}
 	return BrokerStatus{Connected: *res.Connected, Ambiguous: *res.Ambiguous, Generation: res.Generation,
-		LeasePresent: *res.LeasePresent, UncertainReason: stringPointer(res.UncertainReason)}, nil
+		LeasePresent: *res.LeasePresent, UncertainReason: stringPointer(res.UncertainReason),
+		FailureReason: stringPointer(res.FailureReason)}, nil
 }
 
 type brokerRequest struct {
@@ -193,6 +197,7 @@ type brokerResult struct {
 	Connected       *bool    `json:"connected,omitempty"`
 	Ambiguous       *bool    `json:"ambiguous,omitempty"`
 	LeasePresent    *bool    `json:"lease_present,omitempty"`
+	FailureReason   *string  `json:"failure_reason,omitempty"`
 	EventID         *string  `json:"event_id"`
 	EventState      *string  `json:"state"`
 	Caller          *string  `json:"caller"`

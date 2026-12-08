@@ -12,9 +12,9 @@
 | USB 标准音频 | 不支持/未发现 | 当前 USB 描述符无标准 USB Audio 接口，AT PCM 命令返回错误；不排除私有接口。 |
 | 蜂窝上行音频 | 单方向实机 PASS | 用户确认电话端听到通过私有诊断接口注入的测试音；仅该受限实验，不代表长期稳定。 |
 | 蜂窝下行音频 | 单方向实机 PASS | 用户确认录音中可听到电话声音。存在捕获缺口；左右声道对应关系未确认。 |
-| 同一通电话实时双向音频 | 未测试 | 两方向分别通过不等于同时双工或语音质量达标。 |
+| 同一通电话实时双向媒体 | 一次 HW 帧级证据，未完整验收 | 同一通短测两向 RTP 与 AudioBridge 都有帧，但预算超时、未录音/确认听感；两向包计数不等于可懂度、稳定双工或语音质量达标。 |
 | iPhone ↔ Pi SIP/RTP | 回声 PASS | 用户确认本地 PCMU 回声；不连接蜂窝模组。 |
-| SIP ↔ 蜂窝呼出 | 可运行程序,真机未拨号 | `cmd/gateway` 已可执行(echo/mock-modem/real-modem),回环测试跑通 Digest+coordinator+broker+音频桥+优雅退出;真实设备从未拨出号码。 |
+| SIP ↔ 蜂窝呼出 | 单次 HW 呼叫建立/挂断确认；语音 E2E 未通过 | 2026-12-08 Ubuntu 真实模组窗口：Go `cmd/gateway` real-modem + Python real-device broker，Digest UAC 呼叫得到 answered；双向 RTP/AudioBridge 计数非零。15 秒总预算触发 timeout，媒体约 7.8 秒；随后 `call.status` `final=OK,calls=[]`。无录音/远端听感确认，不能标记完整通话或可懂双工 PASS。详见 `docs/diago/38-ubuntu-real-call-2026-12-08.md`。 |
 | 呼出状态可确认性 | 模拟 PASS | broker 下发与进程/代际绑定的通话 lease,挂断必须出示 lease,释放需应答真正送达;PTY 集成断言清理进入 `CallIdle`。 |
 | SIP ↔ 蜂窝呼入 | 未实现 | 只有事件解析与模拟协调,无真实呼入协调器。 |
 

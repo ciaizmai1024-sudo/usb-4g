@@ -8,7 +8,7 @@
 - `deploy/`：SMSATBOX 串口桥、systemd 模板及上游多段短信补丁；桥独占 AT 口并阻止 `AT+CMGD`，以保护 SIM 原件。**这是需要按目标系统检查和配置的模板，不要直接覆盖现有部署。**
 - `experiments/sip-gateway/`：旧 sipgo 实验（LAN SIP/PCMU 回声、协调器、AT 排队、重采样），保留作回归/回滚基线，不是当前主入口。
 - 能力证据矩阵（源码 / 离线测试 / 真机 / 真实通话）见 [docs/STATUS-MATRIX.md](docs/STATUS-MATRIX.md)；Diago 迁移审计与阶段记录见 [docs/diago/](docs/diago/)。
-- `experiments/diago-gateway/`：固定 Diago v0.42.2 的 LAN 网关实验，提供 echo / mock-modem / real-modem 模式与实验性 broker lease。曾拨出一次真实 10010，但蜂窝接通时 SIP 失败，随后人工挂断；**端到端音频、可靠挂断和无人值守运行均未验证**。维护窗口和恢复脚本不具备生产保障，自动重拨已禁用。
+- `experiments/diago-gateway/`：固定 Diago v0.42.2 的 LAN 网关实验，提供 echo / mock-modem / real-modem 模式与实验性 broker lease。2026-12-08 Ubuntu 受控窗口中，一次真实 SIP→蜂窝呼叫被接听；同一通话的双向 RTP/AudioBridge 计数非零，超时后 broker 用 CLCC 确认空闲。媒体约 7.8 秒后触发 15 秒总预算超时，未录音、未确认可懂度，**不构成实时语音 E2E 验收**。ModemManager 按当次用户要求保持 inactive/enabled；自动重拨仍禁用。详见 [docs/diago/38-ubuntu-real-call-2026-12-08.md](docs/diago/38-ubuntu-real-call-2026-12-08.md)。
 - `tests/`：假串口和离线协议测试。原始真实短信测试数据已替换成合成数据；部分原始实机回归覆盖因此不再包含在包中。
 
 ## 安全须知

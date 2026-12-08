@@ -66,8 +66,8 @@ func TestLeaseBookRemoteEndRequiresEmptyCLCCForRelease(t *testing.T) {
 	if err != nil || command != "AT+CLCC" {
 		t.Fatalf("remote-end cleanup command = %q, %v", command, err)
 	}
-	if _, err := book.HangupPlan(owner, "g1", lease.Token); err == nil {
-		t.Fatal("duplicate hangup plan accepted")
+	if command, err := book.HangupPlan(owner, "g1", lease.Token); err != nil || command != "AT+CLCC" {
+		t.Fatalf("repeated hangup plan = %q, %v; expected read-only CLCC", command, err)
 	}
 	active := record
 	active.State = 2 // allowed transition, same CLCC identity, not idle yet

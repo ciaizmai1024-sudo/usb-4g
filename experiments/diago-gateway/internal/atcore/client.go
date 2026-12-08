@@ -514,6 +514,14 @@ func (e *Engine) unavailable() error {
 	return e.unavailableLocked()
 }
 
+// Available reports whether this engine remains open and synchronized. It
+// exposes no raw transport or failure text.
+func (e *Engine) Available() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return !e.closed && e.failed == nil
+}
+
 // NextURC waits for a line classified as an unsolicited result. Its queue is
 // bounded; overflow locks the engine rather than silently dropping modem state.
 func (e *Engine) NextURC(ctx context.Context) (string, error) {

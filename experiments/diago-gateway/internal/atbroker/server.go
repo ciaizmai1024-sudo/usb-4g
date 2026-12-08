@@ -26,6 +26,12 @@ func (f HandlerFunc) Handle(ctx context.Context, peer PeerIdentity, request Requ
 	return f(ctx, peer, request)
 }
 
+// ResponseCommitter runs only after the complete response line has been
+// written. It supports fail-closed lease release acknowledgement semantics.
+type ResponseCommitter interface {
+	CommitResponse(PeerIdentity, Request, json.RawMessage) error
+}
+
 type wireResponse struct {
 	ID     json.RawMessage `json:"id,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"`
@@ -41,6 +47,7 @@ func Serve(ctx context.Context, listener *net.UnixListener, allowedUID uint32, h
 	}
 	var mu sync.Mutex
 	connections := make(map[net.Conn]struct{})
+	operations := make(chan struct{}, 1)
 	var workers sync.WaitGroup
 	stop := make(chan struct{})
 	go func() {
@@ -91,12 +98,12 @@ func Serve(ctx context.Context, listener *net.UnixListener, allowedUID uint32, h
 				mu.Unlock()
 				_ = conn.Close()
 			}()
-			serveConn(ctx, conn, allowedUID, handler)
+			serveConn(ctx, conn, allowedUID, handler, operations)
 		}(conn)
 	}
 }
 
-func serveConn(ctx context.Context, conn *net.UnixConn, allowedUID uint32, handler Handler) {
+func serveConn(ctx context.Context, conn *net.UnixConn, allowedUID uint32, handler Handler, operations chan struct{}) {
 	peer, err := IdentifyPeer(conn)
 	if err != nil || peer.UID != allowedUID {
 		return
@@ -114,23 +121,36 @@ func serveConn(ctx context.Context, conn *net.UnixConn, allowedUID uint32, handl
 			}
 			continue
 		}
-		result, err := handler.Handle(ctx, peer, request)
-		if err != nil {
-			if writeResponse(conn, wireResponse{ID: request.ID, Error: "request rejected"}) != nil {
-				return
-			}
-			continue
+		select {
+		case operations <- struct{}{}:
+		case <-ctx.Done():
+			return
 		}
-		if len(result) == 0 || !json.Valid(result) {
-			if writeResponse(conn, wireResponse{ID: request.ID, Error: "invalid handler result"}) != nil {
-				return
-			}
-			continue
-		}
-		if writeResponse(conn, wireResponse{ID: request.ID, Result: result}) != nil {
+		keep := processRequest(ctx, conn, peer, request, handler)
+		<-operations
+		if !keep {
 			return
 		}
 	}
+}
+
+func processRequest(ctx context.Context, conn *net.UnixConn, peer PeerIdentity, request Request, handler Handler) bool {
+	result, err := handler.Handle(ctx, peer, request)
+	if err != nil {
+		return writeResponse(conn, wireResponse{ID: request.ID, Error: "request rejected"}) == nil
+	}
+	if len(result) == 0 || !json.Valid(result) {
+		return writeResponse(conn, wireResponse{ID: request.ID, Error: "invalid handler result"}) == nil
+	}
+	if writeResponse(conn, wireResponse{ID: request.ID, Result: result}) != nil {
+		return false
+	}
+	if committer, ok := handler.(ResponseCommitter); ok {
+		if err := committer.CommitResponse(peer, request, result); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func writeResponse(conn net.Conn, response wireResponse) error {

@@ -77,6 +77,22 @@ func (b *LeaseBook) Grant(owner PeerIdentity, record CallRecord) (CallLease, err
 	return lease, nil
 }
 
+// VerifyCall checks a fresh CLCC record against the lease-bound identity.
+// Allowed state transitions (active/dialing/held) may change; index, direction,
+// mode, multiparty, and opaque address tag may not.
+func (b *LeaseBook) VerifyCall(owner PeerIdentity, generation, token string, record CallRecord) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.verifyLocked(owner, generation, token); err != nil {
+		return err
+	}
+	if !validActiveRecord(record) || !sameCall(b.lease.Record, record) {
+		b.broken = true
+		return errors.New("call identity changed during status query")
+	}
+	return nil
+}
+
 // MarkRemoteEnd records an authenticated terminal URC as a hint. It does not
 // release the lease; HangupPlan returns read-only CLCC and ConfirmIdle must
 // still observe an empty list before release.
@@ -91,7 +107,8 @@ func (b *LeaseBook) MarkRemoteEnd(owner PeerIdentity, generation, token string) 
 }
 
 // HangupPlan returns the only allowed next command for the owner. After a
-// remote-end hint it selects CLCC (never CHUP); otherwise it returns CHUP.
+// remote-end hint or an earlier hangup attempt it selects CLCC (never CHUP);
+// otherwise it returns CHUP. Repeated requests are read-only and idempotent.
 func (b *LeaseBook) HangupPlan(owner PeerIdentity, generation, token string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -99,7 +116,7 @@ func (b *LeaseBook) HangupPlan(owner PeerIdentity, generation, token string) (st
 		return "", err
 	}
 	if b.hangupPending {
-		return "", errors.New("hangup already pending idle confirmation")
+		return "AT+CLCC", nil
 	}
 	b.hangupPending = true
 	if b.remoteEnded {

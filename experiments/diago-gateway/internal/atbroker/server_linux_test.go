@@ -96,6 +96,57 @@ func TestServerBindsPeerAndServesSequentialRequests(t *testing.T) {
 	}
 }
 
+type committingHandler struct{ committed chan json.RawMessage }
+
+func (h *committingHandler) Handle(context.Context, PeerIdentity, Request) (json.RawMessage, error) {
+	return json.RawMessage(`{"lease_released":true,"lease":"token","generation":"g1"}`), nil
+}
+func (h *committingHandler) CommitResponse(_ PeerIdentity, _ Request, result json.RawMessage) error {
+	h.committed <- append(json.RawMessage(nil), result...)
+	return nil
+}
+
+func TestServerRunsResponseCommitterAfterWritingResult(t *testing.T) {
+	handler := &committingHandler{committed: make(chan json.RawMessage, 1)}
+	path, cancel, done := startTestServer(t, uint32(os.Getuid()), handler)
+	defer cancel()
+	client, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.Write([]byte("{\"id\":1,\"method\":\"call.status\",\"lease\":\"000000000000000000000000\"}\n")); err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		ID     int             `json:"id"`
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.NewDecoder(bufio.NewReader(client)).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.ID != 1 || len(response.Result) == 0 {
+		t.Fatalf("response = %+v", response)
+	}
+	select {
+	case committed := <-handler.committed:
+		if string(committed) != string(response.Result) {
+			t.Fatalf("committed result %s differs from response %s", committed, response.Result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("response committer was not called")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server did not stop")
+	}
+}
+
 func TestServerRejectsWrongUIDAndStopsOnContext(t *testing.T) {
 	wrong := uint32(os.Getuid()) + 1
 	path, cancel, done := startTestServer(t, wrong, HandlerFunc(func(context.Context, PeerIdentity, Request) (json.RawMessage, error) {

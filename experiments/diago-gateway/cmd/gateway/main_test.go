@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -14,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emiago/diago"
+	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 
 	gateway "example.com/usb4g/diago-gateway"
@@ -441,6 +444,65 @@ func (t *recordingTx) Done() <-chan struct{} {
 	ch := make(chan struct{})
 	close(ch)
 	return ch
+}
+
+// Exercise sipgo's real request dispatch, not just middleware in isolation.
+func TestRegistrationOverUDPThroughDiago(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	auth, err := gateway.NewAuthenticator("iphone", "test-password", "lan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, lan, _ := net.ParseCIDR("127.0.0.0/8")
+	r := &gatewayRuntime{cfg: &Config{SIP: SIPConfig{User: "iphone"}}, auth: auth, networks: []*net.IPNet{lan}, log: log}
+	ua, err := sipgo.NewUA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ua.Close()
+	srv, err := sipgo.NewServer(ua, sipgo.WithServerLogger(log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerSIPHandlers(srv, r)
+	reserved, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := reserved.LocalAddr().(*net.UDPAddr).Port
+	reserved.Close()
+	dg := diago.NewDiago(ua, diago.WithServer(srv), diago.WithLogger(log),
+		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: "127.0.0.1", BindPort: port}),
+		diago.WithServerRequestMiddleware(r.middleware))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err = dg.ServeBackground(ctx, func(*diago.DialogServerSession) {}); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("udp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err = conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	request := fmt.Sprintf("REGISTER sip:127.0.0.1:%d SIP/2.0\r\nVia: SIP/2.0/UDP %s;branch=z9hG4bK-register-test;rport\r\nMax-Forwards: 70\r\nFrom: <sip:iphone@127.0.0.1>;tag=test\r\nTo: <sip:iphone@127.0.0.1>\r\nCall-ID: register-test@127.0.0.1\r\nCSeq: 1 REGISTER\r\nContact: <sip:iphone@%s>\r\nExpires: 120\r\nContent-Length: 0\r\n\r\n", port, conn.LocalAddr(), conn.LocalAddr())
+	if _, err = conn.Write([]byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := string(buf[:n])
+	if !strings.HasPrefix(response, "SIP/2.0 200 ") || !strings.Contains(response, "Expires: 120") {
+		t.Fatalf("unexpected REGISTER response: %q", response)
+	}
+	if got := r.regCount.Load(); got != 1 {
+		t.Fatalf("registration count: %d", got)
+	}
 }
 
 func TestRegistrationKeepaliveAndDigestBoundaries(t *testing.T) {

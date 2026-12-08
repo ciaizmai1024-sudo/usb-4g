@@ -5,13 +5,15 @@
 iPhone 上的 Linphone 要求先“登录”才允许拨号。点登录时提示
 “用户名密码错误”，而网关日志里完全没有 5060 的 INVITE。
 
-原因不是口令错：`atbroker`/网关的 Digest 只挂在 INVITE 上，REGISTER 交给
-Diago 默认处理，结果是 4xx（方法不被支持），Linphone 把注册失败统一显示成
-账户凭据错误。因此账户状态一直是失败，拨号被客户端自己拦下。
+抓包及服务日志证实手机发出的 REGISTER 收到 `405 Method Not Allowed`；
+这一响应不是密码校验结果。原因是 sipgo 对没有注册处理器的方法直接返回
+405，而 Diago 的中间件只包裹它自己注册的处理器。先前仅在中间件内添加
+REGISTER 分支并不能让分支被调用，之前的中间件单元测试也没有覆盖真实分发。
 
 ## 当前行为（本次改动）
 
-`cmd/gateway/main.go` 的服务端中间件在 LAN 判定之后、Digest 之前处理：
+`cmd/gateway/main.go` 显式创建 sipgo server 并注册受相同 LAN 中间件保护的
+REGISTER 处理器，再将 server 交给 Diago。其服务端中间件在 LAN 判定后处理：
 
 - `REGISTER`
   - 只接受 `sip.user`（当前为 `iphone`）这一个账户；其他 From 用户 → `403 Forbidden User`
@@ -48,4 +50,6 @@ Diago 默认处理，结果是 4xx（方法不被支持），Linphone 把注册�
 - `OPTIONS` → `200` 且带 `Allow`
 - `INVITE` 无凭据仍是 `401` + `WWW-Authenticate`（Digest 边界未被削弱）
 
-真机侧仍未验证：需要在维护窗口内让 iPhone 真正发出 REGISTER/INVITE 后再判定。
+另有 `TestRegistrationOverUDPThroughDiago` 使用真实 UDP 报文经过 sipgo 和
+Diago 的分发，验证 REGISTER 收到 200；这能覆盖先前遗漏的路由路径。
+iPhone/Linphone 端仍需实测，且未经 Digest 认证的注册成功不证明口令正确。

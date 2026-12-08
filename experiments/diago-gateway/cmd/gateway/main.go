@@ -166,7 +166,13 @@ func run(o options) error {
 		return err
 	}
 	defer ua.Close()
+	sipServer, err := sipgo.NewServer(ua, sipgo.WithServerLogger(log))
+	if err != nil {
+		return fmt.Errorf("sip server: %w", err)
+	}
+	registerSIPHandlers(sipServer, app)
 	server := diago.NewDiago(ua,
+		diago.WithServer(sipServer),
 		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: cfg.SIP.BindHost, BindPort: cfg.SIP.Port}),
 		diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{media.CodecAudioUlaw}}),
 		diago.WithLogger(log),
@@ -261,6 +267,14 @@ func (r *gatewayRuntime) registerResponse(req *sip.Request) (*sip.Response, int)
 	}
 	res.AppendHeader(sip.NewHeader("Expires", strconv.Itoa(expires)))
 	return res, expires
+}
+
+// Diago wraps only handlers it registers itself. REGISTER is not among them,
+// so install it explicitly on the same server with the same LAN middleware.
+func registerSIPHandlers(server *sipgo.Server, r *gatewayRuntime) {
+	server.OnRegister(r.middleware(func(req *sip.Request, tx sip.ServerTransaction) {
+		_ = tx.Respond(sip.NewResponseFromRequest(req, 500, "Internal Error", nil))
+	}))
 }
 
 func (r *gatewayRuntime) middleware(next sipgo.RequestHandler) sipgo.RequestHandler {

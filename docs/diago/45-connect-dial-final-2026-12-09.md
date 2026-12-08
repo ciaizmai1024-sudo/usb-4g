@@ -66,6 +66,15 @@ Go 侧:
 - 全量:Go 单元/集成、`make verify-go vet-go test-go build-go test-workspace-go race-go`、
   Python 226 项、`tests/` 63 项、六种 Linux 架构交叉编译。
 
+## 后续复现与服务可用性
+
+用户后续报告“打电话没有反应,10010 客服也没接通”。当时 journal 证明网关并未进入 serving 状态:
+
+- systemd 因 `Restart=always` 每 3 秒拉起新 broker/gateway,重启计数到 70。
+- 每次都在 SIP bind 之前以 `gateway: cellular line is not idle: cell not idle` 退出,所以那段时间客户端没有可用的 SIP listener,也没有证据显示新 INVITE 到达或新的 ATD 发出。
+- 已停止重启风暴并把 unit 改为 `Restart=no`;只读诊断 broker 的 `AT+CLCC` 返回 `final=OK,calls=[]`。未发送 ATD/ATA/CHUP;ModemManager 未更改。
+- 确认 CLCC 空闲后手动启动服务:现为 `active`,UDP `172.22.22.131:5060` 正在监听,`broker_failure` 为空。若服务再次失败,systemd 不会自动循环重试,需要先查看原因再人工启动。
+
 ## 仍未证实
 
 - 这两次失败通话里蜂窝侧**是否真的建立了语音通话**:broker 在 CLCC 查询前就停机,没有

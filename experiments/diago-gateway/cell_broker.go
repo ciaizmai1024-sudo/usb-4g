@@ -187,6 +187,43 @@ func (b *brokerCell) IncomingEnded(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
+// OutgoingEnded confirms a network-side release of the current outgoing lease.
+// The terminal URC only records a hint; an empty CLCC from the same broker
+// generation and presented lease is required before the gateway stops media.
+func (b *brokerCell) OutgoingEnded(ctx context.Context) (bool, error) {
+	b.mu.Lock()
+	lease := b.lease
+	b.mu.Unlock()
+	if lease == "" {
+		return false, b.fail("no outgoing call lease to monitor")
+	}
+	r, err := b.status(ctx, lease)
+	if err != nil {
+		return false, err
+	}
+	if r.Lease != lease {
+		return false, b.join("outgoing status lease mismatch")
+	}
+	calls, err := parseCalls(r.Calls)
+	if err != nil {
+		return false, b.join("malformed outgoing call status")
+	}
+	if r.CallEnded {
+		if len(calls) != 0 {
+			return false, b.join("ended outgoing call still listed")
+		}
+		return true, nil
+	}
+	if len(calls) == 0 && r.DialPending {
+		return false, nil
+	}
+	if len(calls) != 1 || calls[0].dir != 0 || calls[0].mode != 0 || calls[0].multiparty != 0 ||
+		(calls[0].state != 0 && calls[0].state != 2 && calls[0].state != 3) {
+		return false, b.join("outgoing call identity unconfirmed")
+	}
+	return false, nil
+}
+
 func (b *brokerCell) RejectIncoming(ctx context.Context, event IncomingCall) error {
 	if event.State != "ringing" || !incomingEventIDPattern.MatchString(event.EventID) || event.Generation == "" {
 		return errors.New("invalid incoming call event")

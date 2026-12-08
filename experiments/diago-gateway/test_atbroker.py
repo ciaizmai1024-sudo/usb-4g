@@ -362,6 +362,50 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(self.read(self.master,b'ATA',.1),b'')
         self.assertFalse(self.b.dial_started)
 
+    def test_owned_outgoing_no_carrier_is_confirmed_and_released(self):
+        # NO CARRIER after a leased outgoing call was active is a normal remote
+        # end, not an orphan final that should stop the broker.
+        self.request(210,'call.dial','10010')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nCONNECT\r\nOK\r\n')
+        dial=json.loads(self.client.recv(4096))['result'];lease=dial['lease']
+        self.assertEqual(dial['final'],'CONNECT')
+
+        self.request(211,'call.status',lease=lease)
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 1,0,0,0,0\r\nOK\r\n')
+        self.assertEqual(len(json.loads(self.client.recv(4096))['result']['calls']),1)
+        self.assertEqual(self.b.call_index,1)
+
+        os.write(self.master,b'\r\nNO CARRIER\r\n')
+        deadline=time.monotonic()+1
+        while not self.b.call_remote_ended and self.b.failed is None and time.monotonic()<deadline:time.sleep(.01)
+        self.assertIsNone(self.b.failed)
+        self.assertTrue(self.b.call_remote_ended, (self.b.dial_started,self.b.call_direction,self.b.call_lease,self.b.call_index,self.b.call_identity_uncertain))
+        self.request(212,'call.status',lease=lease)
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        status=json.loads(self.client.recv(4096))['result']
+        self.assertTrue(status['call_ended'])
+        self.assertEqual(status['calls'],[])
+
+        # Because NO CARRIER already released the remote leg, the owner checks
+        # CLCC and confirms idle; it does not blindly send CHUP to a dead call.
+        self.client.sendall(json.dumps({'id':213,'method':'call.hangup','lease':lease}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        hung=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(hung['final'],'OK');self.assertEqual(hung['calls'],[])
+        self.client.sendall(json.dumps({'id':214,'method':'call.status','lease':lease}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        self.assertTrue(json.loads(self.client.recv(4096))['result']['lease_released'])
+        deadline=time.monotonic()+1
+        while self.b.call_lease is not None and time.monotonic()<deadline:time.sleep(.01)
+        self.assertIsNone(self.b.call_lease);self.assertFalse(self.b.dial_started);self.assertIsNone(self.b.failed)
+
     def test_call_lease_round_trip_closes_confirmed(self):
         self.request(200,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
         os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')

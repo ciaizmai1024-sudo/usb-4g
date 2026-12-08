@@ -400,3 +400,46 @@ func TestBrokerCellBoundsQueryInvalidationRetries(t *testing.T) {
 		t.Fatal("a permanently disturbed query sequence must not report active")
 	}
 }
+
+func TestBrokerCellReportsConfirmedOutgoingRemoteEnd(t *testing.T) {
+	const lease = "0123456789abcdef01234567"
+	var statusCalls atomic.Int32
+	path := fakeBroker(t, func(r brokerRequest) string {
+		switch r.Method {
+		case "call.status":
+			statusCalls.Add(1)
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"call_ended":true,"lease":%q,"generation":"g1"}}`, r.ID, lease)
+		default:
+			return fmt.Sprintf(`{"id":%d,"error":"unexpected"}`, r.ID)
+		}
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	cell.generation = "g1"
+	cell.lease = lease
+	ended, err := cell.OutgoingEnded(context.Background())
+	if err != nil || !ended {
+		t.Fatalf("outgoing remote end = %v, %v", ended, err)
+	}
+	if statusCalls.Load() != 1 {
+		t.Fatalf("status calls=%d want=1", statusCalls.Load())
+	}
+}
+
+func TestBrokerCellRejectsUnconfirmedEmptyOutgoingStatus(t *testing.T) {
+	const lease = "0123456789abcdef01234567"
+	path := fakeBroker(t, func(r brokerRequest) string {
+		return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"lease":%q,"generation":"g1"}}`, r.ID, lease)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	cell.generation = "g1"
+	cell.lease = lease
+	ended, err := cell.OutgoingEnded(context.Background())
+	if err == nil || ended {
+		t.Fatalf("unconfirmed empty status returned %v, %v", ended, err)
+	}
+	if cell.broken == "" {
+		t.Fatal("unconfirmed call end must lock the controller")
+	}
+}

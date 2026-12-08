@@ -29,6 +29,13 @@ type IncomingCallController interface {
 	IncomingEnded(context.Context) (bool, error)
 }
 
+// OutgoingCallMonitor reports a confirmed remote end of an owned outgoing
+// cellular call. It must return true only after generation/lease-bound CLCC
+// evidence, never from a bare terminal URC alone.
+type OutgoingCallMonitor interface {
+	OutgoingEnded(context.Context) (bool, error)
+}
+
 type BrokerCellController interface {
 	CellController
 	IncomingCallController

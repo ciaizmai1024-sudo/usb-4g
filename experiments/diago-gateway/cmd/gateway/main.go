@@ -877,6 +877,40 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	}
 }
 
+func (r *gatewayRuntime) runOutgoingBridge(ctx context.Context, bridge *gateway.AudioBridge) error {
+	monitor, ok := r.cell.(gateway.OutgoingCallMonitor)
+	if !ok {
+		return errors.New("cell controller cannot monitor outgoing remote end")
+	}
+	bridgeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(bridgeCtx) }()
+	ticker := time.NewTicker(750 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			return <-done
+		case <-ticker.C:
+			monitorCtx, monitorCancel := context.WithTimeout(ctx, time.Duration(r.cfg.Broker.TimeoutMS)*time.Millisecond)
+			ended, err := monitor.OutgoingEnded(monitorCtx)
+			monitorCancel()
+			if err != nil {
+				cancel()
+				<-done
+				return err
+			}
+			if ended {
+				cancel()
+				return <-done
+			}
+		}
+	}
+}
+
 func (r *gatewayRuntime) runIncomingBridge(ctx context.Context, cancel context.CancelFunc, bridge *gateway.AudioBridge) error {
 	done := make(chan error, 1)
 	go func() { done <- bridge.Run(ctx) }()
@@ -1003,7 +1037,7 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 				}
 			}()
 			began := time.Now()
-			runErr := bridge.Run(run)
+			runErr := r.runOutgoingBridge(run, bridge)
 			stats := bridge.Stats()
 			r.packetsIn.Add(stats.PacketsIn)
 			r.packetsOut.Add(stats.PacketsOut)

@@ -96,7 +96,7 @@ func (b *BrokerClient) IncomingCall(ctx context.Context) (IncomingCall, error) {
 	}
 	if res.Final != "" || res.Calls != nil || res.Lines != nil || res.Lease != "" || res.LeaseReleased || res.DialPending ||
 		res.UncertainReason != nil || res.Connected != nil || res.Ambiguous != nil || res.LeasePresent != nil ||
-		res.EventID == nil || res.EventState == nil || res.Caller == nil || res.Generation == "" {
+		res.EventID == nil || res.EventState == nil || res.Caller == nil || res.Generation == "" || res.CallEnded {
 		return IncomingCall{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid incoming-call snapshot"))
 	}
 	event := IncomingCall{EventID: *res.EventID, State: *res.EventState, Caller: *res.Caller, Generation: res.Generation}
@@ -131,7 +131,7 @@ func (b *BrokerClient) RejectIncoming(ctx context.Context, eventID string) (stri
 		return "", err
 	}
 	if res.Final != "OK" || res.Calls == nil || len(res.Calls) != 0 || res.Lease != "" || res.Generation == "" ||
-		res.LeaseReleased || res.DialPending || res.IncomingEnded || res.Lines != nil || res.UncertainReason != nil ||
+		res.LeaseReleased || res.DialPending || res.IncomingEnded || res.CallEnded || res.Lines != nil || res.UncertainReason != nil ||
 		res.Connected != nil || res.Ambiguous != nil || res.LeasePresent != nil || res.EventID != nil ||
 		res.EventState != nil || res.Caller != nil {
 		return "", errors.Join(ErrBrokerOutcomeUncertain, errors.New("incoming reject result unexpected"))
@@ -151,7 +151,7 @@ func (b *BrokerClient) AnswerIncoming(ctx context.Context, eventID string) (Call
 		return CallLease{}, err
 	}
 	if res.Final != "OK" || res.Calls == nil || len(res.Calls) != 1 || !callLeasePattern.MatchString(res.Lease) ||
-		res.Generation == "" || res.LeaseReleased || res.DialPending || res.IncomingEnded || res.Lines != nil ||
+		res.Generation == "" || res.LeaseReleased || res.DialPending || res.IncomingEnded || res.CallEnded || res.Lines != nil ||
 		res.Connected != nil || res.Ambiguous != nil || res.LeasePresent != nil || res.EventID != nil ||
 		res.EventState != nil || res.Caller != nil {
 		return CallLease{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("incoming answer result unexpected"))
@@ -193,6 +193,7 @@ type brokerResult struct {
 	LeaseReleased   bool     `json:"lease_released"`
 	DialPending     bool     `json:"dial_pending"`
 	IncomingEnded   bool     `json:"incoming_ended,omitempty"`
+	CallEnded       bool     `json:"call_ended,omitempty"`
 	UncertainReason *string  `json:"uncertain_reason,omitempty"`
 	Connected       *bool    `json:"connected,omitempty"`
 	Ambiguous       *bool    `json:"ambiguous,omitempty"`

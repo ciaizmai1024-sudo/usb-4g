@@ -105,16 +105,18 @@ func (b *brokerCell) status(ctx context.Context, lease string) (brokerResult, er
 	}
 	return r, nil
 }
-func (b *brokerCell) calls(ctx context.Context, lease string) ([]cellCall, error) {
+func (b *brokerCell) calls(ctx context.Context, lease string) ([]cellCall, bool, error) {
 	r, err := b.status(ctx, lease)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	calls, err := parseCalls(r.Calls)
 	if err != nil {
-		return nil, b.join("malformed call list")
+		return nil, false, b.join("malformed call list")
 	}
-	return calls, nil
+	// DialPending means the broker accepted our dial but the network has not
+	// listed it in CLCC yet. That is a bounded wait, never a licence to redial.
+	return calls, r.DialPending, nil
 }
 
 // join marks an ambiguous outcome without discarding an existing lock reason.
@@ -128,7 +130,7 @@ func (b *brokerCell) join(format string, args ...any) error {
 	return errors.Join(ErrBrokerOutcomeUncertain, errors.New(reason))
 }
 func (b *brokerCell) ConfirmIdle(ctx context.Context) error {
-	calls, e := b.calls(ctx, "")
+	calls, _, e := b.calls(ctx, "")
 	if e != nil {
 		return e
 	}
@@ -176,7 +178,7 @@ func (b *brokerCell) WaitActive(ctx context.Context) error {
 		b.mu.Lock()
 		lease := b.lease
 		b.mu.Unlock()
-		calls, e := b.calls(ctx, lease)
+		calls, pending, e := b.calls(ctx, lease)
 		if e != nil {
 			return e
 		}
@@ -184,6 +186,14 @@ func (b *brokerCell) WaitActive(ctx context.Context) error {
 			return errors.New("multiple calls unsupported")
 		}
 		if len(calls) == 0 {
+			if pending {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-timer.C:
+				}
+				continue
+			}
 			return errors.New("call not present; state unconfirmed")
 		}
 		if len(calls) == 1 {

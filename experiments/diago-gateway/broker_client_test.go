@@ -123,6 +123,22 @@ func TestBrokerErrorDoesNotLeakUntrustedText(t *testing.T) {
 	if !errors.Is(e, ErrBrokerOutcomeUncertain) || strings.Contains(e.Error(), "private data") {
 		t.Fatal("unsafe broker error", e)
 	}
+	// A reason token defined by our broker is allowed through.
+	ok := fakeBroker(t, func(r brokerRequest) string {
+		return fmt.Sprintf(`{"id":%d,"error":"x","reason":"clcc_identity_rule"}`, r.ID)
+	})
+	c, _ := NewBrokerClient(ok, time.Second)
+	if _, e = c.request(context.Background(), "call.status", ""); e == nil || !strings.Contains(e.Error(), "clcc_identity_rule") {
+		t.Fatal("reason token not surfaced", e)
+	}
+	// A hostile reason must not be copied.
+	bad := fakeBroker(t, func(r brokerRequest) string {
+		return fmt.Sprintf(`{"id":%d,"error":"x","reason":"caller 18811939349"}`, r.ID)
+	})
+	d, _ := NewBrokerClient(bad, time.Second)
+	if _, e = d.request(context.Background(), "call.status", ""); e == nil || strings.Contains(e.Error(), "18811939349") {
+		t.Fatal("hostile reason leaked", e)
+	}
 }
 func TestBrokerClientCancel(t *testing.T) {
 	path := fakeBroker(t, func(r brokerRequest) string { time.Sleep(time.Second); return `{}` })

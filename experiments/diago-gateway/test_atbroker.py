@@ -95,6 +95,12 @@ class BrokerTest(unittest.TestCase):
         os.write(self.app,b'AT+CMGS=4\r');self.read(self.master,b'\r');os.write(self.master,b'\r\n> ');self.read(self.app,b'>')
         os.write(self.app,b'ABCD\x1a');self.assertIn(b'ABCD\x1a',self.read(self.master,b'\x1a'))
         os.write(self.master,b'\r\n+CMGS: 8\r\n')
+        # The broker observes the URC on its own loop. Wait for that before the
+        # query, otherwise the ordering of two independent events decides the
+        # result and the test becomes a coin flip.
+        deadline=time.monotonic()+2
+        while not self.b.ambiguous and time.monotonic()<deadline:time.sleep(.01)
+        self.assertTrue(self.b.ambiguous,'broker did not mark the CMGS state ambiguous')
         self.client.sendall(json.dumps({'id':14,'method':'at.query','command':'AT+CSQ'}).encode()+b'\n')
         self.assertEqual(json.loads(self.client.recv(4096))['error'],'serial state unavailable')
         self.assertEqual(self.read(self.master,b'\r',.1),b'')
@@ -170,6 +176,35 @@ class BrokerTest(unittest.TestCase):
         deadline=time.monotonic()+1
         while self.b.call_lease is not None and time.monotonic()<deadline:time.sleep(.01)
         self.assertIsNone(self.b.call_lease);self.assertFalse(self.b.dial_started);self.assertFalse(self.b.hangup_confirming)
+    def test_fresh_dial_may_stay_invisible_in_clcc_for_a_bounded_grace(self):
+        self.request(300,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nOK\r\n');dial=json.loads(self.client.recv(4096))['result']
+        self.assertTrue(dial['lease'])
+        # The network has not listed the call yet. Inside the grace an empty
+        # CLCC is a bounded wait, not an identity failure.
+        self.request(301,'call.status')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        first=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(first['calls'],[]);self.assertTrue(first.get('dial_pending'))
+        self.assertFalse(self.b.call_identity_uncertain)
+        # Then the call appears and is read normally.
+        self.request(302,'call.status')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 1,0,2,0,0,"10010",129,"",0,0\r\nOK\r\n')
+        second=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(second['calls'],['+CLCC: 1,0,2,0,0'])
+        self.assertFalse(self.b.call_identity_uncertain)
+        # Outside the grace the same empty answer is an identity failure, and
+        # the reason is reported without exposing subscriber data.
+        self.b.dial_at=time.monotonic()-atbroker.DIAL_PENDING_GRACE-1
+        self.request(303,'call.status')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        third=json.loads(self.client.recv(4096))
+        self.assertIn('error',third);self.assertEqual(third['reason'],'dial_status_empty')
+        self.assertTrue(self.b.call_identity_uncertain)
     def test_call_lease_status_is_readable_without_owning_it(self):
         self.request(210,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
         os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')

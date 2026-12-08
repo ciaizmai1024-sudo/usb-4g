@@ -124,7 +124,8 @@ func run(o options) error {
 		if err != nil {
 			return fmt.Errorf("broker unreachable: %w", err)
 		}
-		log.Info("broker status", "connected", status.Connected, "ambiguous", status.Ambiguous)
+		log.Info("broker status", "connected", status.Connected, "ambiguous", status.Ambiguous,
+			"uncertain_reason", status.UncertainReason)
 		if !status.Connected {
 			return errors.New("broker reports no serial connection")
 		}

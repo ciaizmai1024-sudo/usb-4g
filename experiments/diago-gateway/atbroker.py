@@ -36,6 +36,10 @@ MAX_LINE=512
 MAX_QUEUE=16
 MAX_CLIENTS=8
 TIMEOUT=10.0
+# A mobile-originated call can stay invisible to AT+CLCC for a moment after ATD
+# is accepted. Inside this bounded grace an empty CLCC is a wait, not proof that
+# the call identity is broken. It never authorises a retry or a blind hangup.
+DIAL_PENDING_GRACE=15.0
 FINAL={b'OK',b'ERROR',b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'}
 SAFE_APP=re.compile(rb'AT(?:[+*][A-Z0-9_]+(?:\?|=\?|=[0-9A-Z,?" _.-]+)?|E[01]|V[01]|Q[01])?\Z')
 # A deliberately wider passthrough for a future SMSATBOX-compatible takeover.
@@ -143,6 +147,7 @@ class Broker:
         self.call_owner_pid=None;self.call_owner_start=None;self.call_max=60;self.call_deadline=None;self.cleanup_pending=False
         self.cleanup_deadline=None
         self.call_foreign=False;self.call_identity_uncertain=False;self.call_index=None
+        self.dial_at=None;self.call_uncertain_reason=None
         # A call lease binds one dial to one broker start (and, for a real
         # device, one USB generation). It is the only way a caller can prove it
         # owns the pending hangup confirmation, which is what makes a released
@@ -237,7 +242,7 @@ class Broker:
             if not isinstance(method,str):raise ValueError()
             if method=='modem.status':
                 if 'number' in obj:raise ValueError()
-                self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous,'generation':self.generation or '','lease_present':self.call_lease is not None}});return
+                self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous,'generation':self.generation or '','lease_present':self.call_lease is not None,'uncertain_reason':self.call_uncertain_reason}});return
             if method=='at.query':
                 # Read-only queries stay available while a call is active and
                 # even while hangup confirmation is pending; they never change
@@ -277,7 +282,7 @@ class Broker:
             if method=='call.hangup' and not self.dial_started:
                 self.reply(c,{'id':ident,'error':'no test call to hang up'});return
             if method=='call.hangup' and (self.call_foreign or self.call_identity_uncertain):
-                self.reply(c,{'id':ident,'error':'foreign or unbound call state; hangup unconfirmed'});return
+                self.reply(c,{'id':ident,'error':'foreign or unbound call state; hangup unconfirmed','reason':self.call_uncertain_reason or 'unknown'});return
             if method=='call.hangup' and (self.clients[c]['pid'],self.clients[c]['start'])!=(self.call_owner_pid,self.call_owner_start):
                 self.reply(c,{'id':ident,'error':'not call owner'});return
             if self.failed or self.ambiguous:self.reply(c,{'id':ident,'error':'serial state unavailable'});return
@@ -365,6 +370,7 @@ class Broker:
                     # While our own CHUP is already in flight the same event is
                     # the expected completion, not a foreign call.
                     self.call_identity_uncertain=True
+                    self.call_uncertain_reason='remote_end_while_owned'
                 if self.active and self.active.method=='call.dial' and self.active.stage=='preflight':
                     self.active.stage='preflight_dirty'
             if self.ambiguous:
@@ -424,7 +430,9 @@ class Broker:
                         else:self.call_index=idx
                     elif (prior[1],state) not in ((0,0),(2,2),(2,0),(3,3)):
                         bad=True
-                if bad:self.call_identity_uncertain=True
+                if bad:
+                    self.call_identity_uncertain=True
+                    self.call_uncertain_reason='clcc_identity_rule'
                 else:tx.clcc[idx]=(direction,state,mode,multi,tag)
                 tx.lines=['+CLCC: %d,%d,%d,%d,%d'%(i,rec[0],rec[1],rec[2],rec[3]) for i,rec in sorted(tx.clcc.items())]
             if tx and tx.owner=='app' and tx.command.startswith(b'AT+CMGS=') and line.startswith(b'+CMGS:'):
@@ -459,11 +467,16 @@ class Broker:
                     self.call_lease={'token':secrets.token_hex(12),'owner':(self.call_owner_pid,self.call_owner_start)}
                     self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines,'lease':self.call_lease['token'],'generation':self.generation}})
                     self.active=None;self.pump();continue
-                if tx.method=='call.status' and self.dial_started and (line!=b'OK' or (not tx.lines and not self.hangup_confirming)):self.call_identity_uncertain=True
+                if tx.method=='call.status' and self.dial_started and (line!=b'OK' or (not tx.lines and not self.hangup_confirming)):
+                    if line==b'OK' and not tx.lines and not self.hangup_confirming and self.dial_at is not None and time.monotonic()-self.dial_at<=DIAL_PENDING_GRACE:
+                        tx.dial_pending=True
+                    else:
+                        self.call_identity_uncertain=True
+                        self.call_uncertain_reason='dial_status_empty' if line==b'OK' else 'dial_status_final'
                 if tx.method=='call.status' and tx.urc_epoch!=self.call_activity_epoch:
                     self.reply(tx.client,{'id':tx.ident,'error':'call state changed during query'});self.active=None;self.pump();continue
                 if tx.method=='call.status' and self.call_identity_uncertain and not self.hangup_confirming:
-                    self.reply(tx.client,{'id':tx.ident,'error':'call identity unconfirmed'});self.active=None;self.pump();continue
+                    self.reply(tx.client,{'id':tx.ident,'error':'call identity unconfirmed','reason':self.call_uncertain_reason or 'unknown'});self.active=None;self.pump();continue
                 if tx.method=='call.hangup' and line==b'OK':self.hangup_confirming=True
                 if tx.method=='call.status' and self.hangup_confirming:
                     # A hangup confirmation may only be closed by the owner of
@@ -487,6 +500,7 @@ class Broker:
                         self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'lines':tx.lines}})
                 elif tx.owner=='ipc':
                     result={'final':line.decode(),'calls':tx.lines}
+                    if getattr(tx,'dial_pending',False):result['dial_pending']=True
                     if self.call_lease:result['lease']=self.call_lease['token']
                     if self.generation:result['generation']=self.generation
                     self.reply(tx.client,{'id':tx.ident,'result':result})
@@ -499,6 +513,7 @@ class Broker:
         if lease is None or lease['token'] not in set(tokens):return
         if not self.hangup_confirming:return
         self.call_lease=None;self.dial_started=False;self.hangup_confirming=False;self.call_index=None;self.call_deadline=None
+        self.dial_at=None;self.call_uncertain_reason=None
         self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_requested=False
     def owner_alive(self):
         return self.call_owner_pid is not None and self.process_start(self.call_owner_pid)==self.call_owner_start
@@ -576,6 +591,7 @@ class Broker:
                         # Set before nonblocking write: partial/error outcomes
                         # are uncertain and watchdog cleanup is mandatory.
                         self.dial_started=True
+                        self.dial_at=time.monotonic()
                 self.flush_fd(self.master,self.appout);self.flush_fd(self.modem,self.modout)
                 self.pump()
         finally:self.close()

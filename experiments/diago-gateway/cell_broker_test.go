@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -43,6 +44,57 @@ func TestBrokerCellRejectsMissingDialResultList(t *testing.T) {
 		t.Fatal("missing result list accepted", e)
 	}
 }
+func TestBrokerCellWaitsForAFreshDialToAppear(t *testing.T) {
+	var statuses atomic.Int32
+	path := fakeBroker(t, func(r brokerRequest) string {
+		switch r.Method {
+		case "call.dial":
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"lease":"l1","generation":"g1"}}`, r.ID)
+		case "call.status":
+			if statuses.Add(1) == 1 {
+				return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"dial_pending":true,"lease":"l1","generation":"g1"}}`, r.ID)
+			}
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":["+CLCC: 1,0,0,0,0"],"lease":"l1","generation":"g1"}}`, r.ID)
+		}
+		return fmt.Sprintf(`{"id":%d,"error":"disabled"}`, r.ID)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cell.Dial(ctx, "10010"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cell.WaitActive(ctx); err != nil {
+		t.Fatalf("the pending dial window was not tolerated: %v", err)
+	}
+	if got := statuses.Load(); got < 2 {
+		t.Fatalf("statuses observed: %d", got)
+	}
+}
+
+func TestBrokerCellStillFailsOnEmptyCallListWithoutPending(t *testing.T) {
+	path := fakeBroker(t, func(r brokerRequest) string {
+		switch r.Method {
+		case "call.dial":
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"lease":"l1","generation":"g1"}}`, r.ID)
+		case "call.status":
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"lease":"l1","generation":"g1"}}`, r.ID)
+		}
+		return fmt.Sprintf(`{"id":%d,"error":"disabled"}`, r.ID)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := cell.Dial(ctx, "10010"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cell.WaitActive(ctx); err == nil || errors.Is(err, ErrBrokerOutcomeUncertain) {
+		t.Fatalf("an empty call list must end the wait with a definite error, got %v", err)
+	}
+}
+
 func TestBrokerCellStateAndSafety(t *testing.T) {
 	path := fakeBroker(t, func(r brokerRequest) string {
 		switch r.Method {

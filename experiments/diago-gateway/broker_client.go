@@ -55,10 +55,18 @@ func newBrokerClient(path string, timeout time.Duration, uid uint32, pid int32) 
 // BrokerStatus reports only transport-level status from the experimental
 // broker. Connected does not mean a modem call is idle or safe to dial.
 type BrokerStatus struct {
-	Connected    bool
-	Ambiguous    bool
-	Generation   string
-	LeasePresent bool
+	Connected       bool
+	Ambiguous       bool
+	Generation      string
+	LeasePresent    bool
+	UncertainReason string
+}
+
+func stringPointer(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
 }
 
 func (b *BrokerClient) Status(ctx context.Context) (BrokerStatus, error) {
@@ -69,7 +77,8 @@ func (b *BrokerClient) Status(ctx context.Context) (BrokerStatus, error) {
 	if res.Connected == nil || res.Ambiguous == nil || res.LeasePresent == nil || res.Generation == "" || res.Final != "" || res.Calls != nil {
 		return BrokerStatus{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid broker status"))
 	}
-	return BrokerStatus{Connected: *res.Connected, Ambiguous: *res.Ambiguous, Generation: res.Generation, LeasePresent: *res.LeasePresent}, nil
+	return BrokerStatus{Connected: *res.Connected, Ambiguous: *res.Ambiguous, Generation: res.Generation,
+		LeasePresent: *res.LeasePresent, UncertainReason: stringPointer(res.UncertainReason)}, nil
 }
 
 type brokerRequest struct {
@@ -80,20 +89,25 @@ type brokerRequest struct {
 	Lease   string `json:"lease,omitempty"`
 }
 type brokerResult struct {
-	Final         string   `json:"final"`
-	Calls         []string `json:"calls"`
-	Lines         []string `json:"lines"`
-	Lease         string   `json:"lease"`
-	Generation    string   `json:"generation"`
-	LeaseReleased bool     `json:"lease_released"`
-	Connected     *bool    `json:"connected,omitempty"`
-	Ambiguous     *bool    `json:"ambiguous,omitempty"`
-	LeasePresent  *bool    `json:"lease_present,omitempty"`
+	Final           string   `json:"final"`
+	Calls           []string `json:"calls"`
+	Lines           []string `json:"lines"`
+	Lease           string   `json:"lease"`
+	Generation      string   `json:"generation"`
+	LeaseReleased   bool     `json:"lease_released"`
+	DialPending     bool     `json:"dial_pending"`
+	UncertainReason *string  `json:"uncertain_reason,omitempty"`
+	Connected       *bool    `json:"connected,omitempty"`
+	Ambiguous       *bool    `json:"ambiguous,omitempty"`
+	LeasePresent    *bool    `json:"lease_present,omitempty"`
 }
 type brokerResponse struct {
 	ID     uint64        `json:"id"`
 	Result *brokerResult `json:"result"`
 	Error  string        `json:"error"`
+	// Reason is the broker's machine-readable cause (clcc_identity_rule, ...).
+	// It carries no subscriber data.
+	Reason string `json:"reason"`
 }
 
 // ErrBrokerOutcomeUncertain means a request may have reached the broker but
@@ -114,6 +128,12 @@ var verifiedRAMAddresses = map[string]bool{
 	"802B06AC": true, "802B06B0": true, "8030F2B8": true, "8030EA0C": true,
 	"8030F2D4": true, "802B0EFC": true, "802B0F04": true, "802B111C": true, "802B1124": true,
 }
+
+// reasonSafe accepts only our broker's machine-readable reason tokens, never
+// free-form text that could carry subscriber data.
+var reasonSafePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
+
+func reasonSafe(s string) bool { return reasonSafePattern.MatchString(s) }
 
 func queryAllowed(command string) bool {
 	if queryPattern.MatchString(command) {
@@ -205,6 +225,11 @@ func (b *BrokerClient) requestWith(ctx context.Context, method, number, command,
 			return uncertain(errors.New("broker response has both result and error"))
 		}
 		// A generic broker error does not state whether an AT write occurred.
+		// The broker's free-form wording is not trusted; only a strict reason
+		// token defined by our own broker is surfaced.
+		if reasonSafe(res.Reason) {
+			return uncertain(fmt.Errorf("broker rejected or failed request (%s)", res.Reason))
+		}
 		return uncertain(errors.New("broker rejected or failed request"))
 	}
 	if res.Result == nil {

@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,6 +87,58 @@ func (c *incomingPolicyCell) RejectIncoming(_ context.Context, event gateway.Inc
 	return nil
 }
 func (c *incomingPolicyCell) IncomingEnded(context.Context) (bool, error) { return false, nil }
+
+type outgoingEndedCell struct{ *incomingPolicyCell }
+
+func (c *outgoingEndedCell) OutgoingEnded(context.Context) (bool, error) { return true, nil }
+
+type blockingMediaReader struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (r *blockingMediaReader) Read([]byte) (int, error) {
+	<-r.closed
+	return 0, io.EOF
+}
+func (r *blockingMediaReader) Close() error { r.once.Do(func() { close(r.closed) }); return nil }
+
+type contextAudio struct{ closed atomic.Bool }
+
+func (a *contextAudio) Capture(ctx context.Context, _ []int16) (int, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+func (a *contextAudio) Inject(ctx context.Context, _ []int16) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (a *contextAudio) Close() error { a.closed.Store(true); return nil }
+
+func TestOutgoingBridgeStopsOnLeaseConfirmedRemoteEnd(t *testing.T) {
+	reader := &blockingMediaReader{closed: make(chan struct{})}
+	modem := &contextAudio{}
+	bridge, err := gateway.NewAudioBridge(&gateway.NegotiatedPCMU{Reader: reader, Writer: io.Discard}, modem, 0, reader.Close)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cell := &outgoingEndedCell{incomingPolicyCell: &incomingPolicyCell{}}
+	r := &gatewayRuntime{cfg: &Config{Broker: BrokerConfig{TimeoutMS: 1000}}, cell: cell}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err = r.runOutgoingBridge(ctx, bridge)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("remote-end cancellation error = %v", err)
+	}
+	select {
+	case <-reader.closed:
+	default:
+		t.Fatal("media reader was not closed")
+	}
+	if !modem.closed.Load() {
+		t.Fatal("modem audio was not closed")
+	}
+}
 
 func TestIncomingHandlerRejectsWhenNoPermittedContact(t *testing.T) {
 	store, err := registrar.New(120*time.Second, 8)

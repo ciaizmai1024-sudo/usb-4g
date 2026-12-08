@@ -6,6 +6,7 @@
 | 能力 | 状态 | 依据 |
 | --- | --- | --- |
 | AT 引擎、PDU/文本短信、分段/UDH、状态报告 | sim+hw | `usb4g` 63 项测试;真机中文/长短信收发记录 |
+| Go SMS GSM 7-bit 字符集与 septet pack/unpack | sim | `internal/sms` 基本/扩展表及 Python golden vectors、确定性随机往返通过；尚无 PDU/UDH、AT 或生产集成 |
 | SMSATBOX 保短信桥(flock、阻断 `AT+CMGD`、`+CLIP` 由 `+CLCC` 推导) | hw | 部署的 `smsatbox-serial-bridge.py`,桥与 SMSATBOX active,短信在收发 |
 | AT broker IPC(`call.incoming`/`call.answer`/`call.reject`/status/dial/hangup) | sim+HW(出呼；远端结束修复待复测) | PTY 覆盖 event-bound ATA/CHUP、CLCC/lease、已绑定出呼的 `NO CARRIER`→空 CLCC→lease release；Go client/controller 与 Python broker 测试通过。真实出呼曾在 `NO CARRIER` 时触发 broker 停机；修复后的硬件行为未验证。入呼未做硬件验证。
 | broker 真实设备模式(`--real-device`,字符设备校验、flock、代际绑定) | HW(一次窗口) | Ubuntu 上成功取得 `/dev/ttyUSB2` 独占；generation 与 USB 接口绑定；一次呼出后 CLCC 空闲确认。未验 USB 重连及 SMS owner 协同 |

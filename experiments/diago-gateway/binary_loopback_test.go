@@ -134,6 +134,14 @@ while True:
 	if ready, e := bufio.NewReader(brokerOut).ReadString('\n'); e != nil || !strings.HasPrefix(ready, "FAKE_APP_PTY=") {
 		t.Fatalf("broker start %q %v", ready, e)
 	}
+	incomingClient, e := NewBrokerClient(socket, time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	incoming, e := incomingClient.IncomingCall(ctx)
+	if e != nil || incoming.State != "none" || incoming.Generation == "" {
+		t.Fatalf("unexpected initial incoming-call snapshot: %+v, %v", incoming, e)
+	}
 
 	sipPort := freePort(t, "udp4")
 	statusPort := freePort(t, "tcp4")

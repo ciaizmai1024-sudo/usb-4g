@@ -62,12 +62,51 @@ type BrokerStatus struct {
 	UncertainReason string
 }
 
+// IncomingCall is the broker's latest normalized incoming-call snapshot.
+// Caller is validated dialable-style text or empty; keep it out of logs.
+type IncomingCall struct {
+	EventID    string
+	State      string
+	Caller     string
+	Generation string
+}
+
 func stringPointer(v *string) string {
 	if v == nil {
 		return ""
 	}
 	return *v
 }
+
+// IncomingCall reads the broker's latest read-only URC snapshot. It does not
+// answer, reserve or otherwise change modem call state.
+func (b *BrokerClient) IncomingCall(ctx context.Context) (IncomingCall, error) {
+	res, err := b.request(ctx, "call.incoming", "")
+	if err != nil {
+		return IncomingCall{}, err
+	}
+	if res.Final != "" || res.Calls != nil || res.Lines != nil || res.Lease != "" || res.LeaseReleased || res.DialPending ||
+		res.UncertainReason != nil || res.Connected != nil || res.Ambiguous != nil || res.LeasePresent != nil ||
+		res.EventID == nil || res.EventState == nil || res.Caller == nil || res.Generation == "" {
+		return IncomingCall{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid incoming-call snapshot"))
+	}
+	event := IncomingCall{EventID: *res.EventID, State: *res.EventState, Caller: *res.Caller, Generation: res.Generation}
+	switch event.State {
+	case "none", "busy":
+		if event.EventID != "" || event.Caller != "" {
+			return IncomingCall{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid empty incoming-call snapshot"))
+		}
+	case "ringing", "ended":
+		if !incomingEventIDPattern.MatchString(event.EventID) || (event.Caller != "" && !allowedNumber.MatchString(event.Caller)) {
+			return IncomingCall{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid incoming-call identity"))
+		}
+	default:
+		return IncomingCall{}, errors.Join(ErrBrokerOutcomeUncertain, errors.New("invalid incoming-call state"))
+	}
+	return event, nil
+}
+
+var incomingEventIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 func (b *BrokerClient) Status(ctx context.Context) (BrokerStatus, error) {
 	res, err := b.request(ctx, "modem.status", "")
@@ -100,6 +139,9 @@ type brokerResult struct {
 	Connected       *bool    `json:"connected,omitempty"`
 	Ambiguous       *bool    `json:"ambiguous,omitempty"`
 	LeasePresent    *bool    `json:"lease_present,omitempty"`
+	EventID         *string  `json:"event_id"`
+	EventState      *string  `json:"state"`
+	Caller          *string  `json:"caller"`
 }
 type brokerResponse struct {
 	ID     uint64        `json:"id"`

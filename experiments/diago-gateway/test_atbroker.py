@@ -145,6 +145,48 @@ class BrokerTest(unittest.TestCase):
         for i,name in enumerate(['call.answer','event.subscribe']):
             self.request(i,name);self.assertIn('disabled',json.loads(self.client.recv(4096))['error'])
         self.assertEqual(self.read(self.master,b'\r',.1),b'')
+    def test_incoming_urc_snapshot_is_structured_and_read_only(self):
+        self.request(80,'call.incoming')
+        empty=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(empty['state'],'none');self.assertEqual(empty['caller'],'')
+        self.assertEqual(empty['generation'],self.b.generation)
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
+
+        os.write(self.master,b'\r\nRING\r\n')
+        self.assertIn(b'RING',self.read(self.app,b'RING'))
+        self.request(81,'call.incoming')
+        ringing=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(ringing['state'],'ringing');self.assertEqual(ringing['caller'],'')
+        self.assertEqual(len(ringing['event_id']),32)
+
+        os.write(self.master,b'\r\n+CRING: VOICE\r\n+CLIP: "+12025550123",145\r\n')
+        self.assertIn(b'+CLIP:',self.read(self.app,b'+CLIP:'))
+        self.request(82,'call.incoming')
+        identified=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(identified['event_id'],ringing['event_id'])
+        self.assertEqual(identified['caller'],'+12025550123')
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
+
+        os.write(self.master,b'\r\n+CEND: 1\r\n')
+        self.assertIn(b'+CEND:',self.read(self.app,b'+CEND:'))
+        self.request(83,'call.incoming')
+        ended=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(ended['event_id'],ringing['event_id'])
+        self.assertEqual(ended['state'],'ended')
+        self.assertEqual(ended['caller'],'+12025550123')
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
+        self.b.incoming_call['ended_at']-=31
+        self.request(85,'call.incoming')
+        expired=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(expired['state'],'none');self.assertEqual(expired['caller'],'')
+
+    def test_incoming_snapshot_filters_untrusted_caller_id(self):
+        os.write(self.master,b'\r\n+CLIP: "123;ATD10010",145\r\n')
+        self.assertIn(b'+CLIP:',self.read(self.app,b'+CLIP:'))
+        self.request(84,'call.incoming')
+        event=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(event['state'],'ringing');self.assertEqual(event['caller'],'')
+        self.assertEqual(self.read(self.master,b'ATD',.1),b'')
     def test_call_lease_round_trip_closes_confirmed(self):
         self.request(200,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
         os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
@@ -209,6 +251,10 @@ class BrokerTest(unittest.TestCase):
         self.request(210,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
         os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
         os.write(self.master,b'\r\nOK\r\n');token=json.loads(self.client.recv(4096))['result']['lease']
+        self.request(211,'call.incoming')
+        incoming=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(incoming['state'],'busy');self.assertEqual(incoming['caller'],'')
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
         second=socket.socket(socket.AF_UNIX);second.settimeout(2);second.connect(self.path)
         second.sendall(json.dumps({'id':1,'method':'call.status'}).encode()+b'\n')
         self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')

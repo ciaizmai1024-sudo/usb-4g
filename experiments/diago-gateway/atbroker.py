@@ -5,8 +5,9 @@ holds the port. Call support is one configured number only; there is no SMS
 application protocol or configuration sequence in real mode yet, so it is not
 a production replacement for the running SMSATBOX bridge.
 
-Optional dial/hangup is restricted to one configured number. Answer, SIM delete
-and general AT APIs are absent. The broker exposes a PTY for a fake app and a
+Optional dial/hangup is restricted to one configured number. A read-only
+incoming URC snapshot is available to the current-UID Unix client; answer, SIM
+delete and general AT APIs are absent. The broker exposes a PTY for a fake app and a
 root/current-UID Unix socket. It is intentionally fail-closed after ambiguous
 CMGS, timeout, or device generation change. Do not replace the running
 SMSATBOX bridge with this harness: real mode performs no SMS initialization or
@@ -88,6 +89,8 @@ def command_allowed(cmd,mode='strict'):
     return not any(b in cmd for b in blocked)
 URC_PREFIX=(b'+CMTI:',b'+CMT:',b'+CDS:',b'+CBM:',b'+CLIP:',b'+CRING:',b'+CEND:',b'+CCWA:',b'+CREG:',b'+CEREG:',b'+CGEV:',b'+CLCC:')
 CLCC_CORE=re.compile(rb'^\+CLCC:\s*([0-9]{1,3})\s*,\s*([01])\s*,\s*([0-5])\s*,\s*([0-9]{1,2})\s*,\s*([01])(?:\s*,|\s*$)')
+CLIP_NUMBER=re.compile(rb'^\+CLIP:\s*"(\+?[0-9]{3,15})"\s*(?:,|$)')
+CRING_VOICE=re.compile(rb'^\+CRING:\s*VOICE(?:\s*,|\s*$)')
 
 @dataclass
 class Transaction:
@@ -153,6 +156,10 @@ class Broker:
         # owns the pending hangup confirmation, which is what makes a released
         # call confirmable instead of permanently uncertain.
         self.call_lease=None;self.generation=None;self.hangup_requested=False
+        # Latest normalized incoming-call snapshot. Caller ID is kept only in
+        # memory and is returned to the same-UID Go gateway only after strict
+        # numeric validation; raw URC text is never exposed through IPC.
+        self.incoming_call=None
         self.sel=selectors.DefaultSelector();self.clients={};self.queue=deque();self.active=None
         self.appbuf=bytearray();self.modbuf=bytearray();self.appout=bytearray();self.modout=bytearray()
         self.ambiguous=False;self.failed=None;self.closed=False;self.sms_continuation=False;self.app_deadline=None
@@ -228,6 +235,35 @@ class Broker:
         pid,uid,_=struct.unpack('3i',c.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
         if uid!=os.geteuid():c.close();return
         self.clients[c]={'in':bytearray(),'out':bytearray(),'busy':False,'pid':pid,'start':self.process_start(pid),'releases':[]};self.sel.register(c,selectors.EVENT_READ,'client')
+    def incoming_urc(self,line):
+        now=time.monotonic()
+        starts=(line==b'RING' or CRING_VOICE.match(line) is not None or
+                line.startswith((b'+CLIP:',b'+CCWA:')))
+        ends=(line.startswith(b'+CEND:') or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'))
+        if starts:
+            current=self.incoming_call
+            if current is None or current['state']!='ringing' or now-current['started']>180:
+                current={'id':secrets.token_hex(16),'state':'ringing','caller':'','started':now}
+                self.incoming_call=current
+            if line.startswith(b'+CLIP:'):
+                match=CLIP_NUMBER.match(line)
+                current['caller']=match.group(1).decode('ascii') if match else ''
+        elif ends and self.incoming_call is not None and self.incoming_call['state']=='ringing':
+            self.incoming_call['state']='ended';self.incoming_call['ended_at']=now
+
+    def expire_incoming_event(self):
+        current=self.incoming_call
+        if current is not None and current['state']=='ended' and time.monotonic()-current.get('ended_at',time.monotonic())>30:
+            self.incoming_call=None
+    def incoming_snapshot(self):
+        if self.dial_started or self.call_lease or self.call_foreign or self.call_identity_uncertain:
+            return {'event_id':'','state':'busy','caller':''}
+        self.expire_incoming_event()
+        current=self.incoming_call
+        if current is None:
+            return {'event_id':'','state':'none','caller':''}
+        return {'event_id':current['id'],'state':current['state'],'caller':current['caller']}
+
     def request(self,c,line):
         try:
             obj=json.loads(line)
@@ -241,8 +277,15 @@ class Broker:
                 self.drop(c);return
             if not isinstance(method,str):raise ValueError()
             if method=='modem.status':
-                if 'number' in obj:raise ValueError()
+                if set(obj)!={'id','method'}:raise ValueError()
                 self.reply(c,{'id':ident,'result':{'connected':self.failed is None,'ambiguous':self.ambiguous,'generation':self.generation or '','lease_present':self.call_lease is not None,'uncertain_reason':self.call_uncertain_reason}});return
+            if method=='call.incoming':
+                if set(obj)!={'id','method'}:raise ValueError()
+                if self.failed or self.ambiguous or not self.identity_ok():
+                    self.reply(c,{'id':ident,'error':'serial state unavailable'});return
+                event=self.incoming_snapshot()
+                event['generation']=self.generation or ''
+                self.reply(c,{'id':ident,'result':event});return
             if method=='at.query':
                 # Read-only queries stay available while a call is active and
                 # even while hangup confirmation is pending; they never change
@@ -360,6 +403,7 @@ class Broker:
             if line.startswith((b'+CMT:',b'+CDS:',b'+CBM:')):
                 self.sms_continuation=True;self.appout.extend(wire);continue
             if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CEND:',b'+CCWA:')) or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'):
+                self.incoming_urc(line)
                 self.call_urc_epoch+=1
                 if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CCWA:')):
                     self.call_activity_epoch+=1
@@ -579,6 +623,7 @@ class Broker:
                         else:self.fail(kind+' disconnected');self.closed=True;break
                 if self.app_deadline and time.monotonic()>self.app_deadline:self.fail('partial app command timeout');self.app_deadline=None
                 if self.active and time.monotonic()>self.active.deadline:self.fail('transaction timeout')
+                self.expire_incoming_event()
                 self.guard_owner()
                 if len(self.appout)>65536 or len(self.modout)>65536:self.fail('output queue overflow');self.closed=True;continue
                 if self.active and self.active.method=='call.dial' and self.active.stage=='dial' and not self.dial_started:

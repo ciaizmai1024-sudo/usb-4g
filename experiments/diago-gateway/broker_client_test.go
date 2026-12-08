@@ -40,6 +40,38 @@ func fakeBroker(t *testing.T, fn func(brokerRequest) string) string {
 	}()
 	return path
 }
+func TestBrokerIncomingCallSnapshotValidation(t *testing.T) {
+	for i, tc := range []struct {
+		result string
+		want   IncomingCall
+		bad    bool
+	}{
+		{`{"state":"none","event_id":"","caller":"","generation":"g1"}`, IncomingCall{State: "none", Generation: "g1"}, false},
+		{`{"state":"ringing","event_id":"0123456789abcdef0123456789abcdef","caller":"+12025550123","generation":"g1"}`, IncomingCall{EventID: "0123456789abcdef0123456789abcdef", State: "ringing", Caller: "+12025550123", Generation: "g1"}, false},
+		{`{"state":"busy","event_id":"","caller":"","generation":"g1"}`, IncomingCall{State: "busy", Generation: "g1"}, false},
+		{`{"state":"ringing","event_id":"bad","caller":"+12025550123","generation":"g1"}`, IncomingCall{}, true},
+		{`{"state":"ringing","event_id":"0123456789abcdef0123456789abcdef","caller":"ATD10010","generation":"g1"}`, IncomingCall{}, true},
+		{`{"state":"unknown","event_id":"","caller":"","generation":"g1"}`, IncomingCall{}, true},
+		{`{"state":"none","event_id":"","caller":"","generation":""}`, IncomingCall{}, true},
+		{`{"state":"none","event_id":"","generation":"g1"}`, IncomingCall{}, true},
+	} {
+		t.Run(fmt.Sprintf("case-%d", i), func(t *testing.T) {
+			path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":%s}`, r.ID, tc.result) })
+			client, err := NewBrokerClient(path, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			event, err := client.IncomingCall(context.Background())
+			if (err != nil) != tc.bad {
+				t.Fatalf("IncomingCall() = %#v, %v", event, err)
+			}
+			if err == nil && event != tc.want {
+				t.Fatalf("IncomingCall() = %#v, want %#v", event, tc.want)
+			}
+		})
+	}
+}
+
 func TestBrokerClientStructuredAndMismatchedID(t *testing.T) {
 	path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[]}}`, r.ID) })
 	b, e := NewBrokerClient(path, time.Second)

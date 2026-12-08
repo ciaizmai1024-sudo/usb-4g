@@ -8,10 +8,12 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -21,6 +23,8 @@ import (
 	"github.com/emiago/diago/media"
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
+
+	gateway "example.com/usb4g/diago-gateway"
 )
 
 func main() {
@@ -32,6 +36,7 @@ func main() {
 	seconds := flag.Int("seconds", 20, "how long to stay off-hook after the call is answered")
 	wait := flag.Int("wait-seconds", 120, "how long to wait for the gateway to answer, including its retries")
 	record := flag.String("record", "", "write the received encoded audio here")
+	tone := flag.Int("tone", 0, "send a sine tone at this frequency in Hz (0 sends PCMU silence)")
 	flag.Parse()
 
 	if *to == "" || *passwordFile == "" {
@@ -120,6 +125,25 @@ func main() {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	silence := bytes160(0xff)
+	// A tone makes the round trip measurable: the recording written by this
+	// client must contain the same frequency when the media path works.
+	phase := 0.0
+	toneFrame := func() ([]byte, error) {
+		pcm := make([]byte, 320)
+		for i := 0; i < 160; i++ {
+			phase += 2 * math.Pi * float64(*tone) / 8000
+			if phase > 2*math.Pi {
+				phase -= 2 * math.Pi
+			}
+			s := int16(9000 * math.Sin(phase))
+			binary.LittleEndian.PutUint16(pcm[i*2:], uint16(s))
+		}
+		out := make([]byte, 160)
+		if e := gateway.EncodePCMU(out, pcm); e != nil {
+			return nil, e
+		}
+		return out, nil
+	}
 	sent := 0
 	deadline := time.After(time.Duration(*seconds) * time.Second)
 loop:
@@ -130,7 +154,15 @@ loop:
 		case <-deadline:
 			break loop
 		case <-ticker.C:
-			if _, err = writer.Write(silence); err != nil {
+			payload := silence
+			if *tone > 0 {
+				payload, err = toneFrame()
+				if err != nil {
+					log.Printf("tone: %v", err)
+					break loop
+				}
+			}
+			if _, err = writer.Write(payload); err != nil {
 				log.Printf("write: %v", err)
 				break loop
 			}

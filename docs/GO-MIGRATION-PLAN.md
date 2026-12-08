@@ -17,7 +17,7 @@
 2. **平台抽象**：定义 Go `Device`/`SerialPort`、modem generation、探测器、热插拔事件及可取消生命周期；Linux 专用 syscall 分离，其他平台明确 fail closed。不得固定 `/dev/ttyUSB*` 或 Raspberry Pi 系统路径。
 3. **AT 核心和假设备**：实现有界 AT 事务、URC/续行分类、超时与迟到终结行隔离、单 owner；用 PTY/fake modem 验证。`CMGS` 最终响应未知时仍 fail closed。
 4. **Python broker 迁移**：逐项对照 `atbroker.py` 的 IPC schema、peer credentials、设备身份/generation、lease、cleanup 和现有测试。Go broker 先限 PTY；等价证据完成前不替换生产 broker 或 Python SMS owner。
-5. **短信库迁移**：逐项移植 GSM 7-bit/UCS-2、地址、PDU、UDH 分段/拼接、状态报告和 CLI，以 Python 固定向量及属性/模糊测试比对；保留发送/删除显式操作保护。当前 Go `internal/sms` 仅有隔离的 GSM 7-bit 字符集与 septet pack/unpack，不能用于生产短信。
+5. **短信库迁移**：逐项移植 GSM 7-bit/UCS-2、地址、PDU、UDH 分段/拼接、状态报告和 CLI，以 Python 固定向量及属性/模糊测试比对；保留发送/删除显式操作保护。当前 Go `internal/sms` 仅有隔离的 GSM 7-bit 字符集/septet pack-unpack 与半字节数字编码，不能用于生产短信。
 6. **统一应用与部署**：组合 SIP/Diago、broker、短信 API、设备发现及服务管理为可配置纯 Go 二进制；目标系统兼容测试和回滚方案齐备后再调整部署方式。
 7. **跨平台和硬件阶段**：交叉构建 linux/amd64、arm64、armv7、armv6、mipsle、riscv64；验证 Raspberry Pi OS、Ubuntu、Debian、OpenWrt、ImmortalWrt 的设备发现/热插拔/权限差异。Pi 3B 真实硬件验收单独记录，模拟结果不得代替。
 

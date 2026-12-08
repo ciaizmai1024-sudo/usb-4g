@@ -29,6 +29,29 @@ func (f *fakeController) Hangup(context.Context) error {
 	return f.hangErr
 }
 func (f *fakeController) ConfirmIdleAfterHangup(context.Context) error { return f.afterErr }
+func TestAttemptsReportOnlyTheCurrentRun(t *testing.T) {
+	f := &fakeController{activeErr: errors.New("no active state")}
+	c, err := NewOutboundCoordinator("123456789", 30*time.Second, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.RunRetry(context.Background(), "123456789", 1, 0, func(context.Context) error { return nil }); err == nil {
+		t.Fatal("first attempt unexpectedly succeeded")
+	}
+	if c.Attempts() != 1 || c.TotalAttempts() != 1 {
+		t.Fatalf("first run: in=%d total=%d", c.Attempts(), c.TotalAttempts())
+	}
+	if err = c.RunRetry(context.Background(), "123456789", 1, 0, func(context.Context) error { return nil }); err == nil {
+		t.Fatal("second attempt unexpectedly succeeded")
+	}
+	if c.Attempts() != 1 {
+		t.Fatalf("a later call must not inherit the earlier count: %d", c.Attempts())
+	}
+	if c.TotalAttempts() != 2 {
+		t.Fatalf("lifetime attempts: %d", c.TotalAttempts())
+	}
+}
+
 func TestCoordinatorOneShotAndCleanup(t *testing.T) {
 	f := &fakeController{}
 	c, _ := NewOutboundCoordinator("123456789", 30*time.Second, f)

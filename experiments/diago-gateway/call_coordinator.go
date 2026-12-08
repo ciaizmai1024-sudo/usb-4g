@@ -74,6 +74,9 @@ type OutboundCoordinator struct {
 	attemptDial   bool
 	attemptActive bool
 	attemptCount  int
+	// attemptsInRun counts only the attempts made by the most recent RunRetry, so
+	// diagnostics do not blend separate SIP dialogs into one call sequence.
+	attemptsInRun int
 }
 
 func NewOutboundCoordinator(number string, max time.Duration, cell CellController) (*OutboundCoordinator, error) {
@@ -104,6 +107,7 @@ func (c *OutboundCoordinator) Run(ctx context.Context, number string, media func
 	c.attemptDial = false
 	c.attemptActive = false
 	c.attemptCount++
+	c.attemptsInRun++
 	if c.OnAttempt != nil {
 		c.OnAttempt(c.attemptCount)
 	}
@@ -184,6 +188,7 @@ func (c *OutboundCoordinator) RunRetry(ctx context.Context, number string, attem
 		gap = 0
 	}
 	var last error
+	c.attemptsInRun = 0
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
 			select {
@@ -211,6 +216,15 @@ func (c *OutboundCoordinator) RunRetry(ctx context.Context, number string, attem
 
 // Attempts reports how many call attempts the last RunRetry made.
 func (c *OutboundCoordinator) Attempts() int {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	return c.attemptsInRun
+}
+
+// TotalAttempts reports every attempt made by this coordinator since startup.
+// The gateway keeps the one-shot destination per process, so the total is the
+// number of dial authorisations that were consumed.
+func (c *OutboundCoordinator) TotalAttempts() int {
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
 	return c.attemptCount

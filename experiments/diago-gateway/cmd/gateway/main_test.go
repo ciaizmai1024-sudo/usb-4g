@@ -150,6 +150,23 @@ func TestDialAllowedMatrix(t *testing.T) {
 	}
 }
 
+func TestErrDetailMasksIdentifiers(t *testing.T) {
+	err := errors.New(`dial unconfirmed: ATD 18811939349 to 10010 ram 0x802B06A8 generation deadbeefcafe1234 ` + strings.Repeat("x", 400))
+	detail := errDetail(err)
+	if strings.Contains(detail, "18811939349") || strings.Contains(detail, "802B06A8") || strings.Contains(detail, "deadbeefcafe") {
+		t.Fatalf("identifier leaked: %q", detail)
+	}
+	if !strings.Contains(detail, "dial unconfirmed") || !strings.Contains(detail, "N") {
+		t.Fatalf("detail lost meaning: %q", detail)
+	}
+	if len(detail) > 230 {
+		t.Fatalf("detail not bounded: %d", len(detail))
+	}
+	if errDetail(nil) != "" {
+		t.Fatal("nil error must produce no detail")
+	}
+}
+
 func TestATEchoAndResponseMapping(t *testing.T) {
 	value, err := atLinesToText("AT+CGMR", []string{"", "+CGMR: ML307A-DSLN-MTSH1S00", ""})
 	if err != nil || value != "ML307A-DSLN-MTSH1S00" {

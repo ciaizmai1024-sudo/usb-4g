@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	goruntime "runtime"
 	"strconv"
 	"strings"
@@ -222,16 +223,17 @@ type gatewayRuntime struct {
 	allowRealDial    bool
 	oneShotConfirmed bool
 
-	line       sync.Mutex
-	accepted   atomic.Uint64
-	denied     atomic.Uint64
-	regCount   atomic.Uint64
-	packetsIn  atomic.Uint64
-	packetsOut atomic.Uint64
-	lastErr    atomic.Value
-	lastCall   atomic.Value
-	wg         sync.WaitGroup
-	closed     atomic.Bool
+	line          sync.Mutex
+	accepted      atomic.Uint64
+	denied        atomic.Uint64
+	regCount      atomic.Uint64
+	packetsIn     atomic.Uint64
+	packetsOut    atomic.Uint64
+	lastErr       atomic.Value
+	lastErrDetail atomic.Value
+	lastCall      atomic.Value
+	wg            sync.WaitGroup
+	closed        atomic.Bool
 }
 
 // middleware enforces the LAN boundary on every request and digest auth on
@@ -390,24 +392,24 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 		time.Duration(r.cfg.Call.RetryGapSeconds)*time.Second, func(run context.Context) error {
 			med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
 			if err != nil {
-				return err
+				return fmt.Errorf("sip answer: %w", err)
 			}
 			r.accepted.Add(1)
 			adapted, err := gateway.NewNegotiatedPCMU(med)
 			if err != nil {
 				_ = med.Close()
-				return err
+				return fmt.Errorf("codec negotiation: %w", err)
 			}
 			modem, err := r.openModemAudio(run)
 			if err != nil {
 				_ = med.Close()
-				return err
+				return fmt.Errorf("modem audio: %w", err)
 			}
 			bridge, err := gateway.NewAudioBridge(adapted, modem, r.cfg.Audio.CaptureChannel, med.Close)
 			if err != nil {
 				_ = med.Close()
 				_ = modem.Close()
-				return err
+				return fmt.Errorf("audio bridge: %w", err)
 			}
 			began := time.Now()
 			runErr := bridge.Run(run)
@@ -424,9 +426,8 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 			return runErr
 		})
 	if err != nil {
-		if attempts := r.coord.Attempts(); attempts > 1 {
-			r.log.Info("call attempts exhausted", "attempts", attempts)
-		}
+		r.log.Info("call attempt finished", "attempts_in_call", r.coord.Attempts(),
+			"attempts_total", r.coord.TotalAttempts())
 		r.record(err)
 	} else {
 		r.log.Info("call completed")
@@ -484,8 +485,33 @@ func (r *gatewayRuntime) openModemAudio(ctx context.Context) (gateway.ModemAudio
 	})
 }
 func (r *gatewayRuntime) record(err error) {
-	r.lastErr.Store(fmt.Sprint(err))
-	r.log.Info("call ended with error", "err", classify(err))
+	label := classify(err)
+	detail := errDetail(err)
+	r.lastErr.Store(label)
+	r.lastErrDetail.Store(detail)
+	// The label is stable for dashboards; the detail is masked so a subscriber
+	// number, IMEI or RAM address cannot reach the log or the status endpoint.
+	r.log.Info("call ended with error", "err", label, "detail", detail)
+}
+
+var (
+	digitRun = regexp.MustCompile(`[0-9]{4,}`)
+	hexRun   = regexp.MustCompile(`(?i)0x[0-9a-f]{4,}`)
+	bareHex  = regexp.MustCompile(`(?i)\b[0-9a-f]{8,}\b`)
+)
+
+// errDetail keeps a failure useful for diagnosis without exposing identifiers.
+func errDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := hexRun.ReplaceAllString(err.Error(), "H")
+	s = bareHex.ReplaceAllString(s, "H")
+	s = digitRun.ReplaceAllString(s, "N")
+	if len(s) > 220 {
+		s = s[:220] + "~"
+	}
+	return s
 }
 func (r *gatewayRuntime) wait() { r.wg.Wait() }
 func (r *gatewayRuntime) close() {
@@ -503,20 +529,22 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 	rss, cpu := selfUsage()
 	lastCall, _ := r.lastCall.Load().(map[string]any)
 	lastErr, _ := r.lastErr.Load().(string)
+	lastDetail, _ := r.lastErrDetail.Load().(string)
 	body := map[string]any{
-		"mode":          r.cfg.Mode,
-		"uptime_s":      int(time.Since(r.started).Seconds()),
-		"accepted":      r.accepted.Load(),
-		"denied":        r.denied.Load(),
-		"registrations": r.regCount.Load(),
-		"rtp_in":        r.packetsIn.Load(),
-		"rtp_out":       r.packetsOut.Load(),
-		"last_error":    lastErr,
-		"last_call":     lastCall,
-		"rss_kb":        rss,
-		"cpu_ms":        cpu,
-		"dial_allowed":  r.dialAllowed(),
-		"goroutines":    goruntime.NumGoroutine(),
+		"mode":              r.cfg.Mode,
+		"uptime_s":          int(time.Since(r.started).Seconds()),
+		"accepted":          r.accepted.Load(),
+		"denied":            r.denied.Load(),
+		"registrations":     r.regCount.Load(),
+		"rtp_in":            r.packetsIn.Load(),
+		"rtp_out":           r.packetsOut.Load(),
+		"last_error":        lastErr,
+		"last_error_detail": lastDetail,
+		"last_call":         lastCall,
+		"rss_kb":            rss,
+		"cpu_ms":            cpu,
+		"dial_allowed":      r.dialAllowed(),
+		"goroutines":        goruntime.NumGoroutine(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := jsonEncode(w, body); err != nil {

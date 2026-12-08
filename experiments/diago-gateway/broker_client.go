@@ -117,6 +117,25 @@ var (
 	callLeasePattern       = regexp.MustCompile(`^[0-9a-f]{24}$`)
 )
 
+// RejectIncoming rejects exactly the still-ringing event snapshot. A schema,
+// transport, or broker failure is uncertain; do not blindly repeat CHUP.
+func (b *BrokerClient) RejectIncoming(ctx context.Context, eventID string) (string, error) {
+	if !incomingEventIDPattern.MatchString(eventID) {
+		return "", errors.New("invalid incoming event ID")
+	}
+	res, err := b.requestWithEvent(ctx, "call.reject", "", "", "", eventID)
+	if err != nil {
+		return "", err
+	}
+	if res.Final != "OK" || res.Calls == nil || len(res.Calls) != 0 || res.Lease != "" || res.Generation == "" ||
+		res.LeaseReleased || res.DialPending || res.IncomingEnded || res.Lines != nil || res.UncertainReason != nil ||
+		res.Connected != nil || res.Ambiguous != nil || res.LeasePresent != nil || res.EventID != nil ||
+		res.EventState != nil || res.Caller != nil {
+		return "", errors.Join(ErrBrokerOutcomeUncertain, errors.New("incoming reject result unexpected"))
+	}
+	return res.Generation, nil
+}
+
 // AnswerIncoming answers exactly the still-ringing event snapshot and returns
 // its broker lease. The result is uncertain on transport or schema failure;
 // never blindly retry ATA after such an error.

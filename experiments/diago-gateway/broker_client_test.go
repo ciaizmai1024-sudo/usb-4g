@@ -105,6 +105,38 @@ func TestBrokerAnswerIncomingValidatesIdentityAndLease(t *testing.T) {
 	}
 }
 
+func TestBrokerRejectIncomingValidatesEventAndIdleConfirmation(t *testing.T) {
+	const eventID = "0123456789abcdef0123456789abcdef"
+	requestCh := make(chan brokerRequest, 1)
+	path := fakeBroker(t, func(r brokerRequest) string {
+		requestCh <- r
+		return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"generation":"g1"}}`, r.ID)
+	})
+	client, err := NewBrokerClient(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generation, err := client.RejectIncoming(context.Background(), eventID)
+	if err != nil || generation != "g1" {
+		t.Fatalf("RejectIncoming() = %q, %v", generation, err)
+	}
+	request := <-requestCh
+	if request.Method != "call.reject" || request.EventID != eventID {
+		t.Fatalf("reject request not bound to event: %#v", request)
+	}
+	if _, err = client.RejectIncoming(context.Background(), "bad"); err == nil {
+		t.Fatal("invalid event ID accepted")
+	}
+
+	badPath := fakeBroker(t, func(r brokerRequest) string {
+		return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":["+CLCC: 1,1,4,0,0"],"generation":"g1"}}`, r.ID)
+	})
+	badClient, _ := NewBrokerClient(badPath, time.Second)
+	if _, err = badClient.RejectIncoming(context.Background(), eventID); !errors.Is(err, ErrBrokerOutcomeUncertain) {
+		t.Fatalf("non-idle reject accepted: %v", err)
+	}
+}
+
 func TestBrokerClientStructuredAndMismatchedID(t *testing.T) {
 	path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[]}}`, r.ID) })
 	b, e := NewBrokerClient(path, time.Second)

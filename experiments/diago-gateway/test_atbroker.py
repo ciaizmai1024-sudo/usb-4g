@@ -145,6 +145,8 @@ class BrokerTest(unittest.TestCase):
     def test_unsafe_methods_disabled(self):
         self.request(79,'call.answer')
         self.assertEqual(json.loads(self.client.recv(4096))['error'],'invalid incoming event')
+        self.request(77,'call.reject')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'invalid incoming event')
         self.request(78,'event.subscribe')
         self.assertIn('disabled',json.loads(self.client.recv(4096))['error'])
         self.assertEqual(self.read(self.master,b'\r',.1),b'')
@@ -199,6 +201,32 @@ class BrokerTest(unittest.TestCase):
         event=json.loads(self.client.recv(4096))['result']
         self.assertEqual(event['state'],'ringing');self.assertEqual(event['caller'],'')
         self.assertEqual(self.read(self.master,b'ATD',.1),b'')
+    def test_call_reject_stale_event_does_not_send_chup(self):
+        os.write(self.master,b'\r\nRING\r\n')
+        self.assertIn(b'RING',self.read(self.app,b'RING'))
+        self.request(186,'call.reject',event_id='0'*32)
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'incoming call unavailable')
+        self.assertEqual(self.read(self.master,b'\r',.1),b'')
+        self.assertFalse(self.b.failed)
+
+    def test_call_reject_requires_event_clcc_and_confirmed_idle(self):
+        os.write(self.master,b'\r\nRING\r\n+CLIP: "+12025550123",145\r\n')
+        self.assertIn(b'+CLIP:',self.read(self.app,b'+CLIP:'))
+        self.request(189,'call.incoming')
+        event=json.loads(self.client.recv(4096))['result']
+        self.request(188,'call.reject',event_id=event['event_id'])
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 2,1,4,0,0,"+12025550123",145\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r')
+        os.write(self.master,b'\r\nNO CARRIER\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        result=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(result['final'],'OK');self.assertEqual(result['calls'],[])
+        self.assertEqual(result['generation'],self.b.generation)
+        self.assertEqual(self.b.incoming_call['state'],'ended')
+        self.assertFalse(self.b.dial_started);self.assertIsNone(self.b.call_lease)
+
     def test_call_answer_requires_clcc_identity_then_lease_hangup(self):
         os.write(self.master,b'\r\nRING\r\n+CLIP: "+12025550123",145\r\n')
         self.assertIn(b'+CLIP:',self.read(self.app,b'+CLIP:'))

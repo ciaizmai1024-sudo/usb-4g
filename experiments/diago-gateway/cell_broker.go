@@ -153,6 +153,52 @@ func (b *brokerCell) ConfirmIdle(ctx context.Context) error {
 	return nil
 }
 
+// RejectIncoming discards a ringing event only if its generation matches the
+// controller and the broker confirms CHUP plus an empty CLCC. Any uncertainty
+// locks the line rather than allowing a blind reject retry.
+func (b *brokerCell) RejectIncoming(ctx context.Context, event IncomingCall) error {
+	if event.State != "ringing" || !incomingEventIDPattern.MatchString(event.EventID) || event.Generation == "" {
+		return errors.New("invalid incoming call event")
+	}
+	if err := b.locked(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	if b.lease != "" || b.answering {
+		b.mu.Unlock()
+		return errors.New("cellular call already active or answering")
+	}
+	if b.generation != "" && b.generation != event.Generation {
+		b.mu.Unlock()
+		return b.fail("incoming event generation changed")
+	}
+	b.answering = true
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.answering = false
+		b.mu.Unlock()
+	}()
+
+	generation, err := b.client.RejectIncoming(ctx, event.EventID)
+	if err != nil {
+		return b.fail("incoming reject outcome uncertain")
+	}
+	if generation != event.Generation {
+		return b.fail("incoming reject generation mismatch")
+	}
+	b.mu.Lock()
+	if b.broken != "" {
+		b.mu.Unlock()
+		return b.fail("incoming reject conflicts with controller state")
+	}
+	if b.generation == "" {
+		b.generation = generation
+	}
+	b.mu.Unlock()
+	return nil
+}
+
 // AnswerIncoming obtains a broker lease only after the broker independently
 // confirms the same ringing event before and after ATA. Any uncertain answer
 // result locks this controller; callers must not retry blindly.

@@ -47,6 +47,33 @@ func TestBrokerCellAnswersOnlyAgainstTheEventGeneration(t *testing.T) {
 	}
 }
 
+func TestBrokerCellRejectsAndChecksGeneration(t *testing.T) {
+	const eventID = "0123456789abcdef0123456789abcdef"
+	var requests atomic.Int32
+	path := fakeBroker(t, func(r brokerRequest) string {
+		requests.Add(1)
+		return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"generation":"g1"}}`, r.ID)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	event := IncomingCall{EventID: eventID, State: "ringing", Generation: "g1"}
+	if err := cell.RejectIncoming(context.Background(), event); err != nil {
+		t.Fatal(err)
+	}
+	if cell.generation != "g1" || cell.answering {
+		t.Fatalf("reject did not preserve generation: %+v", cell)
+	}
+
+	mismatch := newBrokerCell(client)
+	mismatch.generation = "g2"
+	if err := mismatch.RejectIncoming(context.Background(), event); !errors.Is(err, ErrBrokerOutcomeUncertain) {
+		t.Fatalf("generation mismatch was not rejected: %v", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("mismatched event reached broker: %d requests", requests.Load())
+	}
+}
+
 func TestBrokerCellAnswerUncertaintyLocksLine(t *testing.T) {
 	path := fakeBroker(t, func(r brokerRequest) string { return fmt.Sprintf(`{"id":%d,"error":"ambiguous"}`, r.ID) })
 	client, _ := NewBrokerClient(path, time.Second)

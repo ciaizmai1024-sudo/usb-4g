@@ -37,9 +37,9 @@ to a WAN.
 - SIP registration now uses Digest authentication and an in-memory Registrar
   supporting configured accounts, multiple Contacts, expiry, and CSeq checks.
   This is a prototype: bindings are lost on restart and NAT routing is not
-  implemented. The Python broker can answer a PTY-simulated incoming call with
-  an event-bound `ATA`/CLCC lease, but `cmd/gateway` does not yet route that
-  event to a Registrar Contact. No hardware incoming call was tested. See
+  implemented. The Python broker can answer or reject a PTY-simulated incoming call using
+  event-bound `ATA`/`CHUP` and CLCC confirmation; `cmd/gateway` does not yet
+  route events to a Registrar Contact. No hardware incoming call was tested. See
   `../../docs/diago/39-lan-sip-registrar-2026-12-08.md` and
   `../../docs/diago/41-broker-incoming-answer-lease-2026-12-08.md`.
 

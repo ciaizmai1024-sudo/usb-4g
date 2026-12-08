@@ -21,7 +21,7 @@
 | 注入采样率能否高于 4kHz | 证据不足 | pinned 代码只允许向 HAL 采样率地址写 4000 或固件默认 8000,其他值直接拒绝;16k 注入需要重新核算帧几何与缓冲(`docs/diago/35-audio-rate-evidence.md`) |
 | SIP↔蜂窝实时双向媒体帧 | HW(一次短测，未完整验收) | 同一真实通话内 SIP/RTP 双向计数非零：`rtp_rx=396,rtp_tx=390`，AudioBridge `387/390`；媒体约 7.8 秒后 15 秒总预算超时。没有录音/远端听感确认，故可懂度、时延、丢包及持续双工仍未验收 |
 | 采集声道选择正确性 | impl | `capture_channel` 必须显式指定,但 0/1 语义未实测 |
-| 呼入(RING/CRING/CLIP/CLCC → ATA/lease → Registrar Contact INVITE) | broker 部分 sim；E2E 未实现 | Broker `call.answer` 会绑定 event ID，回答前后核对同一 incoming CLCC 方向/状态/身份并返回 generation-bound lease；Go `brokerCell` 可持有 lease 并 PTY 端到端验证挂断/释放。Go SIP 网关尚未消费事件，未做 reject、Contact 路由、媒体桥或硬件呼入测试；详见 `docs/diago/41-broker-incoming-answer-lease-2026-12-08.md` |
+| 呼入(RING/CRING/CLIP/CLCC → ATA/lease → Registrar Contact INVITE) | broker 部分 sim；E2E 未实现 | Broker `call.answer` / `call.reject` 均绑定 event ID 并核验 CLCC；answer 需 lease 管理，reject 需 CHUP 后空闲确认。Go client/controller 与 Python broker PTY 回环通过。Go SIP 网关尚未消费事件，未做 Contact 路由、媒体桥或硬件呼入测试；详见 `docs/diago/41-broker-incoming-answer-lease-2026-12-08.md`、`docs/diago/42-broker-incoming-reject-2026-12-08.md` |
 | 可运行网关命令(echo/mock/real、状态端点、优雅退出) | sim+HW(单次) | PTY 二进制回环通过；Ubuntu real-modem 启动预检/固件匹配通过并承载一次真实呼出。硬件执行超时，不代表完整可靠性验收 |
 | 真实蜂窝拨号(SIP → ATD) | HW(呼叫建立/挂断单次通过，媒体受时限) | Ubuntu 一次授权呼叫：Digest SIP UAC 得到 answered，真实 modem 预检固件匹配；单次呼叫 15 秒预算结束后 gateway 报 timeout。随后 broker `call.status`=`final=OK,calls=[]` 确认空闲。历史 10010 失败案例仍保留；本次非 E2E 语音质量验收 |
 | 短信与通话同时可用(生产 broker) | — | 生产 broker 未实现;窗口内短信会中断 |

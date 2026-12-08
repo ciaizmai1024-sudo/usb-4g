@@ -309,9 +309,9 @@ class Broker:
                 self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method='at.query'));self.pump();return
             number=obj.get('number','')
             if not isinstance(number,str):raise ValueError()
-            if method not in ('call.status','call.dial','call.hangup','call.answer'):
+            if method not in ('call.status','call.dial','call.hangup','call.answer','call.reject'):
                 self.reply(c,{'id':ident,'error':'method disabled in isolated prototype'});return
-            if method=='call.answer':
+            if method in ('call.answer','call.reject'):
                 event_id=obj.get('event_id')
                 if set(obj)!={'id','method','event_id'} or not isinstance(event_id,str) or not re.fullmatch(r'[0-9a-f]{32}',event_id):
                     self.reply(c,{'id':ident,'error':'invalid incoming event'});return
@@ -350,14 +350,14 @@ class Broker:
             if self.sms_continuation and self.active:self.reply(c,{'id':ident,'error':'SMS continuation in progress'});return
             if len(self.queue)>=MAX_QUEUE:self.reply(c,{'id':ident,'error':'queue full'});return
             remote_end=(method=='call.hangup' and self.call_direction==1 and self.call_remote_ended)
-            command = b'AT+CLCC\r' if method in ('call.status','call.dial','call.answer') or remote_end else b'AT+CHUP\r'
+            command = b'AT+CLCC\r' if method in ('call.status','call.dial','call.answer','call.reject') or remote_end else b'AT+CHUP\r'
             if method=='call.dial':
                 self.dial_pending=True
                 self.call_owner_pid=self.clients[c]['pid'];self.call_owner_start=self.clients[c]['start']
             elif method=='call.answer':
                 self.call_owner_pid=self.clients[c]['pid'];self.call_owner_start=self.clients[c]['start']
             self.clients[c]['busy']=True
-            stage='preflight' if method=='call.dial' else ('answer_preflight' if method=='call.answer' else ('incoming_remote_end' if remote_end else ''))
+            stage='preflight' if method=='call.dial' else ('answer_preflight' if method=='call.answer' else ('reject_preflight' if method=='call.reject' else ('incoming_remote_end' if remote_end else '')))
             self.queue.append(Transaction('ipc',command,c,ident,time.monotonic()+TIMEOUT,lines=[],method=method,number=number,stage=stage,lease=presenting,event_id=obj.get('event_id','')));self.pump()
         except (ValueError,TypeError,json.JSONDecodeError):self.reply(c,{'error':'invalid request'})
     def pump(self):
@@ -507,7 +507,7 @@ class Broker:
                 # no safe point until a final arrives; even an arbitrarily late
                 # OK must not be misattributed to a following transaction.
                 self.active=None;self.ambiguous=True;continue
-            if tx and tx.method in ('call.hangup','owner.cleanup') and line==b'NO CARRIER':
+            if tx and tx.method in ('call.hangup','owner.cleanup','call.reject') and line==b'NO CARRIER':
                 continue
             if tx and final:
                 if tx.method=='owner.cleanup':
@@ -517,6 +517,30 @@ class Broker:
                     if tx.lines or tx.urc_epoch!=self.call_activity_epoch:self.fail('owner cleanup idle unconfirmed');continue
                     self.mark_owned_incoming_ended()
                     self.dial_started=False;self.call_deadline=None;self.cleanup_pending=False;self.cleanup_deadline=None;self.hangup_confirming=False;self.call_lease=None;self.call_index=None;self.call_direction=None;self.call_identity_tag=None;self.call_event_id=None;self.call_remote_ended=False;self.hangup_requested=False;self.active=None;self.pump();continue
+                if tx.method=='call.reject' and tx.stage=='reject_preflight':
+                    records=tx.clcc or {}
+                    current=self.incoming_call
+                    valid=(line==b'OK' and len(records)==1 and not tx.abandoned and tx.client in self.clients and
+                           current is not None and current['id']==tx.event_id and current['state']=='ringing')
+                    if valid:
+                        _,record=next(iter(records.items()))
+                        valid=(record[0]==1 and record[1]==4 and record[2]==0 and record[3]==0)
+                    if not valid:
+                        self.reply(tx.client,{'id':tx.ident,'error':'incoming call not confirmed'})
+                        self.active=None;self.pump();continue
+                    tx.stage='reject';tx.command=b'AT+CHUP\r';tx.lines=[];tx.clcc={};tx.deadline=time.monotonic()+TIMEOUT
+                    self.modout.extend(tx.command);continue
+                if tx.method=='call.reject' and tx.stage=='reject':
+                    if line!=b'OK':
+                        self.fail('incoming reject outcome uncertain');continue
+                    tx.stage='reject_confirm';tx.command=b'AT+CLCC\r';tx.lines=[];tx.clcc={};tx.deadline=time.monotonic()+TIMEOUT
+                    self.modout.extend(tx.command);continue
+                if tx.method=='call.reject' and tx.stage=='reject_confirm':
+                    current=self.incoming_call
+                    if line!=b'OK' or tx.clcc or tx.abandoned or tx.client not in self.clients or current is None or current['id']!=tx.event_id or current['state']!='ended':
+                        self.fail('incoming reject confirmation uncertain');continue
+                    self.reply(tx.client,{'id':tx.ident,'result':{'final':'OK','calls':[],'generation':self.generation}})
+                    self.active=None;self.pump();continue
                 if tx.method=='call.answer' and tx.stage=='answer_preflight':
                     records=tx.clcc or {}
                     current=self.incoming_call
@@ -708,6 +732,13 @@ class Broker:
                 self.expire_incoming_event()
                 self.guard_owner()
                 if len(self.appout)>65536 or len(self.modout)>65536:self.fail('output queue overflow');self.closed=True;continue
+                if self.active and self.active.method=='call.reject' and self.active.stage=='reject' and not getattr(self.active,'reject_started',False):
+                    tx=self.active
+                    current=self.incoming_call
+                    if not self.identity_ok() or tx.abandoned or tx.client not in self.clients or current is None or current['id']!=tx.event_id or current['state']!='ringing' or self.modbuf or self.sms_continuation:
+                        self.fail('incoming reject send boundary unconfirmed')
+                    else:
+                        tx.reject_started=True
                 if self.active and self.active.method=='call.answer' and self.active.stage=='answer' and not self.dial_started:
                     tx=self.active
                     current=self.incoming_call

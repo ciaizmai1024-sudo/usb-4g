@@ -319,3 +319,84 @@ func TestBrokerCellDialRequiresLease(t *testing.T) {
 		t.Fatalf("hangup without lease accepted: %v", e)
 	}
 }
+
+// A voice-domain dial may be answered with CONNECT rather than OK. That is
+// still proof ATD was accepted; the CLCC read below decides whether a call
+// exists, so the lease must be taken without locking the line.
+func TestBrokerCellAcceptsConnectDialFinal(t *testing.T) {
+	const lease = "0123456789abcdef01234567"
+	path := fakeBroker(t, func(r brokerRequest) string {
+		if r.Method != "call.dial" || r.Number != "10010" {
+			return fmt.Sprintf(`{"id":%d,"error":"unexpected"}`, r.ID)
+		}
+		return fmt.Sprintf(`{"id":%d,"result":{"final":"CONNECT","calls":[],"lease":%q,"generation":"g1"}}`, r.ID, lease)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	if err := cell.Dial(context.Background(), "10010"); err != nil {
+		t.Fatalf("CONNECT dial final rejected: %v", err)
+	}
+	if cell.lease != lease || cell.broken != "" {
+		t.Fatalf("dial state: lease=%q broken=%q", cell.lease, cell.broken)
+	}
+}
+
+// A query disturbed by call progress is a bounded retry, and it must never be
+// read as evidence that the call disappeared.
+func TestBrokerCellRetriesQueryDisturbedByCallProgress(t *testing.T) {
+	const lease = "0123456789abcdef01234567"
+	var queries atomic.Int32
+	path := fakeBroker(t, func(r brokerRequest) string {
+		switch r.Method {
+		case "call.dial":
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"CONNECT","calls":[],"lease":%q,"generation":"g1"}}`, r.ID, lease)
+		case "call.status":
+			if queries.Add(1) <= 2 {
+				return fmt.Sprintf(`{"id":%d,"error":"call state changed during query","reason":"call_progress_during_query"}`, r.ID)
+			}
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":["+CLCC: 1,0,0,0,0"],"lease":%q,"generation":"g1"}}`, r.ID, lease)
+		default:
+			return fmt.Sprintf(`{"id":%d,"error":"unexpected"}`, r.ID)
+		}
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	cell.poll = 5 * time.Millisecond
+	if err := cell.Dial(context.Background(), "10010"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := cell.WaitActive(ctx); err != nil {
+		t.Fatalf("disturbed queries not tolerated: %v (queries=%d)", err, queries.Load())
+	}
+	if queries.Load() < 3 {
+		t.Fatalf("expected at least three status queries, got %d", queries.Load())
+	}
+	if cell.broken != "" {
+		t.Fatalf("line must stay unlocked: %q", cell.broken)
+	}
+}
+
+// The retry allowance is bounded: a persistently disturbed query still ends in
+// an uncertain line rather than an endless poll.
+func TestBrokerCellBoundsQueryInvalidationRetries(t *testing.T) {
+	const lease = "0123456789abcdef01234567"
+	path := fakeBroker(t, func(r brokerRequest) string {
+		if r.Method == "call.dial" {
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"CONNECT","calls":[],"lease":%q,"generation":"g1"}}`, r.ID, lease)
+		}
+		return fmt.Sprintf(`{"id":%d,"error":"call state changed during query","reason":"call_progress_during_query"}`, r.ID)
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	cell.poll = time.Millisecond
+	if err := cell.Dial(context.Background(), "10010"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := cell.WaitActive(ctx); err == nil {
+		t.Fatal("a permanently disturbed query sequence must not report active")
+	}
+}

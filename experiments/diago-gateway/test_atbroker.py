@@ -572,6 +572,43 @@ class BrokerTest(unittest.TestCase):
         self.client.sendall(b'{"id":91,"method":[]}\n')
         self.assertIn('invalid',json.loads(self.client.recv(4096))['error'])
         self.request(92,'modem.status');self.assertTrue(json.loads(self.client.recv(4096))['result']['connected'])
+    def test_voice_dial_answered_with_connect_is_accepted(self):
+        # Real hardware answered a voice-domain ATD with a bare CONNECT and then
+        # a duplicate OK. Treating that as unmodelled output stopped the whole
+        # serial state, so the caller heard an instant hangup.
+        self.request(400,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nCONNECT\r\nOK\r\n')
+        dial=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(dial['final'],'CONNECT');self.assertTrue(dial['lease'])
+        self.assertIsNone(self.b.failed)
+        # The lease is still required to close the call, and the call is only
+        # confirmed by CLCC, never by CONNECT itself.
+        self.client.sendall(json.dumps({'id':401,'method':'call.status','lease':dial['lease']}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 1,0,2,0,0\r\nOK\r\n')
+        answer=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(answer['final'],'OK');self.assertEqual(len(answer['calls']),1)
+        self.assertIsNone(self.b.failed)
+    def test_a_second_orphan_final_after_connect_is_still_fatal(self):
+        self.request(402,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nCONNECT\r\nOK\r\n')
+        json.loads(self.client.recv(4096))
+        os.write(self.master,b'\r\nOK\r\n')
+        deadline=time.monotonic()+2
+        while self.b.failed is None and time.monotonic()<deadline:time.sleep(.01)
+        self.assertEqual(self.b.failed,'orphan modem final')
+    def test_connect_during_a_status_query_invalidates_only_that_query(self):
+        self.request(403,'call.dial','10010');self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n');self.assertEqual(self.read(self.master,b'\r'),b'ATD10010;\r')
+        os.write(self.master,b'\r\nCONNECT\r\nOK\r\n');dial=json.loads(self.client.recv(4096))['result']
+        self.client.sendall(json.dumps({'id':404,'method':'call.status','lease':dial['lease']}).encode()+b'\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nCONNECT\r\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'call state changed during query')
+        self.assertIsNone(self.b.failed)
+        self.assertFalse(self.b.call_identity_uncertain)
     def test_operator_failure_reason_is_reported_and_safe(self):
         # An unsolicited final with no transaction in flight stops the broker.
         # The reason must then be readable by an operator, because a stopped

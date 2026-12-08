@@ -288,7 +288,10 @@ func (b *brokerCell) Dial(ctx context.Context, n string) error {
 	if e != nil {
 		return e
 	}
-	if r.Final != "OK" || r.Calls == nil || len(r.Calls) != 0 || r.Connected != nil || r.Ambiguous != nil ||
+	// A voice-domain dial may legitimately be answered with CONNECT instead of
+	// OK on this firmware. Both prove ATD was accepted; only the CLCC check
+	// below decides whether a call actually exists.
+	if (r.Final != "OK" && r.Final != "CONNECT") || r.Calls == nil || len(r.Calls) != 0 || r.Connected != nil || r.Ambiguous != nil ||
 		r.Generation == "" || r.Lease == "" || len(r.Lease) > 64 {
 		return b.fail("dial not confirmed")
 	}
@@ -300,15 +303,43 @@ func (b *brokerCell) Dial(ctx context.Context, n string) error {
 	b.mu.Unlock()
 	return nil
 }
+
+// isTransientQueryInvalidation recognises the broker's typed reason for "this
+// read-only query was disturbed by call progress". The line state stays
+// unknown, so only a small number of immediate re-reads is allowed, and a
+// disturbed query is never read as proof that the call disappeared.
+func isTransientQueryInvalidation(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	for _, reason := range []string{"(call_progress_during_query)", "(query_state_changed)"} {
+		if strings.Contains(text, reason) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *brokerCell) WaitActive(ctx context.Context) error {
 	timer := time.NewTicker(b.poll)
 	defer timer.Stop()
+	transient := 0
 	for {
 		b.mu.Lock()
 		lease := b.lease
 		b.mu.Unlock()
 		calls, pending, e := b.calls(ctx, lease)
 		if e != nil {
+			if isTransientQueryInvalidation(e) && transient < 3 {
+				transient++
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-timer.C:
+				}
+				continue
+			}
 			return e
 		}
 		if len(calls) > 1 {

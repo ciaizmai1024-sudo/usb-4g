@@ -26,6 +26,7 @@
 | 呼入(RING/CLCC → Registrar Contact INVITE → ATA/lease → 媒体桥) | sim+PTY/loopback；HW 未测 | 二进制集成以 Digest REGISTER 的本地 SIP UAS 验证 INVITE、SIP 接听后 ATA、媒体桥启动及 BYE/CHUP/idle 清理。仅选首个允许的 UDP/LAN Contact；未实现 NAT/并行振铃，未做真实硬件呼入。真实模式需显式 `-allow-real-incoming`；详情见 `docs/diago/43-sip-incoming-loopback-2026-12-08.md` |
 | 可运行网关命令(echo/mock/real、状态端点、优雅退出) | sim+HW(单次) | PTY 二进制回环通过；Ubuntu real-modem 启动预检/固件匹配通过并承载一次真实呼出。硬件执行超时，不代表完整可靠性验收 |
 | 真实蜂窝拨号(SIP → ATD) | HW(呼叫建立/挂断单次通过，媒体受时限) | Ubuntu 一次授权呼叫：Digest SIP UAC 得到 answered，真实 modem 预检固件匹配；单次呼叫 15 秒预算结束后 gateway 报 timeout。随后 broker `call.status`=`final=OK,calls=[]` 确认空闲。历史 10010 失败案例仍保留；本次非 E2E 语音质量验收 |
+| 拨号结果码 `CONNECT` 建模与失败后可恢复 | hw(日志观察)+ sim | 真机日志显示语音 `ATD<num>;` 被以裸 `CONNECT`+重复 `OK` 应答，旧实现当未建模输出→broker 停机→线路永久锁死(表现为“秒挂断”)。现在 `CONNECT` 被接受为 ATD 已接受、仅 CLCC 证明通话存在；查询被呼叫进度打断时有界重试；broker 停机时网关退出交由 systemd 重启。详见 `docs/diago/45-connect-dial-final-2026-12-09.md`；修复后的真机复测待做 |
 | 短信与通话同时可用(生产 broker) | — | 生产 broker 未实现;窗口内短信会中断 |
 | 4G 数据(RNDIS)与通话并存 | hw(仅数据) | 数据通路稳定;与通话并存未测 |
 | 供电/USB 只读检查(欠压标志、journal 计数、by-id 解析) | sim+hw | `real_preflight.py` + 窗口脚本 check 模式在真机通过 |

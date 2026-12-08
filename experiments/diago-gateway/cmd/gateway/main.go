@@ -147,6 +147,7 @@ func run(o options) error {
 	app := &gatewayRuntime{cfg: cfg, log: log, auth: auth, authenticators: authenticators, registrations: registrations, networks: networks,
 		incomingUser: incomingUser, allowRealDial: o.allowRealDial, allowRealIncoming: o.allowRealIncoming,
 		oneShotConfirmed: o.oneShot != "", started: time.Now()}
+	app.requestStop = stop
 	go registrations.Run(ctx, time.Second)
 	defer app.close()
 
@@ -284,6 +285,7 @@ type gatewayRuntime struct {
 	lastErr       atomic.Value
 	lastErrDetail atomic.Value
 	brokerFailure atomic.Value
+	requestStop   context.CancelFunc
 	mediaStats    atomic.Value
 	lastCall      atomic.Value
 	wg            sync.WaitGroup
@@ -1109,6 +1111,14 @@ func (r *gatewayRuntime) logBrokerFailure() {
 	r.log.Info("broker line state", "connected", status.Connected, "ambiguous", status.Ambiguous,
 		"failure_reason", status.FailureReason, "uncertain_reason", status.UncertainReason,
 		"lease_present", status.LeasePresent)
+	if status.FailureReason != "" && r.requestStop != nil {
+		// A stopped serial state cannot be repaired in process: the broker has
+		// refused to touch the port again. Exiting lets the supervisor start a
+		// fresh broker and re-run the idle check instead of leaving every later
+		// call failing with "serial state unavailable".
+		r.log.Warn("broker serial state stopped; requesting shutdown for a supervised restart")
+		r.requestStop()
+	}
 }
 
 var (

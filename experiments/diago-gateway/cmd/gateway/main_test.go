@@ -851,3 +851,48 @@ func TestRegistrationKeepaliveAndDigestBoundaries(t *testing.T) {
 		t.Fatalf("INVITE skipped the digest gate: %+v", invTX.res)
 	}
 }
+
+// A broker whose serial state has stopped cannot be repaired in process, so the
+// gateway must exit and let the supervisor start a fresh broker instead of
+// serving a permanently dead line.
+func TestStoppedBrokerSerialStateRequestsShutdown(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "broker.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 512)
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		_ = n
+		_, _ = conn.Write([]byte(`{"id":1,"result":{"connected":false,"ambiguous":false,"generation":"g1","lease_present":true,"failure_reason":"unclassified modem response"}}` + "\n"))
+	}()
+
+	stopped := false
+	r := &gatewayRuntime{
+		cfg:         &Config{Mode: modeRealModem, Broker: BrokerConfig{Socket: path, TimeoutMS: 1000}},
+		log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		requestStop: func() { stopped = true },
+	}
+	r.broker, err = gateway.NewBrokerClient(path, 500*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.logBrokerFailure()
+	if !stopped {
+		t.Fatal("a stopped broker serial state must request shutdown")
+	}
+	if got, _ := r.brokerFailure.Load().(string); got == "" {
+		t.Fatal("the broker failure must stay visible on the status endpoint")
+	}
+}

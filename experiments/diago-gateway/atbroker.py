@@ -42,6 +42,10 @@ TIMEOUT=10.0
 # the call identity is broken. It never authorises a retry or a blind hangup.
 DIAL_PENDING_GRACE=15.0
 FINAL={b'OK',b'ERROR',b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'}
+# A voice-domain dial is normally answered with OK plus call URCs, but this
+# firmware answered a real mobile-originated voice dial with a bare CONNECT.
+# It is a genuine result code, so it must not be treated as unmodelled output.
+VOICE_CONNECT_FINAL={b'CONNECT'}
 SAFE_APP=re.compile(rb'AT(?:[+*][A-Z0-9_]+(?:\?|=\?|=[0-9A-Z,?" _.-]+)?|E[01]|V[01]|Q[01])?\Z')
 # A deliberately wider passthrough for a future SMSATBOX-compatible takeover.
 # It still refuses compound commands and the destructive message deletion.
@@ -157,7 +161,7 @@ class Broker:
         self.cleanup_deadline=None
         self.call_foreign=False;self.call_identity_uncertain=False;self.call_index=None
         self.call_direction=None;self.call_identity_tag=None;self.call_event_id=None;self.call_remote_ended=False
-        self.dial_at=None;self.call_uncertain_reason=None
+        self.dial_at=None;self.call_uncertain_reason=None;self.call_connect_final=None
         # A call lease binds one dial to one broker start (and, for a real
         # device, one USB generation). It is the only way a caller can prove it
         # owns the pending hangup confirmation, which is what makes a released
@@ -438,7 +442,7 @@ class Broker:
             pos=self.modbuf.index(b'>');self.appout.extend(self.modbuf[:pos+1]);del self.modbuf[:pos+1];self.active.payload=True;self.active.prompted=True
         while b'\n' in self.modbuf:
             raw,_,tail=self.modbuf.partition(b'\n');self.modbuf=bytearray(tail);line=bytes(raw).strip().upper();wire=bytes(raw)+b'\n'
-            final=line in FINAL or line.startswith((b'+CME ERROR',b'+CMS ERROR'))
+            final=line in FINAL or line in VOICE_CONNECT_FINAL or line.startswith((b'+CME ERROR',b'+CMS ERROR'))
             if self.active and self.active.method=='call.dial' and self.active.stage=='preflight_tail':
                 if self.sms_continuation:self.sms_continuation=False
                 elif line.startswith((b'+CMT:',b'+CDS:',b'+CBM:')):self.sms_continuation=True
@@ -485,6 +489,12 @@ class Broker:
                 terminal=(line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'))
                 current=self.incoming_call
                 if not self.failed and terminal and current is not None and current['state']=='ended':
+                    self.appout.extend(wire);continue
+                if line==b'OK' and self.call_connect_final is not None and time.monotonic()-self.call_connect_final<=TIMEOUT:
+                    # Exactly one duplicate OK after a CONNECT dial answer is
+                    # tolerated; any later bare OK is still a fatal orphan.
+                    self.call_connect_final=None
+                    self.log_line('POST-CONNECT OK',line)
                     self.appout.extend(wire);continue
                 self.appout.extend(wire);self.log_line('ORPHAN FINAL',line);self.fail('orphan modem final');return
             if tx and tx.owner=='ipc' and tx.method=='call.dial' and tx.stage in ('preflight','preflight_dirty') and final and (self.modbuf or self.sms_continuation):
@@ -633,15 +643,32 @@ class Broker:
                     # Entire check-and-dial is serialized relative to app and
                     # other IPC, but it cannot atomically exclude a network
                     # arrival after CLCC. This remains PTY-only simulation.
-                    self.dial_used=True;self.call_direction=0;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_activity_epoch;tx.send_epoch=self.call_urc_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.modout.extend(tx.command);continue
+                    self.dial_used=True;self.call_direction=0;self.call_deadline=time.monotonic()+self.call_max;tx.stage='dial';tx.urc_epoch=self.call_activity_epoch;tx.send_epoch=self.call_urc_epoch;tx.command=b'ATD'+tx.number.encode('ascii')+b';\r';tx.deadline=time.monotonic()+TIMEOUT;self.log_line('DIAL SEND',tx.command);self.modout.extend(tx.command);continue
                 if tx.method=='call.dial' and tx.stage=='dial':
                     # The dial command is complete. Issue the lease only now, so
                     # it cannot be claimed before ATD was both written and
                     # answered, and only for the connection that dialed.
-                    if line!=b'OK' or not self.dial_started or self.call_lease is not None:
+                    # A voice dial may be answered with CONNECT instead of OK;
+                    # that still proves ATD was accepted, and only the later
+                    # CLCC check decides whether a call actually exists.
+                    if (line!=b'OK' and line not in VOICE_CONNECT_FINAL) or not self.dial_started or self.call_lease is not None:
                         self.reply(tx.client,{'id':tx.ident,'error':'dial not confirmed'});self.active=None;self.pump();continue
+                    if line in VOICE_CONNECT_FINAL:
+                        # Such a CONNECT can be followed by a duplicate OK. Allow
+                        # exactly one, inside a bounded window, and keep it
+                        # observable instead of failing the serial state.
+                        self.call_connect_final=time.monotonic()
+                        self.log_line('DIAL ANSWERED WITH CONNECT',line)
                     self.call_lease={'token':secrets.token_hex(12),'owner':(self.call_owner_pid,self.call_owner_start)}
                     self.reply(tx.client,{'id':tx.ident,'result':{'final':line.decode(),'calls':tx.lines,'lease':self.call_lease['token'],'generation':self.generation}})
+                    self.active=None;self.pump();continue
+                if tx.method=='call.status' and line in VOICE_CONNECT_FINAL:
+                    # A CONNECT result during a CLCC query is call progress, not
+                    # a call record. It invalidates this query but must not be
+                    # read as a broken call identity or stop the serial state.
+                    self.call_connect_final=time.monotonic()
+                    self.log_line('CONNECT DURING STATUS',line)
+                    self.reply(tx.client,{'id':tx.ident,'error':'call state changed during query','reason':'call_progress_during_query'})
                     self.active=None;self.pump();continue
                 if tx.method=='call.status' and self.dial_started and (line!=b'OK' or (not tx.lines and not self.hangup_confirming)):
                     incoming_ended=(self.call_direction==1 and self.call_remote_ended and self.incoming_call is not None and
@@ -654,7 +681,7 @@ class Broker:
                         self.call_identity_uncertain=True
                         self.call_uncertain_reason='dial_status_empty' if line==b'OK' else 'dial_status_final'
                 if tx.method=='call.status' and tx.urc_epoch!=self.call_activity_epoch:
-                    self.reply(tx.client,{'id':tx.ident,'error':'call state changed during query'});self.active=None;self.pump();continue
+                    self.reply(tx.client,{'id':tx.ident,'error':'call state changed during query','reason':'query_state_changed'});self.active=None;self.pump();continue
                 if tx.method=='call.status' and self.call_identity_uncertain and not self.hangup_confirming:
                     self.reply(tx.client,{'id':tx.ident,'error':'call identity unconfirmed','reason':self.call_uncertain_reason or 'unknown'});self.active=None;self.pump();continue
                 if tx.method=='call.hangup' and line==b'OK':self.hangup_confirming=True

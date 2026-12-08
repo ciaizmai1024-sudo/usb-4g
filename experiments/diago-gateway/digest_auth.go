@@ -36,7 +36,7 @@ type nonceUse struct {
 }
 
 func newLANDigest(user, password, realm string) (*lanDigest, error) {
-	if len(user) < 1 || len(user) > 64 || len(password) < 20 || len(password) > 256 || len(realm) < 1 || len(realm) > 64 || strings.ContainsAny(user+realm, "\r\n\x00\"\\") || strings.ContainsAny(password, "\r\n\x00") {
+	if len(user) < 1 || len(user) > 64 || len(password) < 8 || len(password) > 256 || len(realm) < 1 || len(realm) > 64 || strings.ContainsAny(user+realm, "\r\n\x00\"\\") || strings.ContainsAny(password, "\r\n\x00") {
 		return nil, errors.New("invalid digest configuration")
 	}
 	a := &lanDigest{user: user, password: password, realm: realm, seen: make(map[digestReplayKey]nonceUse), now: time.Now}

@@ -91,6 +91,12 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
+	if len(secret) < 20 {
+		// Digest over a trusted LAN is a gate, not encryption; a short secret is
+		// acceptable only while SIP stays inside the private network.
+		log.Warn("digest secret is short", "chars", len(secret),
+			"note", "MD5 digest proves knowledge of the secret but does not encrypt SIP or RTP; keep it off the public network")
+	}
 	networks := make([]*net.IPNet, 0, len(cfg.SIP.LANCIDRs))
 	for _, cidr := range cfg.SIP.LANCIDRs {
 		_, n, err := net.ParseCIDR(cidr)

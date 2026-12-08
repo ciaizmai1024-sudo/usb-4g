@@ -199,8 +199,8 @@ func readSecret(path string) (string, error) {
 		return "", err
 	}
 	secret := strings.TrimSpace(string(data))
-	if len(secret) < 20 || len(secret) > 256 || strings.ContainsAny(secret, " \t\"") {
-		return "", errors.New("secret must be 20-256 characters without spaces (digest prototype requirement)")
+	if len(secret) < 8 || len(secret) > 256 || strings.ContainsAny(secret, " \t\"") {
+		return "", errors.New("secret must be 8-256 characters without spaces (digest prototype requirement)")
 	}
 	return secret, nil
 }

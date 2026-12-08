@@ -105,6 +105,21 @@ func TestConfigAndSecretPermissions(t *testing.T) {
 	if _, err = readSecret(secret); err == nil {
 		t.Fatal("short secret accepted")
 	}
+	// An operator-chosen short passphrase must load and build an authenticator,
+	// even though the gateway warns about it.
+	if err = os.WriteFile(secret, []byte("zzz888ZZZ\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(secret, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readSecret(secret)
+	if err != nil || got != "zzz888ZZZ" {
+		t.Fatalf("operator secret rejected: %q %v", got, err)
+	}
+	if _, err = gateway.NewAuthenticator("iphone", got, "usb4g-lan"); err != nil {
+		t.Fatalf("authenticator refused the operator secret: %v", err)
+	}
 }
 
 func TestDialAllowedMatrix(t *testing.T) {

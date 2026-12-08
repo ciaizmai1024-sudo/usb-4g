@@ -11,21 +11,6 @@ import (
 	"strings"
 )
 
-type Interface struct {
-	Number string `json:"number"`
-	Class  string `json:"class,omitempty"`
-	Driver string `json:"driver,omitempty"`
-}
-
-type Device struct {
-	VID        string      `json:"vid"`
-	PID        string      `json:"pid"`
-	Product    string      `json:"product,omitempty"`
-	Topology   string      `json:"topology"`
-	Interfaces []Interface `json:"interfaces,omitempty"`
-	TTY        []string    `json:"tty,omitempty"`
-}
-
 // Scan enumerates USB devices and correlates present tty nodes using sysfs.
 // sysRoot exists as an argument to make fixture-based testing possible.
 func Scan(sysRoot string) ([]Device, error) {

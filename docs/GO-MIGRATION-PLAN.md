@@ -23,7 +23,10 @@
 
 ## 当前检查与硬件状态
 
-- 当前分支 `refactor/go-core`；最新增量为 GSM 7-bit 迁移及出呼远端结束处理。SMS Python 仍保留为基线。
+- 当前分支 `refactor/go-core`；SMS Python 仍保留为回归基线。
+- **阶段 2 实现已加入**：平台无关 `serialport.Port`/identity；Linux 显式路径 open、flock+TIOCEXCL、raw 8N1、可取消 Poll I/O、termios 恢复；PTY 默认拒绝、仅测试显式允许。`modemdevice.Watch` 提供只读 inventory 的 added/changed/removed/error 事件。均未接入生产服务、未打开真实 modem；非 Linux 显式返回 unsupported。
+- **阶段 3 PTY/fake 核心已加入**：`internal/atcore` 单 owner 有界事务、行/响应限制、URC 与多行 payload 分类、prompt+显式 payload、CONNECT 后重复 OK opt-in、取消/迟到 final/溢出 fail-closed。尚未替换 `usb4g.at.AtClient`，也未接入生产 broker。
+- **阶段 4 仅完成 IPC 基础**：`internal/atbroker` 有严格请求 decoder、Linux SO_PEERCRED/PID start-token 身份绑定及限 UID/连接数的 Unix server scaffold。尚无完整 Go broker state machine、设备 owner、dial/answer/hangup lease/cleanup 语义或 Python 229 用例等价；`atbroker.py` 仍是唯一生产 broker，不切换 owner。
 - Go `vet`、模块测试、竞态测试、构建通过；Python diago-gateway 229 项、仓库 Python 63 项通过。近期原有 Linux 交叉构建覆盖 amd64、armv6/armv7、arm64、mipsle、riscv64。
 - `internal/sms` 的 GSM 7-bit golden vectors 取自 `usb4g.encoding`，覆盖基本/扩展字符、低位优先打包及随机 septet 往返；这只是首个纯函数切片，尚未实现 PDU、UDH 或 SMS I/O。
 - 真实通话遥测只证明某段呼叫两向出现过非静音样本，不能证明可懂；无录音。`NO CARRIER` 出呼释放处理已修复并部署，systemd 服务 active，但修复后真实通话行为和长通话仍待用户授权测试。

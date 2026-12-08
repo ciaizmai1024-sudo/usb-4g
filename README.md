@@ -37,10 +37,13 @@ python3 -m usb4g sms encode 13888888888 '离线测试'
 
 ```sh
 python3 -m unittest discover -s tests -t .
-cd experiments/sip-gateway
-python3 -m unittest -v test_at_scheduler
-GOMAXPROCS=2 go test -p 1 ./...
+cd experiments/diago-gateway && python3 -m unittest -q test_atbroker test_real_preflight test_at_compatibility
+cd experiments/sip-gateway && python3 -m unittest -v test_at_scheduler
+make verify-go vet-go test-go build-go
+make test-workspace-go  # 额外验证 workspace 的联合依赖图；可能选择更新的共享依赖
 ```
+
+Go 模块迁移入口见仓库根 `go.work` 和 `Makefile`。CI 对各模块使用 `GOWORK=off`，分别验证各自声明的依赖图；当前 workspace 联合图会选 sipgo v1.7.5，不能把它与已标记的硬件拨号构建依赖等同。
 
 Go 模块及依赖版本见 `experiments/sip-gateway/go.mod`；示例程序和限制见其 README。测试结果只代表对应离线/模拟范围，不证明真实短信送达或电话可用。
 

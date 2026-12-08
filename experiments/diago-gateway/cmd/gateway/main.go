@@ -69,7 +69,7 @@ func run(o options) error {
 	}
 	if o.modeOverride != "" {
 		cfg.Mode = o.modeOverride
-		if err = cfg.validate(); err != nil {
+		if err = cfg.Validate(); err != nil {
 			return err
 		}
 	}

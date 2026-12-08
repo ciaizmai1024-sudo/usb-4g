@@ -4,4 +4,4 @@
 
 The Go client validates an empty-call success result and generation; `brokerCell.RejectIncoming` also checks the snapshot generation and locks on uncertainty. Tests cover event binding, stale IDs, `NO CARRIER` plus final `OK`, post-reject idle confirmation, schema failure, and generation mismatch.
 
-Validation: `python3 -m unittest -q test_atbroker` passed 193 tests; focused Go reject client/controller tests passed. No real modem, phone call, SIP INVITE, or SMS was used. The SIP gateway does not yet invoke this controller; live incoming-call behavior remains unimplemented and unverified.
+Validation at the broker increment: `python3 -m unittest -q test_atbroker` passed 193 tests; focused Go reject client/controller tests passed. No real modem, phone call, SIP INVITE, or SMS was used. The later SIP-to-Registrar loopback route is covered in `docs/diago/43-sip-incoming-loopback-2026-12-08.md`; live incoming-call behavior remains unverified.

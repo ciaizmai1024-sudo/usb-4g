@@ -13,4 +13,4 @@
 
 Evidence is simulation/PTY only. `python3 -m unittest -q test_atbroker` passed 193 tests (including new answer, remote-end, and failure cases); targeted Go tests passed, including the Go/Python broker PTY loopback. This does not show hardware behavior.
 
-The SIP gateway does not yet poll incoming events or invoke the answer/reject controllers. There is no Registrar Contact routing, INVITE cancellation/timeout policy, or incoming media bridge. A live call was not placed or answered. Do not claim SIP incoming-call support or use `ATA` against a real device without explicit authorization.
+At this broker increment the SIP gateway did not yet poll incoming events. The later PTY/loopback route is documented in `docs/diago/43-sip-incoming-loopback-2026-12-08.md`; it does not establish hardware behavior. NAT/forking are not implemented, and real-modem ATA/CHUP actions require the separate `-allow-real-incoming` opt-in. No live call was placed or answered.

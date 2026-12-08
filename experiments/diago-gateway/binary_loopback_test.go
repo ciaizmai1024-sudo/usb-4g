@@ -101,7 +101,7 @@ while True:
    elif incoming and answered: line=b'+CLCC: 1,1,0,0,0,"+12025550123",145\r\n'
    else: line=b'+CLCC: 1,0,0,0,0\r\n' if active else b''
    os.write(m,b'\r\n'+line+b'OK\r\n')
-  elif cmd==b'ATA': answered=True;active=True;os.write(m,b'\r\nOK\r\n')
+  elif cmd==b'ATA': answered=True;active=True;os.write(m,b'\r\nOK\r\n');print('EVENT answer',flush=True)
   elif cmd==b'ATD10010;': active=True;os.write(m,b'\r\nOK\r\n');print('EVENT dial',flush=True)
   elif cmd==b'AT+CHUP': active=False;incoming=False;answered=False;os.write(m,b'\r\nNO CARRIER\r\nOK\r\n');print('EVENT hangup',flush=True)
   elif cmd==b'AT+CGMR': os.write(m,b'\r\n+CGMR: ML307A-DSLN-MTSH1S00\r\nOK\r\n')
@@ -250,6 +250,86 @@ while True:
 		t.Fatalf("unexpected status: %v", status)
 	}
 
+	// Register a local SIP phone, then drive a second incoming call through
+	// the gateway's event poller, Contact routing, broker ATA lease and media
+	// cleanup. This is loopback/PTy evidence only.
+	phonePort := freePort(t, "udp4")
+	phoneUA, e := sipgo.NewUA(sipgo.WithUserAgent("iphone"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer phoneUA.Close()
+	phoneServer, e := sipgo.NewServer(phoneUA)
+	if e != nil {
+		t.Fatal(e)
+	}
+	phone := diago.NewDiago(phoneUA, diago.WithServer(phoneServer),
+		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: "127.0.0.1", BindPort: phonePort}),
+		diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{media.CodecAudioUlaw}}))
+	phoneLegs := make(chan *diago.DialogServerSession, 1)
+	if e = phone.ServeBackground(ctx, func(call *diago.DialogServerSession) {
+		phoneMedia, answerErr := call.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
+		if answerErr != nil {
+			return
+		}
+		phoneLegs <- call
+		<-call.Context().Done()
+		_ = phoneMedia.Close()
+	}); e != nil {
+		t.Fatalf("start loopback phone: %v", e)
+	}
+	phoneRegistration, e := phone.RegisterTransaction(ctx, sip.Uri{User: "iphone", Host: "127.0.0.1", Port: sipPort}, diago.RegisterOptions{
+		Username: "iphone", Password: "0123456789abcdef0123456789", Expiry: 60 * time.Second,
+	})
+	if e != nil {
+		t.Fatalf("create loopback registration: %v", e)
+	}
+	if e = phoneRegistration.Register(ctx); e != nil {
+		t.Fatalf("register loopback phone: %v log=%s", e, gatewayLog.String())
+	}
+	defer func() {
+		unregisterCtx, unregisterCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer unregisterCancel()
+		_ = phoneRegistration.Unregister(unregisterCtx)
+	}()
+	countEvents := func(want string) int {
+		count := 0
+		for _, event := range events.all() {
+			if event == want {
+				count++
+			}
+		}
+		return count
+	}
+	priorAnswers := countEvents("EVENT answer")
+	priorHangups := countEvents("EVENT hangup")
+	if _, e = incomingW.Write([]byte("ring")); e != nil {
+		t.Fatal(e)
+	}
+	var phoneCall *diago.DialogServerSession
+	select {
+	case phoneCall = <-phoneLegs:
+	case <-time.After(8 * time.Second):
+		t.Fatalf("registered phone was not invited: %s", gatewayLog.String())
+	}
+	answerDeadline := time.Now().Add(5 * time.Second)
+	for countEvents("EVENT answer") == priorAnswers && time.Now().Before(answerDeadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if countEvents("EVENT answer") != priorAnswers+1 {
+		t.Fatalf("broker ATA did not occur after SIP answer: %s", gatewayLog.String())
+	}
+	if e = phoneCall.Hangup(ctx); e != nil {
+		t.Fatalf("incoming phone BYE: %v", e)
+	}
+	hangupDeadline := time.Now().Add(5 * time.Second)
+	for countEvents("EVENT hangup") == priorHangups && time.Now().Before(hangupDeadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if countEvents("EVENT hangup") != priorHangups+1 {
+		t.Fatalf("cellular incoming cleanup not observed: %s", gatewayLog.String())
+	}
+
 	ua, e := sipgo.NewUA()
 	if e != nil {
 		t.Fatal(e)
@@ -334,7 +414,7 @@ while True:
 	if out, _ := status["rtp_out"].(float64); out < 3 {
 		t.Fatalf("rtp_out=%v", out)
 	}
-	if accepted, _ := status["accepted"].(float64); accepted != 1 {
+	if accepted, _ := status["accepted"].(float64); accepted != 2 {
 		t.Fatalf("accepted=%v", accepted)
 	}
 
@@ -374,7 +454,7 @@ while True:
 			hangs++
 		}
 	}
-	if dials != 1 || hangs != 2 {
+	if dials != 1 || hangs != 3 {
 		t.Fatalf("fake modem saw dials=%d hangups=%d events=%v", dials, hangs, seen)
 	}
 }

@@ -83,6 +83,11 @@ func (b *AudioBridge) Run(ctx context.Context) error {
 	for i := 0; i < remaining; i++ {
 		b.setErr(<-errs)
 	}
+	// A pre-cancelled context can race both I/O goroutines returning nil and
+	// otherwise hide the caller's cancellation cause behind cleanup errors.
+	if err := ctx.Err(); err != nil {
+		b.setErr(err)
+	}
 	return b.failure()
 }
 func (b *AudioBridge) uplink(ctx context.Context) error {

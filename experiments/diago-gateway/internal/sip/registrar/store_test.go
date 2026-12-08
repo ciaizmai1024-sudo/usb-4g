@@ -34,6 +34,24 @@ func TestRegisterStoresMultipleContactsAndClampsExpiry(t *testing.T) {
 	}
 }
 
+func TestLookupUserReturnsContactsAcrossAORHostsDeterministically(t *testing.T) {
+	s, _ := newTestStore(t)
+	for _, aor := range []string{"alice@example.test", "alice@other.test", "bob@example.test"} {
+		_, err := s.Register(RegisterRequest{AOR: aor, CallID: aor, CSeq: 1, ExpiresSeconds: 60,
+			Contacts: []ContactUpdate{{URI: "sip:" + aor + ".device@192.0.2.10:5060"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := s.LookupUser("alice")
+	if len(got) != 2 || got[0].AOR != "alice@example.test" || got[1].AOR != "alice@other.test" {
+		t.Fatalf("LookupUser returned unexpected contacts: %#v", got)
+	}
+	if got := s.LookupUser("alice@example.test"); len(got) != 0 {
+		t.Fatalf("invalid user matched contacts: %#v", got)
+	}
+}
+
 func TestRegisterRefreshRemoveAndExpireBindings(t *testing.T) {
 	s, now := newTestStore(t)
 	aor := "alice@example.com"

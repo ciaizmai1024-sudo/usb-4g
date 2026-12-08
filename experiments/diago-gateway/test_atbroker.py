@@ -201,6 +201,21 @@ class BrokerTest(unittest.TestCase):
         event=json.loads(self.client.recv(4096))['result']
         self.assertEqual(event['state'],'ringing');self.assertEqual(event['caller'],'')
         self.assertEqual(self.read(self.master,b'ATD',.1),b'')
+    def test_call_reject_confirms_clcc_idle_without_terminal_urc(self):
+        os.write(self.master,b'\r\nRING\r\n')
+        self.assertIn(b'RING',self.read(self.app,b'RING'))
+        self.request(185,'call.incoming')
+        event=json.loads(self.client.recv(4096))['result']
+        self.request(184,'call.reject',event_id=event['event_id'])
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 1,1,4,0,0\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        result=json.loads(self.client.recv(4096))['result']
+        self.assertEqual(result['calls'],[]);self.assertEqual(self.b.incoming_call['state'],'ended')
+
     def test_call_reject_stale_event_does_not_send_chup(self):
         os.write(self.master,b'\r\nRING\r\n')
         self.assertIn(b'RING',self.read(self.app,b'RING'))
@@ -208,6 +223,21 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(json.loads(self.client.recv(4096))['error'],'incoming call unavailable')
         self.assertEqual(self.read(self.master,b'\r',.1),b'')
         self.assertFalse(self.b.failed)
+
+    def test_call_reject_fails_if_a_new_ring_follows_chup(self):
+        os.write(self.master,b'\r\nRING\r\n')
+        self.assertIn(b'RING',self.read(self.app,b'RING'))
+        self.request(182,'call.incoming')
+        event=json.loads(self.client.recv(4096))['result']
+        self.request(183,'call.reject',event_id=event['event_id'])
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\n+CLCC: 1,1,4,0,0\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CHUP\r')
+        os.write(self.master,b'\r\nRING\r\nOK\r\n')
+        self.assertEqual(self.read(self.master,b'\r'),b'AT+CLCC\r')
+        os.write(self.master,b'\r\nOK\r\n')
+        self.assertEqual(json.loads(self.client.recv(4096))['error'],'incoming reject confirmation uncertain')
+        self.assertIsNotNone(self.b.failed)
 
     def test_call_reject_requires_event_clcc_and_confirmed_idle(self):
         os.write(self.master,b'\r\nRING\r\n+CLIP: "+12025550123",145\r\n')

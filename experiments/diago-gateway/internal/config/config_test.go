@@ -27,7 +27,7 @@ func TestLoadStrictDefaultsAndNoHardwareAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.StatusListen != "127.0.0.1:8898" || got.Call.MaxAttempts != 1 || got.Call.RetryGapSeconds != 20 || got.Broker.TimeoutMS != 3000 {
+	if got.StatusListen != "127.0.0.1:8898" || got.Call.MaxAttempts != 1 || got.Call.RetryGapSeconds != 20 || got.Call.IncomingRingTimeoutSeconds != 20 || got.Broker.TimeoutMS != 3000 {
 		t.Fatalf("defaults not applied: %#v", got)
 	}
 }
@@ -59,6 +59,16 @@ func TestValidateRejectsPublicSIPBindAndAutomaticRedial(t *testing.T) {
 		t.Fatal("public SIP bind accepted")
 	}
 	c.SIP.BindHost = "127.0.0.1"
+	c.SIP.IncomingUser = "unconfigured"
+	if err := c.Validate(); err == nil {
+		t.Fatal("unconfigured incoming account accepted")
+	}
+	c.SIP.IncomingUser = ""
+	c.Call.IncomingRingTimeoutSeconds = 61
+	if err := c.Validate(); err == nil {
+		t.Fatal("out-of-range incoming ring timeout accepted")
+	}
+	c.Call.IncomingRingTimeoutSeconds = 20
 	c.Call.MaxAttempts = 2
 	if err := c.Validate(); err == nil {
 		t.Fatal("automatic redial accepted")

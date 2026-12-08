@@ -166,6 +166,36 @@ func (s *Store) Lookup(aor string) []Binding {
 	return sortedBindings(s.contacts[aor])
 }
 
+// LookupUser returns active contacts for one authenticated account regardless
+// of the host part used in its REGISTER AOR. Results are deterministic; routing
+// callers must still validate every destination against their LAN policy.
+func (s *Store) LookupUser(user string) []Binding {
+	if user == "" || strings.ContainsAny(user, "@\r\n\x00") {
+		return nil
+	}
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLocked(now)
+	prefix := user + "@"
+	out := make([]Binding, 0)
+	for aor, contacts := range s.contacts {
+		if !strings.HasPrefix(aor, prefix) {
+			continue
+		}
+		for _, binding := range contacts {
+			out = append(out, binding)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].AOR != out[j].AOR {
+			return out[i].AOR < out[j].AOR
+		}
+		return out[i].URI < out[j].URI
+	})
+	return out
+}
+
 // Snapshot returns active bindings grouped by AOR; callers should avoid
 // exposing received addresses or full Contact URIs in unauthenticated APIs.
 func (s *Store) Snapshot() map[string][]Binding {

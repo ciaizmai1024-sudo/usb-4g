@@ -34,14 +34,19 @@ to a WAN.
   sends no AT. `scripts/real_call_window.sh check` runs the read-only window
   prechecks and writes a verified backup; `apply` is the only mode that stops
   SMS services, and it always restores them.
-- SIP registration now uses Digest authentication and an in-memory Registrar
+- SIP registration uses Digest authentication and an in-memory Registrar
   supporting configured accounts, multiple Contacts, expiry, and CSeq checks.
-  This is a prototype: bindings are lost on restart and NAT routing is not
-  implemented. The Python broker can answer or reject a PTY-simulated incoming call using
-  event-bound `ATA`/`CHUP` and CLCC confirmation; `cmd/gateway` does not yet
-  route events to a Registrar Contact. No hardware incoming call was tested. See
-  `../../docs/diago/39-lan-sip-registrar-2026-12-08.md` and
-  `../../docs/diago/41-broker-incoming-answer-lease-2026-12-08.md`.
+  Incoming cellular events are polled; the gateway sends an INVITE to the first
+  allowed literal-IP UDP Contact for `sip.incoming_user` (default: primary SIP
+  account), answers the modem only after SIP accepts, and bridges media. Missing
+  route or SIP timeout uses the broker's confirmed reject path. These paths have
+  loopback/PTy evidence only; no hardware incoming call was tested. Real-modem
+  answer/reject actions are disabled unless explicitly enabled with
+  `-allow-real-incoming`. Bindings remain memory-only and NAT routing is not
+  implemented. See `../../docs/diago/39-lan-sip-registrar-2026-12-08.md`,
+  `../../docs/diago/41-broker-incoming-answer-lease-2026-12-08.md`, and
+  `../../docs/diago/42-broker-incoming-reject-2026-12-08.md` and
+  `../../docs/diago/43-sip-incoming-loopback-2026-12-08.md`.
 
 ```sh
 # offline checks on this host (Pi 3B: expect several minutes)
@@ -54,7 +59,8 @@ go build -o gateway ./cmd/gateway
 ./gateway -config /etc/usb4g/gateway.json -dry-run
 ./gateway -config /etc/usb4g/gateway.json                 # echo or mock-modem
 ./gateway -config /etc/usb4g/gateway.json -mode real-modem \
-  -allow-real-dial -oneshot-number 10010                  # two explicit confirmations
+  -allow-real-dial -oneshot-number 10010                  # outbound only
+# Incoming ATA/CHUP in real-modem mode needs the separate -allow-real-incoming opt-in
 ```
 
 Minimum Go version in Diago's tagged module and its selected dependencies is

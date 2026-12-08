@@ -64,7 +64,7 @@ func newBrokerCell(c *BrokerClient) *brokerCell {
 // NewBrokerCell returns the broker-backed cellular controller used by the
 // gateway command. Dialing and hangup remain gated by the broker's one-shot
 // authorization, owner binding, call-identity latches and call lease.
-func NewBrokerCell(c *BrokerClient) CellController { return newBrokerCell(c) }
+func NewBrokerCell(c *BrokerClient) BrokerCellController { return newBrokerCell(c) }
 
 func (b *brokerCell) fail(format string, args ...any) error {
 	reason := fmt.Sprintf(format, args...)
@@ -156,6 +156,37 @@ func (b *brokerCell) ConfirmIdle(ctx context.Context) error {
 // RejectIncoming discards a ringing event only if its generation matches the
 // controller and the broker confirms CHUP plus an empty CLCC. Any uncertainty
 // locks the line rather than allowing a blind reject retry.
+func (b *brokerCell) IncomingEnded(ctx context.Context) (bool, error) {
+	b.mu.Lock()
+	lease := b.lease
+	b.mu.Unlock()
+	if lease == "" {
+		return false, b.fail("no incoming call lease to monitor")
+	}
+	r, err := b.status(ctx, lease)
+	if err != nil {
+		return false, err
+	}
+	if r.Lease != lease {
+		return false, b.join("incoming status lease mismatch")
+	}
+	calls, err := parseCalls(r.Calls)
+	if err != nil {
+		return false, b.join("malformed incoming call status")
+	}
+	if r.IncomingEnded {
+		if len(calls) != 0 {
+			return false, b.join("ended incoming call still listed")
+		}
+		return true, nil
+	}
+	if len(calls) != 1 || calls[0].dir != 1 || calls[0].mode != 0 || calls[0].multiparty != 0 ||
+		(calls[0].state != 0 && calls[0].state != 2 && calls[0].state != 3) {
+		return false, b.join("incoming call identity unconfirmed")
+	}
+	return false, nil
+}
+
 func (b *brokerCell) RejectIncoming(ctx context.Context, event IncomingCall) error {
 	if event.State != "ringing" || !incomingEventIDPattern.MatchString(event.EventID) || event.Generation == "" {
 		return errors.New("invalid incoming call event")

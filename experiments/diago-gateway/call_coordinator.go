@@ -19,6 +19,20 @@ type CellController interface {
 	Hangup(context.Context) error
 	ConfirmIdleAfterHangup(context.Context) error
 }
+
+// IncomingCallController provides broker-owned inbound answer/reject and a
+// lease-bound remote-end observation. Implementations must fail closed when
+// modem identity or generation cannot be confirmed.
+type IncomingCallController interface {
+	AnswerIncoming(context.Context, IncomingCall) error
+	RejectIncoming(context.Context, IncomingCall) error
+	IncomingEnded(context.Context) (bool, error)
+}
+
+type BrokerCellController interface {
+	CellController
+	IncomingCallController
+}
 type oneShotPolicy struct {
 	mu     sync.Mutex
 	number string

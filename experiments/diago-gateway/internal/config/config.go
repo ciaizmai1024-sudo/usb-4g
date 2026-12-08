@@ -41,6 +41,7 @@ type SIPConfig struct {
 	Port         int                `json:"port"`
 	Realm        string             `json:"realm"`
 	User         string             `json:"user"`
+	IncomingUser string             `json:"incoming_user,omitempty"`
 	PasswordFile string             `json:"password_file"`
 	Accounts     []SIPAccountConfig `json:"accounts,omitempty"`
 	LANCIDRs     []string           `json:"lan_cidrs"`
@@ -52,10 +53,11 @@ type SIPAccountConfig struct {
 }
 
 type CallConfig struct {
-	AuthorizedNumber   string `json:"authorized_number"`
-	MaxDurationSeconds int    `json:"max_duration_seconds"`
-	MaxAttempts        int    `json:"max_attempts"`
-	RetryGapSeconds    int    `json:"retry_gap_seconds"`
+	AuthorizedNumber           string `json:"authorized_number"`
+	MaxDurationSeconds         int    `json:"max_duration_seconds"`
+	MaxAttempts                int    `json:"max_attempts"`
+	RetryGapSeconds            int    `json:"retry_gap_seconds"`
+	IncomingRingTimeoutSeconds int    `json:"incoming_ring_timeout_seconds"`
 }
 
 type BrokerConfig struct {
@@ -118,8 +120,22 @@ func (c *Config) Validate() error {
 		}
 		seenUsers[account.User] = struct{}{}
 	}
+	if c.SIP.IncomingUser != "" {
+		if !sipUserPattern.MatchString(c.SIP.IncomingUser) {
+			return errors.New("sip.incoming_user must be a configured SIP account")
+		}
+		if _, ok := seenUsers[c.SIP.IncomingUser]; !ok {
+			return errors.New("sip.incoming_user must be a configured SIP account")
+		}
+	}
 	if c.Call.MaxDurationSeconds < 15 || c.Call.MaxDurationSeconds > 120 {
 		return errors.New("call.max_duration_seconds must be between 15 and 120")
+	}
+	if c.Call.IncomingRingTimeoutSeconds == 0 {
+		c.Call.IncomingRingTimeoutSeconds = 20
+	}
+	if c.Call.IncomingRingTimeoutSeconds < 5 || c.Call.IncomingRingTimeoutSeconds > 60 {
+		return errors.New("call.incoming_ring_timeout_seconds must be between 5 and 60")
 	}
 	if c.Call.MaxAttempts == 0 {
 		c.Call.MaxAttempts = 1

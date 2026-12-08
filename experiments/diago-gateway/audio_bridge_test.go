@@ -210,11 +210,12 @@ func TestAudioBridgeRejectsMalformedInputAndRestores(t *testing.T) {
 }
 func TestAudioBridgeCleanupError(t *testing.T) {
 	media := &channelMedia{in: make(chan []byte, 1), out: make(chan []byte, 1), closed: make(chan struct{})}
-	modem := &channelModem{capture: make(chan []int16), inject: make(chan []int16), closed: make(chan struct{}), closeErr: errors.New("restore failed")}
+	restoreErr := errors.New("restore failed")
+	modem := &channelModem{capture: make(chan []int16), inject: make(chan []int16), closed: make(chan struct{}), closeErr: restoreErr}
 	b, _ := NewAudioBridge(&NegotiatedPCMU{Reader: media, Writer: media}, modem, 0, media.Close)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if e := b.Run(ctx); e == nil || !errors.Is(e, context.Canceled) {
+	if e := b.Run(ctx); e == nil || !errors.Is(e, context.Canceled) || !errors.Is(e, restoreErr) {
 		t.Fatal(e)
 	}
 }

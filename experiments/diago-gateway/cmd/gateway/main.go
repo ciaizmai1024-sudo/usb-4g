@@ -6,7 +6,8 @@
 //
 // It never registers with an internet telephony provider, never binds a public
 // address, and dials at most the one authorized destination per process. Real
-// dialing additionally requires two explicit command line confirmations.
+// dialing requires two CLI confirmations; real incoming ATA/CHUP actions require
+// the separate -allow-real-incoming opt-in.
 package main
 
 import (
@@ -38,12 +39,13 @@ import (
 )
 
 type options struct {
-	configPath    string
-	modeOverride  string
-	allowRealDial bool
-	oneShot       string
-	dryRun        bool
-	logLevel      string
+	configPath        string
+	modeOverride      string
+	allowRealDial     bool
+	allowRealIncoming bool
+	oneShot           string
+	dryRun            bool
+	logLevel          string
 }
 
 func main() {
@@ -51,6 +53,7 @@ func main() {
 	flag.StringVar(&o.configPath, "config", "", "gateway config file (must be 0600)")
 	flag.StringVar(&o.modeOverride, "mode", "", "override mode: echo, mock-modem or real-modem")
 	flag.BoolVar(&o.allowRealDial, "allow-real-dial", false, "required before a real-modem run may dial")
+	flag.BoolVar(&o.allowRealIncoming, "allow-real-incoming", false, "required before a real-modem run may answer or reject cellular incoming calls")
 	flag.StringVar(&o.oneShot, "oneshot-number", "", "destination confirmation; must equal call.authorized_number")
 	flag.BoolVar(&o.dryRun, "dry-run", false, "run startup checks, report them, then exit")
 	flag.StringVar(&o.logLevel, "log-level", "info", "log level: info or debug (debug may expose SIP details)")
@@ -80,6 +83,9 @@ func run(o options) error {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	if o.allowRealIncoming && cfg.Mode != modeRealModem {
+		return errors.New("-allow-real-incoming is valid only in real-modem mode")
+	}
 	if o.oneShot != "" && o.oneShot != cfg.Call.AuthorizedNumber {
 		return errors.New("-oneshot-number must equal call.authorized_number")
 	}
@@ -130,8 +136,13 @@ func run(o options) error {
 	if err != nil {
 		return fmt.Errorf("registrar: %w", err)
 	}
+	incomingUser := cfg.SIP.IncomingUser
+	if incomingUser == "" {
+		incomingUser = defaultUser
+	}
 	app := &gatewayRuntime{cfg: cfg, log: log, auth: auth, authenticators: authenticators, registrations: registrations, networks: networks,
-		allowRealDial: o.allowRealDial, oneShotConfirmed: o.oneShot != "", started: time.Now()}
+		incomingUser: incomingUser, allowRealDial: o.allowRealDial, allowRealIncoming: o.allowRealIncoming,
+		oneShotConfirmed: o.oneShot != "", started: time.Now()}
 	go registrations.Run(ctx, time.Second)
 	defer app.close()
 
@@ -152,6 +163,7 @@ func run(o options) error {
 		}
 		app.brokerGeneration = status.Generation
 		cell := gateway.NewBrokerCell(client)
+		app.cell = cell
 		if err = cell.ConfirmIdle(ctx); err != nil {
 			return fmt.Errorf("cellular line is not idle: %w", err)
 		}
@@ -180,7 +192,7 @@ func run(o options) error {
 	}
 	if o.dryRun {
 		log.Info("startup checks passed", "mode", cfg.Mode, "sip_port", cfg.SIP.Port, "status_listen", cfg.StatusListen,
-			"dial_allowed", app.dialAllowed())
+			"dial_allowed", app.dialAllowed(), "incoming_actions_allowed", app.incomingActionsAllowed())
 		return nil
 	}
 
@@ -204,9 +216,15 @@ func run(o options) error {
 	if err = server.ServeBackground(ctx, app.dialog); err != nil {
 		return fmt.Errorf("sip listen: %w", err)
 	}
+	app.diagoServer = server
+	if cfg.Mode != modeEcho {
+		app.wg.Add(1)
+		go app.incomingLoop(ctx)
+	}
 	log.Info("gateway listening", "mode", cfg.Mode, "lan_only", true,
 		"max_duration_s", cfg.Call.MaxDurationSeconds, "capture_channel", cfg.Audio.CaptureChannel,
-		"dial_allowed", app.dialAllowed())
+		"dial_allowed", app.dialAllowed(), "incoming_actions_allowed", app.incomingActionsAllowed(),
+		"incoming_user_configured", app.incomingUser != "")
 
 	var statusServer *http.Server
 	if cfg.StatusListen != "" {
@@ -239,12 +257,18 @@ type gatewayRuntime struct {
 	authenticators map[string]*gateway.Authenticator
 	networks       []*net.IPNet
 	broker         *gateway.BrokerClient
+	cell           gateway.BrokerCellController
 	coord          *gateway.OutboundCoordinator
+	diagoServer    *diago.Diago
 	started        time.Time
 
-	brokerGeneration string
-	allowRealDial    bool
-	oneShotConfirmed bool
+	brokerGeneration  string
+	incomingUser      string
+	allowRealDial     bool
+	allowRealIncoming bool
+	oneShotConfirmed  bool
+	incomingMu        sync.Mutex
+	incomingHandled   string
 
 	line          sync.Mutex
 	accepted      atomic.Uint64
@@ -541,6 +565,330 @@ func (r *gatewayRuntime) dialAllowed() bool {
 		return r.allowRealDial && r.oneShotConfirmed
 	}
 	return r.cfg.Mode == modeMockModem || r.cfg.Mode == modeEcho
+}
+
+func (r *gatewayRuntime) incomingActionsAllowed() bool {
+	return r.cfg.Mode != modeRealModem || r.allowRealIncoming
+}
+
+func (r *gatewayRuntime) markIncomingHandled(eventID string) bool {
+	r.incomingMu.Lock()
+	defer r.incomingMu.Unlock()
+	if eventID == "" || r.incomingHandled == eventID {
+		return false
+	}
+	r.incomingHandled = eventID
+	return true
+}
+
+func (r *gatewayRuntime) incomingLoop(ctx context.Context) {
+	defer r.wg.Done()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		event, err := r.broker.IncomingCall(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				r.log.Debug("incoming event poll failed", "reason", classify(err))
+			}
+		} else if event.State == "ringing" {
+			if event.Generation != r.brokerGeneration {
+				if r.markIncomingHandled(event.EventID) {
+					r.log.Warn("incoming event generation mismatch")
+				}
+			} else if !r.incomingActionsAllowed() {
+				if r.markIncomingHandled(event.EventID) {
+					r.log.Warn("incoming call ignored: real incoming-call action not authorized")
+				}
+			} else if r.line.TryLock() {
+				if r.markIncomingHandled(event.EventID) {
+					r.wg.Add(1)
+					go func(event gateway.IncomingCall) {
+						defer r.wg.Done()
+						defer r.line.Unlock()
+						r.handleIncoming(ctx, event)
+					}(event)
+				} else {
+					r.line.Unlock()
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (r *gatewayRuntime) contactTarget(binding registrar.Binding) (sip.Uri, error) {
+	var target sip.Uri
+	var headerParams sip.HeaderParams
+	if _, err := sip.ParseAddressValue(binding.URI, &target, &headerParams); err != nil {
+		return sip.Uri{}, errors.New("invalid registered Contact")
+	}
+	if !strings.EqualFold(target.Scheme, "sip") || target.Wildcard || target.User == "" || target.Password != "" ||
+		target.Host == "" || target.Port < 0 || target.Port > 65535 {
+		return sip.Uri{}, errors.New("unsupported registered Contact")
+	}
+	ip := net.ParseIP(target.Host)
+	if ip == nil || !r.inLAN(ip) {
+		return sip.Uri{}, errors.New("registered Contact is not a permitted LAN IP")
+	}
+	if target.Port == 0 {
+		target.Port = 5060
+	}
+	for _, param := range target.UriParams {
+		switch strings.ToLower(param.K) {
+		case "transport":
+			if !strings.EqualFold(param.V, "udp") {
+				return sip.Uri{}, errors.New("registered Contact transport is unsupported")
+			}
+		case "user":
+			if param.V != "" && !strings.EqualFold(param.V, "phone") {
+				return sip.Uri{}, errors.New("registered Contact URI user parameter is unsupported")
+			}
+		default:
+			// In particular, reject maddr/ttl/other routing overrides: the
+			// literal host checked above must remain the actual destination.
+			return sip.Uri{}, errors.New("registered Contact URI parameter is unsupported")
+		}
+	}
+	for _, param := range headerParams {
+		switch strings.ToLower(param.K) {
+		case "expires", "q", "+sip.instance", "reg-id", "ob":
+		case "transport":
+			if !strings.EqualFold(param.V, "udp") {
+				return sip.Uri{}, errors.New("registered Contact transport is unsupported")
+			}
+		default:
+			return sip.Uri{}, errors.New("registered Contact header parameter is unsupported")
+		}
+	}
+	if len(target.Headers) != 0 {
+		return sip.Uri{}, errors.New("registered Contact request headers are unsupported")
+	}
+	return target, nil
+}
+
+func (r *gatewayRuntime) rejectIncoming(ctx context.Context, event gateway.IncomingCall, reason string) {
+	if ctx.Err() != nil || !r.incomingActionsAllowed() || r.cell == nil {
+		return
+	}
+	if err := r.cell.RejectIncoming(ctx, event); err != nil {
+		r.record(err)
+		return
+	}
+	r.denied.Add(1)
+	r.log.Info("incoming call rejected", "reason", reason)
+}
+
+var errIncomingEventChanged = errors.New("incoming event changed during SIP route")
+
+func (r *gatewayRuntime) watchIncomingEvent(ctx context.Context, event gateway.IncomingCall, cancel context.CancelFunc) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		var result error
+		defer func() { done <- result }()
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			current, err := r.broker.IncomingCall(ctx)
+			if err != nil {
+				if ctx.Err() == nil {
+					result = err
+					cancel()
+				}
+				return
+			}
+			if current.Generation != event.Generation || current.State != "ringing" || current.EventID != event.EventID {
+				result = errIncomingEventChanged
+				cancel()
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return done
+}
+
+func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.IncomingCall) {
+	bindings := r.registrations.LookupUser(r.incomingUser)
+	var target sip.Uri
+	for _, binding := range bindings {
+		candidate, err := r.contactTarget(binding)
+		if err == nil {
+			target = candidate
+			break
+		}
+	}
+	if target.Host == "" {
+		r.rejectIncoming(ctx, event, "no permitted registered Contact")
+		return
+	}
+
+	inviteCtx, cancelInvite := context.WithTimeout(ctx, time.Duration(r.cfg.Call.IncomingRingTimeoutSeconds)*time.Second)
+	watchDone := r.watchIncomingEvent(inviteCtx, event, cancelInvite)
+	headers := make([]sip.Header, 0, 1)
+	if event.Caller != "" {
+		headers = append(headers, sip.NewHeader("P-Asserted-Identity", fmt.Sprintf("<sip:%s@%s>", event.Caller, r.cfg.SIP.Realm)))
+	}
+	dialog, med, err := r.diagoServer.Invite(inviteCtx, target, diago.InviteOptions{Headers: headers})
+	cancelInvite()
+	watchErr := <-watchDone
+	if err != nil {
+		if errors.Is(watchErr, errIncomingEventChanged) {
+			r.log.Info("incoming caller ended before SIP answer")
+			return
+		}
+		if watchErr != nil {
+			r.record(watchErr)
+			return
+		}
+		r.log.Info("incoming SIP route failed", "reason", classify(err))
+		r.rejectIncoming(ctx, event, "SIP contact did not answer")
+		return
+	}
+	if watchErr != nil {
+		if med != nil {
+			_ = med.Close()
+		}
+		if dialog != nil {
+			if dialog.LoadState() == sip.DialogStateConfirmed {
+				byeCtx, byeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = dialog.Bye(byeCtx)
+				byeCancel()
+			}
+			_ = dialog.Close()
+		}
+		if errors.Is(watchErr, errIncomingEventChanged) {
+			r.log.Info("incoming caller ended during SIP answer")
+		} else {
+			r.record(watchErr)
+		}
+		return
+	}
+
+	answered := false
+	bridgeStarted := false
+	var modem gateway.ModemAudio
+	defer func() {
+		if !bridgeStarted {
+			if modem != nil {
+				_ = modem.Close()
+			}
+			if med != nil {
+				_ = med.Close()
+			}
+		}
+		if dialog != nil {
+			if dialog.LoadState() == sip.DialogStateConfirmed {
+				byeCtx, byeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if byeErr := dialog.Bye(byeCtx); byeErr != nil {
+					r.log.Info("incoming SIP dialog cleanup failed", "reason", classify(byeErr))
+				}
+				byeCancel()
+			}
+			_ = dialog.Close()
+		}
+		if answered {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cleanupErr := r.cell.Hangup(cleanupCtx)
+			if cleanupErr == nil {
+				cleanupErr = r.cell.ConfirmIdleAfterHangup(cleanupCtx)
+			}
+			cleanupCancel()
+			if cleanupErr != nil {
+				r.record(cleanupErr)
+			}
+		}
+	}()
+
+	if dialog.Context().Err() != nil {
+		r.rejectIncoming(ctx, event, "SIP caller left before cellular answer")
+		return
+	}
+	if err = r.cell.AnswerIncoming(ctx, event); err != nil {
+		r.record(err)
+		return
+	}
+	answered = true
+	r.accepted.Add(1)
+
+	callCtx, cancelCall := context.WithTimeout(ctx, time.Duration(r.cfg.Call.MaxDurationSeconds)*time.Second)
+	stopDialogWatch := context.AfterFunc(dialog.Context(), cancelCall)
+	defer func() {
+		stopDialogWatch()
+		cancelCall()
+	}()
+	adapted, err := gateway.NewNegotiatedPCMU(med)
+	if err != nil {
+		r.record(err)
+		return
+	}
+	r.mediaStats.Store(adapted)
+	modem, err = r.openModemAudio(callCtx)
+	if err != nil {
+		r.record(err)
+		return
+	}
+	bridge, err := gateway.NewAudioBridge(adapted, modem, r.cfg.Audio.CaptureChannel, med.Close)
+	if err != nil {
+		r.record(err)
+		return
+	}
+	bridgeStarted = true
+	began := time.Now()
+	runErr := r.runIncomingBridge(callCtx, cancelCall, bridge)
+	stats := bridge.Stats()
+	r.packetsIn.Add(stats.PacketsIn)
+	r.packetsOut.Add(stats.PacketsOut)
+	r.lastCall.Store(map[string]any{
+		"direction": "incoming", "seconds": time.Since(began).Round(time.Millisecond).String(),
+		"rtp_in": stats.PacketsIn, "rtp_out": stats.PacketsOut,
+		"ended_cleanly": runErr == nil, "capture_channel": r.cfg.Audio.CaptureChannel,
+	})
+	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+		r.record(runErr)
+	}
+}
+
+func (r *gatewayRuntime) runIncomingBridge(ctx context.Context, cancel context.CancelFunc, bridge *gateway.AudioBridge) error {
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(ctx) }()
+	ticker := time.NewTicker(750 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			return <-done
+		case <-ticker.C:
+			monitorCtx, monitorCancel := context.WithTimeout(ctx, time.Duration(r.cfg.Broker.TimeoutMS)*time.Millisecond)
+			ended, err := r.cell.IncomingEnded(monitorCtx)
+			monitorCancel()
+			if err != nil {
+				cancel()
+				<-done
+				return err
+			}
+			if ended {
+				cancel()
+				<-done
+				return nil
+			}
+		}
+	}
 }
 
 // dialog runs one SIP session. The cellular path is single line and one shot;

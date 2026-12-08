@@ -63,8 +63,84 @@ func TestLoadConfigValidAndDefaults(t *testing.T) {
 	if cfg.Call.AuthorizedNumber != "10010" {
 		t.Fatal(cfg.Call.AuthorizedNumber)
 	}
-	if cfg.Call.MaxAttempts != 1 || cfg.Call.RetryGapSeconds != 20 {
+	if cfg.Call.MaxAttempts != 1 || cfg.Call.RetryGapSeconds != 20 || cfg.Call.IncomingRingTimeoutSeconds != 20 {
 		t.Fatalf("call retry defaults not applied: %+v", cfg.Call)
+	}
+}
+
+type incomingPolicyCell struct {
+	rejected int
+	event    gateway.IncomingCall
+}
+
+func (c *incomingPolicyCell) ConfirmIdle(context.Context) error                          { return nil }
+func (c *incomingPolicyCell) Dial(context.Context, string) error                         { return nil }
+func (c *incomingPolicyCell) WaitActive(context.Context) error                           { return nil }
+func (c *incomingPolicyCell) Hangup(context.Context) error                               { return nil }
+func (c *incomingPolicyCell) ConfirmIdleAfterHangup(context.Context) error               { return nil }
+func (c *incomingPolicyCell) AnswerIncoming(context.Context, gateway.IncomingCall) error { return nil }
+func (c *incomingPolicyCell) RejectIncoming(_ context.Context, event gateway.IncomingCall) error {
+	c.rejected++
+	c.event = event
+	return nil
+}
+func (c *incomingPolicyCell) IncomingEnded(context.Context) (bool, error) { return false, nil }
+
+func TestIncomingHandlerRejectsWhenNoPermittedContact(t *testing.T) {
+	store, err := registrar.New(120*time.Second, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cell := &incomingPolicyCell{}
+	r := &gatewayRuntime{cfg: &Config{Mode: modeMockModem, SIP: SIPConfig{Realm: "lan"}},
+		incomingUser: "iphone", registrations: store, cell: cell,
+		log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	event := gateway.IncomingCall{EventID: "0123456789abcdef0123456789abcdef", State: "ringing", Generation: "g1"}
+	r.handleIncoming(context.Background(), event)
+	if cell.rejected != 1 || cell.event.EventID != event.EventID || r.denied.Load() != 1 {
+		t.Fatalf("no-contact rejection not applied: rejected=%d denied=%d event=%+v", cell.rejected, r.denied.Load(), cell.event)
+	}
+
+	_, lan, err := net.ParseCIDR("127.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.networks = []*net.IPNet{lan}
+	_, err = store.Register(registrar.RegisterRequest{AOR: "iphone@lan", CallID: "test", CSeq: 1, ExpiresSeconds: 60,
+		Contacts: []registrar.ContactUpdate{{URI: "<sip:iphone@8.8.8.8:5060>"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.handleIncoming(context.Background(), event)
+	if cell.rejected != 2 {
+		t.Fatalf("public Contact was not rejected: %d", cell.rejected)
+	}
+}
+
+func TestContactTargetRestrictsRoutesToTrustedUDPIPContacts(t *testing.T) {
+	_, network, err := net.ParseCIDR("127.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &gatewayRuntime{networks: []*net.IPNet{network}}
+	valid, err := r.contactTarget(registrar.Binding{URI: "<sip:iphone@127.0.0.1:5090>"})
+	if err != nil || valid.User != "iphone" || valid.Host != "127.0.0.1" || valid.Port != 5090 {
+		t.Fatalf("valid contact target = %+v, %v", valid, err)
+	}
+	for _, uri := range []string{
+		"<sip:iphone@localhost:5090>",
+		"<sip:iphone@8.8.8.8:5090>",
+		"<sips:iphone@127.0.0.1:5090>",
+		"<sip:iphone:secret@127.0.0.1:5090>",
+		"<sip:iphone@127.0.0.1:5090;transport=tcp>",
+		"<sip:iphone@127.0.0.1:5090;maddr=8.8.8.8>",
+		"<sip:iphone@127.0.0.1:5090?subject=unsafe>",
+	} {
+		t.Run(uri, func(t *testing.T) {
+			if _, err := r.contactTarget(registrar.Binding{URI: uri}); err == nil {
+				t.Fatalf("unsafe contact accepted: %s", uri)
+			}
+		})
 	}
 }
 
@@ -149,6 +225,27 @@ func TestDialAllowedMatrix(t *testing.T) {
 		if got := r.dialAllowed(); got != tc.want {
 			t.Fatalf("mode=%s allow=%v oneShot=%v got=%v want=%v", tc.mode, tc.allow, tc.oneShot, got, tc.want)
 		}
+	}
+}
+
+func TestIncomingActionsRequireExplicitRealModeAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		mode  string
+		allow bool
+		want  bool
+	}{
+		{modeEcho, false, true},
+		{modeMockModem, false, true},
+		{modeRealModem, false, false},
+		{modeRealModem, true, true},
+	} {
+		r := &gatewayRuntime{cfg: &Config{Mode: tc.mode}, allowRealIncoming: tc.allow}
+		if got := r.incomingActionsAllowed(); got != tc.want {
+			t.Fatalf("mode=%s allow=%v got=%v want=%v", tc.mode, tc.allow, got, tc.want)
+		}
+	}
+	if err := run(options{configPath: writeConfig(t, baseConfig), allowRealIncoming: true}); err == nil || !strings.Contains(err.Error(), "only in real-modem mode") {
+		t.Fatalf("hardware authorization flag accepted in mock mode: %v", err)
 	}
 }
 

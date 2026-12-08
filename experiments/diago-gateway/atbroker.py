@@ -245,7 +245,9 @@ class Broker:
         ends=(line.startswith(b'+CEND:') or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE'))
         if starts:
             current=self.incoming_call
-            if current is None or current['state']!='ringing' or now-current['started']>180:
+            owned_answer=(current is not None and current['state']=='answered' and self.call_direction==1 and
+                          self.call_event_id==current['id'])
+            if current is None or (current['state']!='ringing' and not owned_answer) or now-current['started']>180:
                 current={'id':secrets.token_hex(16),'state':'ringing','caller':'','started':now}
                 self.incoming_call=current
             if line.startswith(b'+CLIP:'):
@@ -424,9 +426,15 @@ class Broker:
                 self.incoming_urc(line)
                 self.call_urc_epoch+=1
                 if line==b'RING' or line.startswith((b'+CRING:',b'+CLIP:',b'+CCWA:')):
-                    self.call_activity_epoch+=1
-                    same_incoming=(self.call_direction==1 and self.call_event_id and self.incoming_call and
-                                   self.incoming_call['id']==self.call_event_id and self.incoming_call['state']=='ringing')
+                    same_owned=(self.call_direction==1 and self.call_event_id and self.incoming_call and
+                                self.incoming_call['id']==self.call_event_id and self.incoming_call['state'] in ('ringing','answered'))
+                    tx=self.active
+                    same_transaction=(tx is not None and tx.method in ('call.answer','call.reject') and
+                                      (tx.method!='call.reject' or not getattr(tx,'reject_started',False)) and
+                                      self.incoming_call is not None and tx.event_id==self.incoming_call['id'] and
+                                      self.incoming_call['state']=='ringing')
+                    same_incoming=same_owned or same_transaction
+                    if not same_incoming:self.call_activity_epoch+=1
                     if self.dial_started and not same_incoming:self.call_foreign=True
                 if self.dial_started and (line.startswith(b'+CEND:') or line in (b'NO CARRIER',b'BUSY',b'NO ANSWER',b'NO DIALTONE')) and not self.hangup_requested:
                     same_incoming_end=(self.call_direction==1 and self.call_event_id and self.incoming_call and
@@ -537,8 +545,10 @@ class Broker:
                     self.modout.extend(tx.command);continue
                 if tx.method=='call.reject' and tx.stage=='reject_confirm':
                     current=self.incoming_call
-                    if line!=b'OK' or tx.clcc or tx.abandoned or tx.client not in self.clients or current is None or current['id']!=tx.event_id or current['state']!='ended':
+                    if line!=b'OK' or tx.clcc or tx.abandoned or tx.client not in self.clients or tx.urc_epoch!=self.call_activity_epoch or current is None or current['id']!=tx.event_id or current['state'] not in ('ringing','ended'):
                         self.fail('incoming reject confirmation uncertain');continue
+                    if current['state']=='ringing':
+                        current['state']='ended';current['ended_at']=time.monotonic()
                     self.reply(tx.client,{'id':tx.ident,'result':{'final':'OK','calls':[],'generation':self.generation}})
                     self.active=None;self.pump();continue
                 if tx.method=='call.answer' and tx.stage=='answer_preflight':
@@ -735,7 +745,7 @@ class Broker:
                 if self.active and self.active.method=='call.reject' and self.active.stage=='reject' and not getattr(self.active,'reject_started',False):
                     tx=self.active
                     current=self.incoming_call
-                    if not self.identity_ok() or tx.abandoned or tx.client not in self.clients or current is None or current['id']!=tx.event_id or current['state']!='ringing' or self.modbuf or self.sms_continuation:
+                    if not self.identity_ok() or tx.abandoned or tx.client not in self.clients or current is None or current['id']!=tx.event_id or current['state']!='ringing' or tx.urc_epoch!=self.call_activity_epoch or self.modbuf or self.sms_continuation:
                         self.fail('incoming reject send boundary unconfirmed')
                     else:
                         tx.reject_started=True
@@ -744,7 +754,7 @@ class Broker:
                     current=self.incoming_call
                     if not self.identity_ok():
                         self.fail('incoming answer send boundary unconfirmed')
-                    elif tx.abandoned or tx.client not in self.clients or current is None or current['id']!=tx.event_id or current['state']!='ringing' or self.modbuf or self.sms_continuation:
+                    elif tx.abandoned or tx.client not in self.clients or current is None or current['id']!=tx.event_id or current['state']!='ringing' or tx.urc_epoch!=self.call_activity_epoch or self.modbuf or self.sms_continuation:
                         self.fail('incoming answer send boundary unconfirmed')
                     else:
                         # Bind cleanup ownership before writing ATA. If delivery

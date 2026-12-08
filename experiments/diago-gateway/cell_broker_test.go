@@ -47,6 +47,31 @@ func TestBrokerCellAnswersOnlyAgainstTheEventGeneration(t *testing.T) {
 	}
 }
 
+func TestBrokerCellReportsConfirmedIncomingRemoteEnd(t *testing.T) {
+	const eventID = "0123456789abcdef0123456789abcdef"
+	const lease = "0123456789abcdef01234567"
+	path := fakeBroker(t, func(r brokerRequest) string {
+		switch r.Method {
+		case "call.answer":
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":["+CLCC: 1,1,0,0,0"],"lease":%q,"generation":"g1"}}`, r.ID, lease)
+		case "call.status":
+			return fmt.Sprintf(`{"id":%d,"result":{"final":"OK","calls":[],"incoming_ended":true,"lease":%q,"generation":"g1"}}`, r.ID, lease)
+		default:
+			return fmt.Sprintf(`{"id":%d,"error":"unexpected"}`, r.ID)
+		}
+	})
+	client, _ := NewBrokerClient(path, time.Second)
+	cell := newBrokerCell(client)
+	event := IncomingCall{EventID: eventID, State: "ringing", Generation: "g1"}
+	if err := cell.AnswerIncoming(context.Background(), event); err != nil {
+		t.Fatal(err)
+	}
+	ended, err := cell.IncomingEnded(context.Background())
+	if err != nil || !ended {
+		t.Fatalf("IncomingEnded() = %v, %v", ended, err)
+	}
+}
+
 func TestBrokerCellRejectsAndChecksGeneration(t *testing.T) {
 	const eventID = "0123456789abcdef0123456789abcdef"
 	var requests atomic.Int32

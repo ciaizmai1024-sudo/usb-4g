@@ -39,11 +39,19 @@ func openControllerPTY(t *testing.T) (int, string) {
 	return master, fmt.Sprintf("/dev/pts/%d", number)
 }
 
-func runFakeVoiceModem(ctx context.Context, master int, done chan<- struct{}) {
+func runFakeVoiceModem(ctx context.Context, master int, incomingEvents <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
 	var input strings.Builder
-	active := false
+	active, incoming, answered := false, false, false
 	for ctx.Err() == nil {
+		select {
+		case <-incomingEvents:
+			incoming, answered = true, false
+			if writePTYResponse(ctx, master, []byte("\r\nRING\r\n+CLIP: \"+1234567890\",145\r\n")) != nil {
+				return
+			}
+		default:
+		}
 		fds := []unix.PollFd{{Fd: int32(master), Events: unix.POLLIN}}
 		_, err := unix.Poll(fds, 20)
 		if err == unix.EINTR {
@@ -72,6 +80,10 @@ func runFakeVoiceModem(ctx context.Context, master int, done chan<- struct{}) {
 			input.Reset()
 			var response string
 			switch {
+			case command == "AT+CLCC" && incoming && answered:
+				response = "\r\n+CLCC: 1,1,0,0,0,\"1234567890\",145\r\nOK\r\n"
+			case command == "AT+CLCC" && incoming:
+				response = "\r\n+CLCC: 1,1,4,0,0,\"1234567890\",145\r\nOK\r\n"
 			case command == "AT+CLCC" && active:
 				response = "\r\n+CLCC: 1,0,0,0,0,\"10010\",129\r\nOK\r\n"
 			case command == "AT+CLCC":
@@ -79,8 +91,14 @@ func runFakeVoiceModem(ctx context.Context, master int, done chan<- struct{}) {
 			case command == "ATD10010;":
 				active = true
 				response = "\r\nCONNECT\r\nOK\r\n"
+			case command == "AT+ATA" && incoming && !answered:
+				answered = true
+				response = "\r\nOK\r\n"
+			case command == "AT+CHUP" && incoming && !answered:
+				incoming = false
+				response = "\r\nNO CARRIER\r\n"
 			case command == "AT+CHUP":
-				active = false
+				active, incoming, answered = false, false, false
 				response = "\r\nOK\r\n"
 			default:
 				response = "\r\nERROR\r\n"
@@ -154,6 +172,20 @@ func brokerPTYRequest(t *testing.T, path string, id int, method string, fields m
 	return result
 }
 
+func brokerPTYIncoming(t *testing.T, path string, firstID int) (map[string]any, int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for id := firstID; time.Now().Before(deadline); id++ {
+		result := brokerPTYRequest(t, path, id, "call.incoming", nil)
+		if result["state"] == "ringing" {
+			return result, id + 1
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for simulated incoming event")
+	return nil, firstID
+}
+
 func TestControllerEndToEndOverLinuxPTYAndUnixIPC(t *testing.T) {
 	master, slave := openControllerPTY(t)
 	port, err := serialport.Open(slave, serialport.Options{AllowPTY: true, BaudRate: 115200})
@@ -165,14 +197,15 @@ func TestControllerEndToEndOverLinuxPTYAndUnixIPC(t *testing.T) {
 		_ = port.Close()
 		t.Fatal(err)
 	}
-	controller, err := NewController(engine, port.Identity().Generation, DialPolicy{AllowAnyNumber: true})
+	controller, err := NewController(engine, port.Identity().Generation, DialPolicy{AllowAnyNumber: true, AllowIncomingActions: true})
 	if err != nil {
 		_ = engine.Close()
 		t.Fatal(err)
 	}
 	modemCtx, stopModem := context.WithCancel(context.Background())
 	modemDone := make(chan struct{})
-	go runFakeVoiceModem(modemCtx, master, modemDone)
+	incomingEvents := make(chan struct{}, 2)
+	go runFakeVoiceModem(modemCtx, master, incomingEvents, modemDone)
 	defer func() {
 		stopModem()
 		_ = controller.Close()
@@ -223,5 +256,33 @@ func TestControllerEndToEndOverLinuxPTYAndUnixIPC(t *testing.T) {
 	status := brokerPTYRequest(t, socket, 5, "modem.status", nil)
 	if status["connected"] != true || status["lease_present"] != false || status["generation"] != port.Identity().Generation {
 		t.Fatalf("post-release modem status = %#v", status)
+	}
+
+	incomingEvents <- struct{}{}
+	ring, nextID := brokerPTYIncoming(t, socket, 6)
+	eventID, ok := ring["event_id"].(string)
+	if !ok || len(eventID) != 32 || ring["caller"] != "+1234567890" {
+		t.Fatalf("incoming snapshot = %#v", ring)
+	}
+	answered := brokerPTYRequest(t, socket, nextID, "call.answer", map[string]any{"event_id": eventID})
+	incomingLease, ok := answered["lease"].(string)
+	if !ok || incomingLease == "" || answered["final"] != "OK" || len(answered["calls"].([]any)) != 1 {
+		t.Fatalf("incoming answer = %#v", answered)
+	}
+	incomingHangup := brokerPTYRequest(t, socket, nextID+1, "call.hangup", map[string]any{"lease": incomingLease})
+	if incomingHangup["final"] != "OK" || len(incomingHangup["calls"].([]any)) != 0 {
+		t.Fatalf("incoming hangup = %#v", incomingHangup)
+	}
+	incomingIdle := brokerPTYRequest(t, socket, nextID+2, "call.status", map[string]any{"lease": incomingLease})
+	if incomingIdle["lease_released"] != true {
+		t.Fatalf("incoming idle release = %#v", incomingIdle)
+	}
+
+	incomingEvents <- struct{}{}
+	secondRing, nextID := brokerPTYIncoming(t, socket, nextID+3)
+	secondEventID, _ := secondRing["event_id"].(string)
+	rejected := brokerPTYRequest(t, socket, nextID, "call.reject", map[string]any{"event_id": secondEventID})
+	if rejected["final"] != "OK" || len(rejected["calls"].([]any)) != 0 || rejected["lease"] != nil {
+		t.Fatalf("incoming reject = %#v", rejected)
 	}
 }

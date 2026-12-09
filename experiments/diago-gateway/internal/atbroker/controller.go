@@ -21,10 +21,12 @@ var controllerCaller = regexp.MustCompile(`^\+CLIP:\s*"(\+?[0-9]{3,15})"`)
 // DialPolicy is an explicit PTY-broker policy. It does not change production
 // config and must be selected by the caller of NewController.
 type DialPolicy struct {
-	AuthorizedNumber string
-	AllowAnyNumber   bool
-	// MaxCallSeconds is enforced when the owner polls call.status. Autonomous
-	// deadline/owner-death cleanup is not yet implemented in this prototype.
+	AuthorizedNumber     string
+	AllowAnyNumber       bool
+	AllowIncomingActions bool
+	// MaxCallSeconds triggers autonomous CLCC-verified cleanup; a live owner
+	// retains the lease until it acknowledges the ended call. Linux also checks
+	// process start identity for owner-death cleanup.
 	MaxCallSeconds int
 }
 
@@ -32,11 +34,13 @@ type incomingSnapshot struct {
 	EventID string
 	State   string
 	Caller  string
+	EndedAt time.Time
 }
 
 // Controller connects the strict IPC scaffold to the Go AT core and lease
-// primitives. It is an un-deployed prototype; incoming ATA/CHUP actions and
-// owner-death cleanup remain intentionally unsupported pending parity work.
+// primitives. It is an un-deployed prototype; incoming ATA/CHUP requires the
+// explicit AllowIncomingActions opt-in. Watchdog behavior is covered by fake
+// transports only; hardware and full Python parity remain unverified.
 type Controller struct {
 	engine          *atcore.Engine
 	book            *LeaseBook
@@ -45,11 +49,14 @@ type Controller struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	done            chan struct{}
+	watchDone       chan struct{}
 	gate            chan struct{}
 	mu              sync.Mutex
 	lease           *CallLease
+	leaseEventID    string
 	callDeadline    time.Time
 	watchdogExpired bool
+	watchdogCleaned bool
 	incoming        incomingSnapshot
 	dialUsed        bool
 	failed          bool
@@ -75,9 +82,10 @@ func NewController(engine *atcore.Engine, generation string, policy DialPolicy) 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Controller{engine: engine, book: book, generation: generation, policy: policy,
-		ctx: ctx, cancel: cancel, done: make(chan struct{}), gate: make(chan struct{}, 1),
+		ctx: ctx, cancel: cancel, done: make(chan struct{}), watchDone: make(chan struct{}), gate: make(chan struct{}, 1),
 		incoming: incomingSnapshot{State: "none"}}
 	go c.readURCs()
+	go c.watchCalls()
 	return c, nil
 }
 
@@ -111,8 +119,16 @@ func (c *Controller) Handle(ctx context.Context, peer PeerIdentity, request Requ
 		return c.dial(ctx, peer, request.Number)
 	case "call.hangup":
 		return c.hangup(ctx, peer, request.Lease, false)
-	case "call.answer", "call.reject":
-		return nil, errors.New("incoming cellular actions are not implemented in the Go broker")
+	case "call.answer":
+		if !c.policy.AllowIncomingActions {
+			return nil, errors.New("incoming cellular actions are disabled")
+		}
+		return c.answerIncoming(ctx, peer, request.EventID)
+	case "call.reject":
+		if !c.policy.AllowIncomingActions {
+			return nil, errors.New("incoming cellular actions are disabled")
+		}
+		return c.rejectIncoming(ctx, peer, request.EventID)
 	default:
 		return nil, errors.New("unsupported broker method")
 	}
@@ -134,6 +150,9 @@ func (c *Controller) modemStatus() (json.RawMessage, error) {
 
 func (c *Controller) callIncoming() (json.RawMessage, error) {
 	c.mu.Lock()
+	if c.incoming.State == "ended" && !c.incoming.EndedAt.IsZero() && time.Since(c.incoming.EndedAt) > 30*time.Second {
+		c.incoming = incomingSnapshot{State: "none"}
+	}
 	snapshot := c.incoming
 	busy := c.lease != nil || c.failed || c.closed
 	c.mu.Unlock()
@@ -191,6 +210,9 @@ func (c *Controller) callStatus(ctx context.Context, peer PeerIdentity, token st
 				c.latchFailure()
 				return nil, err
 			}
+			c.mu.Lock()
+			c.watchdogCleaned = true
+			c.mu.Unlock()
 		}
 	} else if token != "" {
 		return nil, errors.New("no lease is held")
@@ -208,7 +230,14 @@ func (c *Controller) callStatus(ctx context.Context, peer PeerIdentity, token st
 			watchdogExpired := c.watchdogExpired
 			c.mu.Unlock()
 			if remoteEnded || watchdogExpired {
-				result["call_ended"] = true
+				c.mu.Lock()
+				incomingLease := c.leaseEventID != "" && lease.Record.Direction == 1
+				c.mu.Unlock()
+				if incomingLease {
+					result["incoming_ended"] = true
+				} else {
+					result["call_ended"] = true
+				}
 			}
 			if hangupPending && !watchdogExpired {
 				result["lease_released"] = true
@@ -278,7 +307,10 @@ func (c *Controller) dial(ctx context.Context, peer PeerIdentity, number string)
 	}
 	c.mu.Lock()
 	c.lease = &lease
+	c.leaseEventID = ""
 	c.callDeadline = time.Now().Add(time.Duration(c.policy.MaxCallSeconds) * time.Second)
+	c.watchdogExpired = false
+	c.watchdogCleaned = false
 	c.incoming = incomingSnapshot{State: "busy"}
 	c.mu.Unlock()
 	// Match the deployed IPC contract: dial acceptance returns no CLCC records;
@@ -322,11 +354,16 @@ func (c *Controller) hangup(ctx context.Context, peer PeerIdentity, token string
 		c.latchFailure()
 		return nil, errors.New("cellular call identity changed during hangup")
 	}
-	if !watchdog {
-		c.mu.Lock()
-		c.watchdogExpired = false
-		c.mu.Unlock()
+	c.mu.Lock()
+	if lease.Record.Direction == 1 && c.leaseEventID != "" && c.incoming.EventID == c.leaseEventID && c.incoming.State == "answered" {
+		c.incoming.State = "ended"
+		c.incoming.EndedAt = time.Now()
 	}
+	if !watchdog {
+		c.watchdogExpired = false
+		c.watchdogCleaned = true
+	}
+	c.mu.Unlock()
 	return marshalResult(map[string]any{"final": "OK", "calls": []string{}, "lease": lease.Token, "generation": c.generation})
 }
 
@@ -441,13 +478,24 @@ func (c *Controller) handleURC(line string) {
 			if err := c.book.MarkRemoteEnd(c.lease.Owner, c.generation, c.lease.Token); err != nil {
 				c.failed = true
 			}
+			if c.lease.Record.Direction == 1 && c.leaseEventID != "" && c.incoming.EventID == c.leaseEventID && c.incoming.State == "answered" {
+				c.incoming.State = "ended"
+				c.incoming.EndedAt = time.Now()
+			}
 		} else if c.incoming.State == "ringing" {
 			c.incoming.State = "ended"
+			c.incoming.EndedAt = time.Now()
 		}
 	}
 }
 
 func (c *Controller) CommitResponse(peer PeerIdentity, _ Request, result json.RawMessage) error {
+	select {
+	case c.gate <- struct{}{}:
+		defer func() { <-c.gate }()
+	case <-c.ctx.Done():
+		return errors.New("controller closed before response commit")
+	}
 	var confirmation struct {
 		LeaseReleased bool   `json:"lease_released"`
 		Lease         string `json:"lease"`
@@ -469,8 +517,10 @@ func (c *Controller) CommitResponse(peer PeerIdentity, _ Request, result json.Ra
 		return errors.New("lease idle acknowledgement failed")
 	}
 	c.lease = nil
+	c.leaseEventID = ""
 	c.callDeadline = time.Time{}
 	c.watchdogExpired = false
+	c.watchdogCleaned = false
 	c.incoming = incomingSnapshot{State: "none"}
 	return nil
 }
@@ -501,6 +551,7 @@ func (c *Controller) Close() error {
 	c.mu.Unlock()
 	err := c.engine.Close()
 	<-c.done
+	<-c.watchDone
 	return err
 }
 

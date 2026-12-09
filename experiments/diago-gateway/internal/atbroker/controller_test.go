@@ -244,6 +244,7 @@ func TestControllerHardCallLimitHangsUpOnStatusPoll(t *testing.T) {
 	lease := dialTestCall(t, controller, stream, peer)
 	controller.mu.Lock()
 	controller.callDeadline = time.Now().Add(-time.Millisecond)
+	controller.watchdogCleaned = true // exercise the synchronous status-poll path
 	controller.mu.Unlock()
 	request := Request{ID: json.RawMessage("8"), Method: "call.status", Lease: lease}
 	result := decodeControllerResult(t, runControllerRequest(t, controller, stream, peer, request, []struct{ command, response string }{

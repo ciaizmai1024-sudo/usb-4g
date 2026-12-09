@@ -21,7 +21,7 @@ to a WAN.
 - 16 kHz capture is two planar channels rearranged into interleaved stereo
   s16le; uplink is mono 4 kHz s16le. The audible direction of the capture
   channels is not mapped, so `audio.capture_channel` must be set explicitly.
-- Go `internal/atbroker.Controller` is an un-deployed prototype. In-memory fake transport tests and a Linux OS PTY + Unix IPC roundtrip cover outgoing dial/CLCC/hangup lease flow; the PTY modem is simulated, not hardware. Owner-death cleanup, incoming answer/reject, and Python behavior parity remain pending. Production remains `atbroker.py`.
+- Go `internal/atbroker.Controller` is an un-deployed prototype. In-memory fake transport tests and a Linux OS PTY + Unix IPC roundtrip cover outgoing and event-bound incoming call flows; the PTY modem is simulated, not hardware. Incoming ATA/CHUP requires explicit `AllowIncomingActions`; no production CLI sets it. Linux owner-death/deadline cleanup has fake-transport coverage but no hardware validation; Python behavior parity remains pending. Production remains `atbroker.py`.
 - Go `internal/sms` contains pure GSM-7, UTF-16BE, numeric address/SMSC, UDH concat and SMS-SUBMIT builder helpers. `usb4g sms-pdu` prints an offline PDU only; it does not send. The Go code does not parse incoming DELIVER/status reports, reassemble UDH, issue AT, or replace Python SMS. Its 16-bit concat header limits UCS-2 parts to 66 code units to stay within 140 TP-UD octets; Python currently splits at 67, a parity difference to resolve.
 - `atbroker.py` fake mode accepts only a PTY. Opt-in **real device mode**
   (`--real-device --acknowledge-real-device`) takes the exclusive lock, refuses

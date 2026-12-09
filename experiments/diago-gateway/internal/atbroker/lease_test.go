@@ -1,12 +1,18 @@
 package atbroker
 
 import (
+	"os"
 	"regexp"
 	"testing"
 )
 
 func testPeer() PeerIdentity {
-	return PeerIdentity{PID: 123, UID: 1000, GID: 1000, StartToken: "456789"}
+	pid := int32(os.Getpid())
+	start, err := ProcessStartToken(pid)
+	if err != nil {
+		start = "test-process"
+	}
+	return PeerIdentity{PID: pid, UID: 1000, GID: 1000, StartToken: start}
 }
 
 func testCall() CallRecord {

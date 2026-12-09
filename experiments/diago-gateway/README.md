@@ -1,9 +1,7 @@
 # Diago migration experiment — LAN gateway, not yet a working phone gateway
 
 This isolated Go module is pinned to **Diago v0.42.2** (checksums in `go.sum`).
-`cmd/gateway` is a **runnable** LAN gateway with three modes (`echo`,
-`mock-modem`, `real-modem`); `cmd/brokercheck` is a read-only broker status
-probe. Loopback tests join real Diago
+`cmd/usb4g` is the unified Go CLI (`gateway`, read-only `scan`, offline `sms-pdu`, `version`); `cmd/gateway` remains a compatibility entry point for the **runnable** LAN gateway with three modes (`echo`, `mock-modem`, `real-modem`). `cmd/brokercheck` is a read-only broker status probe. Loopback tests join real Diago
 SIP/RTP, the digest boundary, the coordinator, the AT broker and an audio
 bridge. **One bounded real `10010` call has been dialled through this code
 (2026-12-08 window): the line was verified idle afterwards, but the cellular
@@ -23,6 +21,8 @@ to a WAN.
 - 16 kHz capture is two planar channels rearranged into interleaved stereo
   s16le; uplink is mono 4 kHz s16le. The audible direction of the capture
   channels is not mapped, so `audio.capture_channel` must be set explicitly.
+- Go `internal/atbroker.Controller` is an un-deployed prototype. In-memory fake transport tests and a Linux OS PTY + Unix IPC roundtrip cover outgoing dial/CLCC/hangup lease flow; the PTY modem is simulated, not hardware. Owner-death cleanup, incoming answer/reject, and Python behavior parity remain pending. Production remains `atbroker.py`.
+- Go `internal/sms` contains pure GSM-7, UTF-16BE, numeric address/SMSC, UDH concat and SMS-SUBMIT builder helpers. `usb4g sms-pdu` prints an offline PDU only; it does not send. The Go code does not parse incoming DELIVER/status reports, reassemble UDH, issue AT, or replace Python SMS. Its 16-bit concat header limits UCS-2 parts to 66 code units to stay within 140 TP-UD octets; Python currently splits at 67, a parity difference to resolve.
 - `atbroker.py` fake mode accepts only a PTY. Opt-in **real device mode**
   (`--real-device --acknowledge-real-device`) takes the exclusive lock, refuses
   to run while another AT owner holds the port, re-checks device identity,
@@ -54,11 +54,15 @@ export CGO_ENABLED=0 GOMAXPROCS=1
 go test -p 1 ./...
 python3 -m unittest test_atbroker test_real_preflight test_at_compatibility
 
-# runnable gateway: startup checks only, then serving
-go build -o gateway ./cmd/gateway
-./gateway -config /etc/usb4g/gateway.json -dry-run
-./gateway -config /etc/usb4g/gateway.json                 # echo or mock-modem
-./gateway -config /etc/usb4g/gateway.json -mode real-modem \
+# unified CLI and read-only inventory
+go build -o usb4g ./cmd/usb4g
+./usb4g help
+./usb4g scan
+./usb4g sms-pdu -number 10010 -text 'hello'       # offline only; never sends
+# startup checks only, then serving (gateway subcommand)
+./usb4g gateway -config /etc/usb4g/gateway.json -dry-run
+./usb4g gateway -config /etc/usb4g/gateway.json            # echo or mock-modem
+./usb4g gateway -config /etc/usb4g/gateway.json -mode real-modem \
   -allow-real-dial -oneshot-number 10010                  # outbound only
 # Incoming ATA/CHUP in real-modem mode needs the separate -allow-real-incoming opt-in
 ```

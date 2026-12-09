@@ -1,4 +1,4 @@
-package main
+package gatewayapp
 
 import appconfig "example.com/usb4g/diago-gateway/internal/config"
 

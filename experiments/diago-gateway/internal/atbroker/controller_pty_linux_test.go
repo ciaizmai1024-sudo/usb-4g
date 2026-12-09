@@ -1,0 +1,227 @@
+//go:build linux
+
+package atbroker
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/usb4g/diago-gateway/internal/atcore"
+	"example.com/usb4g/diago-gateway/internal/serialport"
+	"golang.org/x/sys/unix"
+)
+
+func openControllerPTY(t *testing.T) (int, string) {
+	t.Helper()
+	master, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.IoctlSetPointerInt(master, unix.TIOCSPTLCK, 0); err != nil {
+		_ = unix.Close(master)
+		t.Fatal(err)
+	}
+	number, err := unix.IoctlGetInt(master, unix.TIOCGPTN)
+	if err != nil {
+		_ = unix.Close(master)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(master) })
+	return master, fmt.Sprintf("/dev/pts/%d", number)
+}
+
+func runFakeVoiceModem(ctx context.Context, master int, done chan<- struct{}) {
+	defer close(done)
+	var input strings.Builder
+	active := false
+	for ctx.Err() == nil {
+		fds := []unix.PollFd{{Fd: int32(master), Events: unix.POLLIN}}
+		_, err := unix.Poll(fds, 20)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil || fds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+			return
+		}
+		if fds[0].Revents&unix.POLLIN == 0 {
+			continue
+		}
+		buffer := make([]byte, 256)
+		n, err := unix.Read(master, buffer)
+		if err != nil {
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return
+		}
+		for _, b := range buffer[:n] {
+			if b != '\r' {
+				input.WriteByte(b)
+				continue
+			}
+			command := input.String()
+			input.Reset()
+			var response string
+			switch {
+			case command == "AT+CLCC" && active:
+				response = "\r\n+CLCC: 1,0,0,0,0,\"10010\",129\r\nOK\r\n"
+			case command == "AT+CLCC":
+				response = "\r\nOK\r\n"
+			case command == "ATD10010;":
+				active = true
+				response = "\r\nCONNECT\r\nOK\r\n"
+			case command == "AT+CHUP":
+				active = false
+				response = "\r\nOK\r\n"
+			default:
+				response = "\r\nERROR\r\n"
+			}
+			if writePTYResponse(ctx, master, []byte(response)) != nil {
+				return
+			}
+		}
+	}
+}
+
+func writePTYResponse(ctx context.Context, fd int, response []byte) error {
+	for len(response) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := unix.Write(fd, response)
+		if err == unix.EAGAIN || err == unix.EINTR {
+			fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+			_, pollErr := unix.Poll(fds, 20)
+			if pollErr != nil && pollErr != unix.EINTR {
+				return pollErr
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return errors.New("PTY modem response write made no progress")
+		}
+		response = response[n:]
+	}
+	return nil
+}
+
+func brokerPTYRequest(t *testing.T, path string, id int, method string, fields map[string]any) map[string]any {
+	t.Helper()
+	request := map[string]any{"id": id, "method": method}
+	for key, value := range fields {
+		request[key] = value
+	}
+	payload, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Write(append(payload, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		ID     int             `json:"id"`
+		Result json.RawMessage `json:"result"`
+		Error  string          `json:"error"`
+	}
+	if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.ID != id || response.Error != "" || len(response.Result) == 0 {
+		t.Fatalf("broker IPC response id=%d error=%q result=%s", response.ID, response.Error, response.Result)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(response.Result, &result); err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestControllerEndToEndOverLinuxPTYAndUnixIPC(t *testing.T) {
+	master, slave := openControllerPTY(t)
+	port, err := serialport.Open(slave, serialport.Options{AllowPTY: true, BaudRate: 115200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := atcore.New(port, atcore.Config{})
+	if err != nil {
+		_ = port.Close()
+		t.Fatal(err)
+	}
+	controller, err := NewController(engine, port.Identity().Generation, DialPolicy{AllowAnyNumber: true})
+	if err != nil {
+		_ = engine.Close()
+		t.Fatal(err)
+	}
+	modemCtx, stopModem := context.WithCancel(context.Background())
+	modemDone := make(chan struct{})
+	go runFakeVoiceModem(modemCtx, master, modemDone)
+	defer func() {
+		stopModem()
+		_ = controller.Close()
+		select {
+		case <-modemDone:
+		case <-time.After(time.Second):
+			t.Error("fake modem did not stop")
+		}
+	}()
+
+	socket := filepath.Join(t.TempDir(), "broker.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCtx, stopServer := context.WithCancel(context.Background())
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- Serve(serverCtx, listener, uint32(os.Getuid()), controller) }()
+	defer func() {
+		stopServer()
+		select {
+		case err := <-serverDone:
+			if err != nil {
+				t.Errorf("broker server: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Error("broker server did not stop")
+		}
+	}()
+
+	dial := brokerPTYRequest(t, socket, 1, "call.dial", map[string]any{"number": "10010"})
+	lease, ok := dial["lease"].(string)
+	if !ok || lease == "" || dial["final"] != "CONNECT" || len(dial["calls"].([]any)) != 0 {
+		t.Fatalf("dial result = %#v", dial)
+	}
+	active := brokerPTYRequest(t, socket, 2, "call.status", map[string]any{"lease": lease})
+	if active["final"] != "OK" || len(active["calls"].([]any)) != 1 {
+		t.Fatalf("active status = %#v", active)
+	}
+	hangup := brokerPTYRequest(t, socket, 3, "call.hangup", map[string]any{"lease": lease})
+	if hangup["final"] != "OK" || len(hangup["calls"].([]any)) != 0 {
+		t.Fatalf("hangup result = %#v", hangup)
+	}
+	idle := brokerPTYRequest(t, socket, 4, "call.status", map[string]any{"lease": lease})
+	if idle["lease_released"] != true {
+		t.Fatalf("idle release result = %#v", idle)
+	}
+	status := brokerPTYRequest(t, socket, 5, "modem.status", nil)
+	if status["connected"] != true || status["lease_present"] != false || status["generation"] != port.Identity().Generation {
+		t.Fatalf("post-release modem status = %#v", status)
+	}
+}

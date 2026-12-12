@@ -1,0 +1,24 @@
+# Phase 0：功能映射与证据等级
+
+**源码**表示看到实际实现，不等于可用服务；**模拟**表示 fixture/fake ioctl/PTY/本机 SIP/RTP 回归；**历史真机**表示已有记录或用户提供结果，并非本轮实测；**缺口**尚未完成。表中 Go 路径相对 `experiments/diago-gateway`。C# 路径相对 SMSATBOX v4.1.0 `src/SmsatBox.Core`，上游版本见[架构审计](architecture.md)。
+
+| 功能 | 已核对的 C# 行为 | 已有 Go / 优先动作 | 证据与缺口 |
+| --- | --- | --- | --- |
+| 串口与命令 | `Atv/SerialPortTransport.cs` 用 .NET 串口、DTR/RTS；`Atv/AtChannel.cs` 有 send gate、接收线程、URC 队列和交互发送 | `internal/serialport` + `internal/atcore`；继续用 Go，C# 仅作行为对照 | 源码、PTY；Go USBFS 常驻尚无 |
+| 模组状态、重连 | `Modem/ModemController.cs` 初始化/读取快照；`App/SmsatBoxService.cs` 15 秒 reconnect watchdog | `internal/modemdevice` watch + `internal/atbroker` 代次/状态；补唯一 supervisor | 模拟移除/设备号变化，不是物理拔插 |
+| 短信到达/读取 | `ModemController` 接 `+CMTI`，只取索引；`CMGR` 读、`CMGD` 在解码和落库前；`CPMS?` 检查后 `CMGL` 枚举。直接 `+CMT` 走 `CMGR=0`，不等于正确消费 PDU 续行 | Go `internal/sms/modem.go` 已有 `ListStored`/`CMGL`、不删除；补 `(存储区,索引)` 与 `CMGR`、扫描补偿、分帧通知、提交后受控清理 | 源码、模拟；读取可能改变模组已读状态，实机须授权 |
+| PDU、中文及 8-bit | `Pdu/SmsPduCodec.cs` / `Gsm7Bit.cs`：GSM7/UCS2、UDH、DELIVER/REPORT；8-bit 分类存在，但非 UCS2 的 DELIVER 走 GSM7 解码分支，不能认定二进制语义等价 | Go `gsm7.go`、`ucs2.go`、`submit.go`、`receive.go`、`address.go` 已有发送/接收基础和 8-bit 路径；用合成测试向量比对，不移植 C# 解码细节 | 源码、离线 fixture |
+| 长短信 | `SmsPduCodec` 分段和两种 concat IE 解码；`ModemController.HandleIncoming` 先用 reference 缓存拼接；`Storage/ConcatAssembler.cs` 另有按发送者/引用号/总段数与过期窗口组装 | Go `submit.go`、`udh.go` 已有分段和 UDH；补可重启的分段收件箱，区分代次无关的稳定 SIM/模组作用域，防跨来源碰撞，支持乱序和重复 | 分段/UDH 已有测试，持久化拼接缺失；勿照搬 ModemController 的仅 reference 缓存 |
+| 发送、回执 | `SendSms` 短 GSM7 走文本，中文/长短信走多次 CMGS PDU，`SmsatBoxService.SendSms` 成功后才插 `raw='[sent]'`；状态报告解码成文本；控制器未把 `+CDS` 和外发段绑定，`CNMI` 初始化也没启用直接报告 | 复用 Go `ATModem.Send` 的 PDU + prompt/Ctrl+Z、分段回执请求、`receive.go` 结构化报告；补队列、跨重启分段状态和报告关联 | 模拟 Go 发送；不能把 `+CMGS`/final OK 当 delivered；仅见 `+CMGS` 无终结时必须核对，不补发 |
+| 收/发件箱、历史与去重 | `Storage/MessageStore.cs` WAL、分页、已读标志和 dedup 唯一索引；应用用 SHA-1(`kind\|规范化号码\|正文\|分钟`) 大写 hex；相同分钟相同内容可能误去重 | Go 无 SQLite 仓储。使用兼容读取/导入、保留旧 dedup 键和全部历史；新记录用稳定来源 + 协议身份/带版本指纹，避免只按索引或分钟。逻辑发件箱需识别旧 `[sent]` 标记，不靠 `send_status` 猜方向 | 已审计 schema，未获得实机 DB；无兼容实测 |
+| 联系人 / 通话记录 | `Contacts/ContactBook.cs` 规范化、搜索、匹配；`MessageStore` 联系人 CRUD、通话查询（`messages.kind` 区分）。有独立备份/恢复源码 | 先复用数据格式和规范化测试，后接 Go 辅助仓储。SIP Registrar 的绑定不是电话联系人 | C# 源码；Go 功能缺失 |
+| Web / PWA | `Web/WebServer.cs` 自写 HTTP，登录 token、`/api/status`、`/api/messages`、`/api/markread`、`/api/send`；`WebAssets.cs` 内嵌移动页面并把 token 放 localStorage。该 C# 本地 Web 不等于另有 manifest/SW 的 Python `server/` | 复用布局与交互，Go 用 `net/http` + embed、鉴权和 SSE；不继承 raw AT 日志或旧 token 存储；离线缓存仅静态资源 | C# 源码；Go 网关现有状态 HTTP 不是完整管理界面 |
+| SIP 注册、认证、通讯 | 不依赖 C# | 现有 `internal/sip/registrar`、`internal/gatewayapp/gateway.go`：认证、内存绑定/过期/注销、INVITE、broker-backed 蜂窝拨入/拨出协调；保留 `cmd/sipdial`、独立 `experiments/sip-gateway` echo | 源码、测试；当前走 Unix socket，PCMU 路径，PCMA/Registrar 持久化和目标机器验收缺失 |
+| 媒体 / Tailscale | 不依赖 C# | 复用 `diago_media.go`、`audio_bridge.go`、`ModemAudio` 合约；原 worktree 私网 bind、peer allowlist、音频修复待独立评审并导入 | Ubuntu 历史真实呼出和 RTP 计数；最终 Tailscale 听感/双向呼叫和路由器音频均未由本轮验证 |
+| USBFS / 部署 | 不依赖 C# | `cmd/usb-probe` + `internal/usbfsprobe`；Go gateway/usb4g 交叉编译，与正式 procd、持久 DB 独立验收 | 模拟 + 用户提供历史真机 `AT`→`OK`；物理热插拔、Go USBFS SMS/SIP、procd、路由器资源占用未验收 |
+
+## SQLite 兼容基线
+
+`Storage/Migrations.cs` 用 `PRAGMA user_version`（当前 3）；v1: `messages`、`contacts`、`at_log` 和消息去重/时间/类型索引及号码唯一索引；v2: 补 `concat_ref`、`raw`、`slot_id` 并加 slot 索引；v3: 补发送状态、重试/错误、富媒体字段。`messages` 同时保留短信、通话和 MMS 等类型；时间是 .NET `DateTimeOffset.ToString("O")` 文本。旧状态 0=非外发/未标记、1=排队、2=发送中、3=成功、4=失败、5=送达；勿把既有 `3` 升格为 `delivered`，也不要将旧表的 `[sent]`、MMS 状态、历史未读记录覆盖成新语义。`LogAt` 能落原始收发内容，`at_log`/备份必须按敏感数据处理，不对外提供。
+
+先从锁定上游 DDL 建立合成 v0–v3 测试库，生产切换前核对经授权提供的 DB 副本 `user_version`、实际字段/索引及统计，后做 Go 扩展表或迁移；保留原库/原字段并支持回滚。未运行 C# 或访问生产库；不能据源码推断运行中的 schema 或短信数量。

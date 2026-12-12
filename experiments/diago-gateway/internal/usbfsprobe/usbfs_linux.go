@@ -28,6 +28,7 @@ var (
 	ErrAmbiguous    = errors.New("multiple matching USB devices; use topology")
 	ErrDisconnected = errors.New("USB device disconnected")
 	ErrBusy         = errors.New("USB device or interface busy")
+	ErrPermission   = errors.New("permission denied accessing USB device")
 	ErrProtocol     = errors.New("unexpected USB descriptor or response")
 	ErrClosed       = errors.New("USB device closed")
 )
@@ -171,8 +172,10 @@ func classify(err error) error {
 	switch {
 	case errors.Is(err, unix.ENODEV), errors.Is(err, unix.ESHUTDOWN), errors.Is(err, unix.ENOENT):
 		return fmt.Errorf("%w: %v", ErrDisconnected, err)
-	case errors.Is(err, unix.EBUSY), errors.Is(err, unix.EACCES):
+	case errors.Is(err, unix.EBUSY):
 		return fmt.Errorf("%w: %v", ErrBusy, err)
+	case errors.Is(err, unix.EACCES), errors.Is(err, unix.EPERM):
+		return fmt.Errorf("%w: %v", ErrPermission, err)
 	default:
 		return err
 	}
@@ -307,6 +310,9 @@ func (h *Handle) transfer(ctx context.Context, endpoint byte, b []byte, read boo
 
 // Probe sends exactly AT\r once. The read loop is bounded by context and 4096 bytes.
 func (h *Handle) Probe(ctx context.Context) ([]byte, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		return nil, errors.New("AT probe requires a context deadline")
+	}
 	n, err := h.transfer(ctx, h.out, []byte("AT\r"), false)
 	if err != nil {
 		return nil, fmt.Errorf("AT write outcome uncertain: %w", err)

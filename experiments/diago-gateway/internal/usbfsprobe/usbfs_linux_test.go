@@ -117,6 +117,9 @@ func TestATProbeFakeIOCTL(t *testing.T) {
 		}
 		return uintptr(copy(b, []byte("\r\nOK\r\n"))), nil
 	}
+	if _, err := h.Probe(context.Background()); err == nil || writes != 0 {
+		t.Fatal("probe without deadline must fail before writing")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	b, e := h.Probe(ctx)
@@ -146,7 +149,7 @@ func TestCancelAndClassify(t *testing.T) {
 	if !errors.Is(e, context.DeadlineExceeded) {
 		t.Fatal(e)
 	}
-	if !errors.Is(classify(unix.ENODEV), ErrDisconnected) || !errors.Is(classify(unix.EBUSY), ErrBusy) {
+	if !errors.Is(classify(unix.ENODEV), ErrDisconnected) || !errors.Is(classify(unix.EBUSY), ErrBusy) || !errors.Is(classify(unix.EACCES), ErrPermission) {
 		t.Fatal("classification")
 	}
 	if binary.Size(bulkTransfer{}) == 0 {

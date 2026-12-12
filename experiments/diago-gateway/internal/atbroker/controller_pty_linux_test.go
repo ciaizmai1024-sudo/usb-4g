@@ -86,7 +86,7 @@ func runFakeVoiceModem(ctx context.Context, master int, incomingEvents <-chan st
 				response = "\r\n+CLCC: 1,1,4,0,0,\"1234567890\",145\r\nOK\r\n"
 			case command == "AT+CLCC" && active:
 				response = "\r\n+CLCC: 1,0,0,0,0,\"10010\",129\r\nOK\r\n"
-			case command == "AT+CLCC":
+			case command == "AT+CLCC" || command == "AT":
 				response = "\r\nOK\r\n"
 			case command == "ATD10010;":
 				active = true
@@ -107,6 +107,43 @@ func runFakeVoiceModem(ctx context.Context, master int, incomingEvents <-chan st
 				return
 			}
 		}
+	}
+}
+
+func TestUnifiedHubWithSerialPTY(t *testing.T) {
+	master, path := openControllerPTY(t)
+	port, err := serialport.Open(path, serialport.Options{AllowPTY: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	modemDone, done := make(chan struct{}), make(chan error, 1)
+	go runFakeVoiceModem(ctx, master, nil, modemDone)
+	h := new(Hub)
+	go func() { done <- h.Serve(ctx, port, true, DialPolicy{AllowAnyNumber: true}) }()
+	eventually(t, func() bool { return h.ReadyGeneration() != "" })
+	g := h.ReadyGeneration()
+	lease, err := hubRequest(ctx, h, g, Request{Method: "call.dial", Number: "10010"})
+	if err != nil || lease.Lease == "" {
+		t.Fatalf("PTY dial: %+v %v", lease, err)
+	}
+	if _, err = hubRequest(ctx, h, g, Request{Method: "call.hangup", Lease: lease.Lease}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := hubRequest(ctx, h, g, Request{Method: "call.status", Lease: lease.Lease}); err != nil || !st.Released {
+		t.Fatalf("PTY lease: %+v %v", st, err)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("PTY broker did not stop")
+	}
+	select {
+	case <-modemDone:
+	case <-time.After(time.Second):
+		t.Fatal("PTY fake modem did not stop")
 	}
 }
 

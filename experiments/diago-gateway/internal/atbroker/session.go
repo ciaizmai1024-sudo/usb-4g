@@ -1,0 +1,266 @@
+package atbroker
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"example.com/usb4g/diago-gateway/internal/atcore"
+)
+
+// Hub publishes only reconciled generations. There is no cross-generation
+// queue and clients may pin all steps of a dialog to its original generation.
+type Hub struct {
+	mu             sync.Mutex
+	serving, ready *session
+	last           string
+	changes        uint64
+	state          string
+	resync         bool
+	sms            smsHistory
+	mockSMSTimeout time.Duration // zero uses the normal job budget
+}
+
+type Health struct {
+	State             string         `json:"state"`
+	Generation        string         `json:"generation,omitempty"`
+	GenerationChanges uint64         `json:"generation_changes"`
+	NetworkEvents     uint64         `json:"network_events"`
+	SMSNotices        uint64         `json:"sms_notices"`
+	SMSReads          uint64         `json:"sms_reads"`
+	ResyncRequired    bool           `json:"resync_required"`
+	LeasePresent      bool           `json:"lease_present"`
+	CallEvents        uint64         `json:"call_events"`
+	Registration      map[string]int `json:"registration,omitempty"`
+}
+
+func (h *Hub) Health() Health {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := Health{State: h.state, Generation: h.last, GenerationChanges: h.changes, ResyncRequired: h.resync}
+	if out.State == "" {
+		out.State = "disconnected"
+	}
+	if s := h.ready; s != nil {
+		s.controller.mu.Lock()
+		out.LeasePresent = s.controller.lease != nil
+		s.controller.mu.Unlock()
+	}
+	if s := h.serving; s != nil {
+		s.eventMu.Lock()
+		out.NetworkEvents, out.SMSNotices, out.SMSReads = s.network, s.notices, s.reads
+		out.ResyncRequired = out.ResyncRequired || s.eventLoss
+		out.CallEvents = s.calls
+		if len(s.registration) != 0 {
+			out.Registration = make(map[string]int, len(s.registration))
+			for k, v := range s.registration {
+				out.Registration[k] = v
+			}
+		}
+		s.eventMu.Unlock()
+	}
+	return out
+}
+
+func (h *Hub) ReadyGeneration() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ready != nil && h.ready.engine.Available() && h.ready.ctx.Err() == nil {
+		return h.ready.generation
+	}
+	return ""
+}
+
+func (h *Hub) session(generation string) *session {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ready != nil && (generation == "" || h.ready.generation == generation) {
+		return h.ready
+	}
+	return nil
+}
+
+func (h *Hub) Handle(ctx context.Context, generation string, r Request) (json.RawMessage, error) {
+	s := h.session(generation)
+	if s == nil {
+		if generation != "" {
+			return nil, ErrOffline
+		}
+		switch r.Method {
+		case "modem.status":
+			return marshalResult(map[string]any{"connected": false, "ambiguous": true, "lease_present": false})
+		case "call.incoming":
+			return marshalResult(map[string]any{"state": "none"})
+		}
+		return nil, ErrOffline
+	}
+	if !s.mock && r.Method != "modem.status" && r.Method != "call.incoming" && r.Method != "call.status" {
+		return nil, errors.New("hardware mode is monitor-only")
+	}
+	if r.Method == "modem.status" || r.Method == "call.incoming" {
+		return s.controller.Handle(ctx, s.owner, r)
+	}
+	if r.Method == "at.query" && strings.HasPrefix(r.Command, "AT*") {
+		return nil, errors.New("diagnostic queries disabled")
+	}
+	var result json.RawMessage
+	priority := strings.HasPrefix(r.Method, "call.")
+	err := s.queue.do(ctx, priority, func(ctx context.Context) error {
+		var err error
+		result, err = s.controller.Handle(ctx, s.owner, r)
+		if err == nil {
+			err = s.controller.CommitResponse(s.owner, r, result)
+		}
+		if err != nil && (r.Method == "call.dial" || r.Method == "call.answer" || r.Method == "call.hangup" || r.Method == "call.reject") && s.controller.available() != nil {
+			err = errors.Join(atcore.ErrUncertain, err)
+		}
+		return err
+	})
+	return result, err
+}
+
+type session struct {
+	ctx                     context.Context
+	cancel                  context.CancelFunc
+	generation              string
+	mock                    bool
+	engine                  *atcore.Engine
+	controller              *Controller
+	owner                   PeerIdentity
+	queue                   *scheduler
+	history                 *smsHistory
+	smsTimeout              time.Duration
+	eventMu                 sync.Mutex
+	network, notices, reads uint64
+	calls                   uint64
+	registration            map[string]int
+	eventLoss               bool
+	pduHeader               string // used only by the controller's URC consumer
+}
+
+// Serve owns t (also on error) and blocks until shutdown or generation loss.
+// It never redials or resubmits. New transports start with an AT/CLCC check;
+// foreign/non-idle calls are observed, never hung up to make the line ready.
+func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, policy DialPolicy) (result error) {
+	h.mu.Lock()
+	if h.serving != nil {
+		h.mu.Unlock()
+		return errors.Join(ErrBusy, t.Close())
+	}
+	var entropy [12]byte
+	if _, err := rand.Read(entropy[:]); err != nil {
+		h.mu.Unlock()
+		return errors.Join(err, t.Close())
+	}
+	ctx, cancel := context.WithCancel(parent)
+	s := &session{ctx: ctx, cancel: cancel, generation: hex.EncodeToString(entropy[:]), mock: mock, history: &h.sms, smsTimeout: h.mockSMSTimeout}
+	if s.smsTimeout == 0 {
+		s.smsTimeout = 20 * time.Second
+	}
+	h.serving, h.state = s, "reconciling"
+	h.mu.Unlock()
+	defer func() {
+		cancel()
+		h.mu.Lock()
+		h.ready = nil
+		h.state = "disconnected"
+		h.mu.Unlock()
+		if s.queue != nil {
+			<-s.queue.done
+		}
+		if s.controller != nil {
+			result = errors.Join(result, s.controller.Close())
+		} else if s.engine != nil {
+			result = errors.Join(result, s.engine.Close())
+		} else {
+			result = errors.Join(result, t.Close())
+		}
+		h.sms.abandon(s.generation)
+		h.mu.Lock()
+		h.serving = nil
+		s.eventMu.Lock()
+		h.resync = h.resync || s.eventLoss || (result != nil && parent.Err() == nil)
+		s.eventMu.Unlock()
+		h.mu.Unlock()
+	}()
+	var err error
+	s.engine, err = atcore.New(t, atcore.Config{})
+	if err != nil {
+		return err
+	}
+	startToken, err := processStartToken(int32(os.Getpid()))
+	if mock && errors.Is(err, ErrPeerCredentialsUnsupported) {
+		startToken, err = "in-process", nil
+	}
+	if err != nil {
+		return err
+	}
+	s.owner = PeerIdentity{PID: int32(os.Getpid()), UID: uint32(os.Getuid()), StartToken: startToken}
+	policy.verifyBeforeHangup = true
+	policy.AllowIncomingActions = mock && policy.AllowIncomingActions
+	s.controller, err = newController(s.engine, s.generation, policy, s.routeURC)
+	if err != nil {
+		return err
+	}
+	// There is no producer for URC-triggered AT work until the reconciliation
+	// phase has finished. The controller already records call indications.
+	probe, stop := context.WithTimeout(ctx, 3*time.Second)
+	r, err := s.engine.Exchange(probe, "AT")
+	stop()
+	if err != nil {
+		return err
+	}
+	if r.Final != "OK" {
+		return errors.New("AT synchronization failed")
+	}
+	for {
+		check, stop := context.WithTimeout(ctx, 3*time.Second)
+		calls, err := s.controller.readCLCC(check)
+		stop()
+		if err != nil {
+			return err
+		}
+		if len(calls) == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.engine.Done():
+			return s.engine.Failure()
+		case <-time.After(time.Second):
+		}
+	}
+	s.eventMu.Lock()
+	s.queue = newScheduler(ctx)
+	s.eventMu.Unlock()
+	h.mu.Lock()
+	h.state = "connected"
+	if h.last != "" {
+		h.state = "reconnected"
+		h.changes++
+	}
+	h.last, h.ready, h.resync = s.generation, s, false
+	h.mu.Unlock()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), s.engine.Failure())
+		case <-s.engine.Done():
+			return s.engine.Failure()
+		case <-ticker.C:
+			if err := s.controller.available(); err != nil {
+				return fmt.Errorf("generation requires reconciliation: %w", err)
+			}
+		}
+	}
+}

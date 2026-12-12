@@ -25,6 +25,13 @@ type BrokerClient struct {
 	timeout time.Duration
 	peerUID uint32
 	peerPID int32
+	local   func(context.Context, []byte) (json.RawMessage, error)
+}
+
+// NewLocalBrokerClient uses the same typed results and lease client as the
+// legacy socket path, without another process or transport owner.
+func NewLocalBrokerClient(timeout time.Duration, dispatch func(context.Context, []byte) (json.RawMessage, error)) *BrokerClient {
+	return &BrokerClient{timeout: timeout, local: dispatch}
 }
 
 func NewBrokerClient(path string, timeout time.Duration) (*BrokerClient, error) {
@@ -279,6 +286,20 @@ func (b *BrokerClient) requestWithEvent(ctx context.Context, method, number, com
 	uncertain := func(err error) (brokerResult, error) { return empty, errors.Join(ErrBrokerOutcomeUncertain, err) }
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
+	if b.local != nil {
+		data, err := json.Marshal(brokerRequest{ID: b.next.Add(1), Method: method, Number: number, Command: command, Lease: lease, EventID: eventID})
+		if err != nil {
+			return empty, err
+		}
+		result, err := b.local(ctx, data)
+		if err != nil {
+			return empty, err
+		}
+		if err = json.Unmarshal(result, &empty); err != nil {
+			return uncertain(errors.New("local broker returned invalid JSON"))
+		}
+		return empty, nil
+	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", b.path)
 	if err != nil {

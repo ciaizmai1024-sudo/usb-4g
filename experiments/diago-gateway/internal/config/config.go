@@ -17,6 +17,9 @@ const (
 	ModeEcho      = "echo"
 	ModeMockModem = "mock-modem"
 	ModeRealModem = "real-modem"
+	ModeMock      = "mock"
+	ModeSerial    = "serial"
+	ModeUSBFS     = "usbfs"
 )
 
 var (
@@ -34,6 +37,7 @@ type Config struct {
 	Audio            AudioConfig  `json:"audio"`
 	StatusListen     string       `json:"status_listen"`
 	ExpectedFirmware string       `json:"expected_firmware"`
+	Device           DeviceConfig `json:"device,omitempty"`
 }
 
 type SIPConfig struct {
@@ -74,6 +78,16 @@ type BrokerConfig struct {
 	AppFilter string `json:"app_filter"`
 }
 
+type DeviceConfig struct {
+	SerialPath  string `json:"serial_path,omitempty"`
+	Baud        int    `json:"baud,omitempty"`
+	USBTopology string `json:"usb_topology,omitempty"`
+}
+
+func (c *Config) Unified() bool {
+	return c.Mode == ModeMock || c.Mode == ModeSerial || c.Mode == ModeUSBFS
+}
+
 type AudioConfig struct {
 	CaptureChannel         int    `json:"capture_channel"`
 	ATDevice               string `json:"at_device"`
@@ -84,9 +98,9 @@ type AudioConfig struct {
 // hardware or perform any I/O.
 func (c *Config) Validate() error {
 	switch c.Mode {
-	case ModeEcho, ModeMockModem, ModeRealModem:
+	case ModeEcho, ModeMockModem, ModeRealModem, ModeMock, ModeSerial, ModeUSBFS:
 	default:
-		return fmt.Errorf("mode must be one of %s, %s, %s", ModeEcho, ModeMockModem, ModeRealModem)
+		return errors.New("mode must be echo, mock-modem, real-modem, mock, serial or usbfs; auto selection is disabled")
 	}
 	if c.SIP.Port <= 0 || c.SIP.Port > 65535 {
 		return errors.New("sip.port must be a real UDP port")
@@ -165,7 +179,20 @@ func (c *Config) Validate() error {
 	if c.Call.AuthorizedNumber != "" && !numberPattern.MatchString(c.Call.AuthorizedNumber) {
 		return errors.New("call.authorized_number is invalid")
 	}
-	if c.Mode != ModeEcho {
+	if c.Unified() {
+		if c.Audio.PermitRuntimeRAMWrites || c.Audio.ATDevice != "" || c.Broker.Socket != "" {
+			return errors.New("unified mode cannot configure diagnostic audio or an external broker")
+		}
+		if c.Mode == ModeSerial && (!strings.HasPrefix(c.Device.SerialPath, "/dev/") || c.Device.USBTopology != "") {
+			return errors.New("serial mode requires exactly one explicit /dev path")
+		}
+		if c.Mode != ModeSerial && (c.Device.SerialPath != "" || c.Device.Baud != 0) || c.Mode == ModeMock && c.Device.USBTopology != "" {
+			return errors.New("device settings do not match selected transport")
+		}
+		if c.Mode == ModeMock && !ip.IsLoopback() {
+			return errors.New("unified mock SIP must bind loopback")
+		}
+	} else if c.Mode != ModeEcho {
 		if !strings.HasPrefix(c.Broker.Socket, "/") {
 			return errors.New("broker.socket must be an absolute unix socket path")
 		}

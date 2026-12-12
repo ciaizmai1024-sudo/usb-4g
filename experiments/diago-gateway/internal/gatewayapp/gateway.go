@@ -30,6 +30,8 @@ import (
 	"time"
 
 	gateway "example.com/usb4g/diago-gateway"
+	"example.com/usb4g/diago-gateway/internal/atbroker"
+	"example.com/usb4g/diago-gateway/internal/config"
 	"example.com/usb4g/diago-gateway/internal/sip/registrar"
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
@@ -46,19 +48,33 @@ type options struct {
 	oneShot           string
 	dryRun            bool
 	logLevel          string
+	unified           bool
 }
 
 // RunCLI parses gateway-specific flags and starts the runtime. It is shared by
 // the compatibility cmd/gateway binary and the unified cmd/usb4g dispatcher.
-func RunCLI(args []string) error {
-	var o options
-	flags := flag.NewFlagSet("gateway", flag.ContinueOnError)
+func RunCLI(args []string) error { return runCLI(args, false) }
+
+// RunUnifiedCLI starts the in-process Broker, SMS service and existing Diago runtime.
+func RunUnifiedCLI(args []string) error { return runCLI(args, true) }
+
+func runCLI(args []string, unified bool) error {
+	o := options{unified: unified}
+	name := "gateway"
+	if unified {
+		name = "usb4gd"
+	}
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	flags.StringVar(&o.configPath, "config", "", "gateway config file (must be 0600)")
-	flags.StringVar(&o.modeOverride, "mode", "", "override mode: echo, mock-modem or real-modem")
-	flags.BoolVar(&o.allowRealDial, "allow-real-dial", false, "required before a real-modem run may dial")
-	flags.BoolVar(&o.allowRealIncoming, "allow-real-incoming", false, "required before a real-modem run may answer or reject cellular incoming calls")
-	flags.StringVar(&o.oneShot, "oneshot-number", "", "destination confirmation; must equal call.authorized_number")
+	if unified {
+		flags.StringVar(&o.modeOverride, "mode", "", "override mode: mock, serial or usbfs; hardware is monitor-only")
+	} else {
+		flags.StringVar(&o.modeOverride, "mode", "", "override mode: echo, mock-modem or real-modem")
+		flags.BoolVar(&o.allowRealDial, "allow-real-dial", false, "required before a real-modem run may dial")
+		flags.BoolVar(&o.allowRealIncoming, "allow-real-incoming", false, "required before a real-modem run may answer or reject cellular incoming calls")
+		flags.StringVar(&o.oneShot, "oneshot-number", "", "destination confirmation; must equal call.authorized_number")
+	}
 	flags.BoolVar(&o.dryRun, "dry-run", false, "run startup checks, report them, then exit")
 	flags.StringVar(&o.logLevel, "log-level", "info", "log level: info or debug (debug may expose SIP details)")
 	if err := flags.Parse(args); err != nil {
@@ -71,6 +87,12 @@ func RunCLI(args []string) error {
 }
 
 func run(o options) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runContext(ctx, o)
+}
+
+func runContext(parent context.Context, o options) error {
 	if o.configPath == "" {
 		return errors.New("-config is required")
 	}
@@ -83,6 +105,9 @@ func run(o options) error {
 		if err = cfg.Validate(); err != nil {
 			return err
 		}
+	}
+	if cfg.Unified() != o.unified {
+		return errors.New("config mode does not belong to this gateway entry point")
 	}
 	level := slog.LevelInfo
 	if strings.EqualFold(o.logLevel, "debug") {
@@ -98,7 +123,7 @@ func run(o options) error {
 	if cfg.Mode == modeRealModem && o.allowRealDial && cfg.Call.AuthorizedNumber != "" && o.oneShot == "" {
 		return errors.New("real dial to a pinned destination requires both -allow-real-dial and -oneshot-number")
 	}
-	if cfg.OpenDestinations() && cfg.Mode != modeEcho {
+	if cfg.OpenDestinations() && cfg.Mode != modeEcho && !cfg.Unified() {
 		log.Warn("open destination policy", "note",
 			"any dialable number may be called and calls may repeat; this is only safe on a trusted LAN with digest-authenticated clients")
 	}
@@ -139,7 +164,7 @@ func run(o options) error {
 		networks = append(networks, n)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := context.WithCancel(parent)
 	defer stop()
 
 	registrations, err := registrar.New(registerMaxExpires*time.Second, 8)
@@ -157,7 +182,21 @@ func run(o options) error {
 	go registrations.Run(ctx, time.Second)
 	defer app.close()
 
-	if cfg.Mode != modeEcho {
+	if cfg.Unified() {
+		app.hub = new(atbroker.Hub)
+		app.broker = app.localClient("")
+		if !o.dryRun {
+			brokerCtx, cancelBroker := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if err := app.runUnified(brokerCtx); err != nil && brokerCtx.Err() == nil {
+					log.Warn("transport supervisor stopped", "reason", classify(err))
+				}
+			}()
+			defer func() { cancelBroker(); <-done }()
+		}
+	} else if cfg.Mode != modeEcho {
 		client, err := gateway.NewBrokerClient(cfg.Broker.Socket, time.Duration(cfg.Broker.TimeoutMS)*time.Millisecond)
 		if err != nil {
 			return err
@@ -241,6 +280,9 @@ func run(o options) error {
 	if cfg.StatusListen != "" {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/status", app.handleStatus)
+		if cfg.Mode == config.ModeMock {
+			mux.HandleFunc("/mock/sms", app.mockSMS)
+		}
 		statusServer = &http.Server{Addr: cfg.StatusListen, Handler: mux, ReadHeaderTimeout: 2 * time.Second}
 		go func() {
 			if err := statusServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -268,6 +310,7 @@ type gatewayRuntime struct {
 	authenticators map[string]*gateway.Authenticator
 	networks       []*net.IPNet
 	broker         *gateway.BrokerClient
+	hub            *atbroker.Hub
 	cell           gateway.BrokerCellController
 	coord          *gateway.OutboundCoordinator
 	diagoServer    *diago.Diago
@@ -583,10 +626,13 @@ func (r *gatewayRuntime) dialAllowed() bool {
 		// explicit -allow-real-dial opt-in plus the broker's own dial gate applies.
 		return r.allowRealDial && (r.cfg.OpenDestinations() || r.oneShotConfirmed)
 	}
-	return r.cfg.Mode == modeMockModem || r.cfg.Mode == modeEcho
+	return r.cfg.Mode == modeMockModem || r.cfg.Mode == modeEcho || r.cfg.Mode == config.ModeMock
 }
 
 func (r *gatewayRuntime) incomingActionsAllowed() bool {
+	if r.cfg.Unified() {
+		return r.cfg.Mode == config.ModeMock
+	}
 	return r.cfg.Mode != modeRealModem || r.allowRealIncoming
 }
 
@@ -616,7 +662,7 @@ func (r *gatewayRuntime) incomingLoop(ctx context.Context) {
 				r.log.Debug("incoming event poll failed", "reason", classify(err))
 			}
 		} else if event.State == "ringing" {
-			if event.Generation != r.brokerGeneration {
+			if r.hub == nil && event.Generation != r.brokerGeneration {
 				if r.markIncomingHandled(event.EventID) {
 					r.log.Warn("incoming event generation mismatch")
 				}
@@ -630,7 +676,9 @@ func (r *gatewayRuntime) incomingLoop(ctx context.Context) {
 					go func(event gateway.IncomingCall) {
 						defer r.wg.Done()
 						defer r.line.Unlock()
-						r.handleIncoming(ctx, event)
+						if err := r.prepareLocalCall(event.Generation); err == nil {
+							r.handleIncoming(ctx, event)
+						}
 					}(event)
 				} else {
 					r.line.Unlock()
@@ -984,6 +1032,12 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 		_ = d.Respond(403, "Dial Not Authorized", nil)
 		return
 	}
+	if r.hub != nil {
+		if err := r.prepareLocalCall(r.hub.ReadyGeneration()); err != nil {
+			_ = d.Respond(503, "Modem Unavailable", nil)
+			return
+		}
+	}
 	// One 180 Ringing per cellular attempt: it keeps a softphone waiting while the
 	// coordinator retries an unanswered call, and it is the only ringing signal.
 	r.coord.OnAttempt = func(int) { _ = d.Ringing() }
@@ -1062,6 +1116,9 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 			return runErr
 		})
 	if err != nil {
+		if r.hub != nil && d.Context().Err() == nil && d.LoadState() < sip.DialogStateEstablished {
+			_ = d.Respond(503, "Modem Unavailable", nil)
+		}
 		r.log.Info("call attempt finished", "attempts_in_call", r.coord.Attempts(),
 			"attempts_total", r.coord.TotalAttempts())
 		r.record(err)
@@ -1105,8 +1162,11 @@ func (r *gatewayRuntime) echo(d *diago.DialogServerSession) error {
 // openModemAudio runs only after the cellular controller confirmed active, so
 // AudioPermit.ActiveCallConfirmed is backed by an independent CLCC check.
 func (r *gatewayRuntime) openModemAudio(ctx context.Context) (gateway.ModemAudio, error) {
-	if r.cfg.Mode == modeMockModem {
+	if r.cfg.Mode == modeMockModem || r.cfg.Mode == config.ModeMock {
 		return newPacingModem(ctx), nil
+	}
+	if r.cfg.Unified() {
+		return nil, errors.New("hardware audio is disabled")
 	}
 	if !r.cfg.Audio.PermitRuntimeRAMWrites {
 		return nil, errors.New("real diagnostic audio needs audio.permit_runtime_ram_writes")
@@ -1151,7 +1211,7 @@ func (r *gatewayRuntime) logBrokerFailure() {
 	r.log.Info("broker line state", "connected", status.Connected, "ambiguous", status.Ambiguous,
 		"failure_reason", status.FailureReason, "uncertain_reason", status.UncertainReason,
 		"lease_present", status.LeasePresent)
-	if status.FailureReason != "" && r.requestStop != nil {
+	if status.FailureReason != "" && r.requestStop != nil && r.hub == nil {
 		// A stopped serial state cannot be repaired in process: the broker has
 		// refused to touch the port again. Exiting lets the supervisor start a
 		// fresh broker and re-run the idle check instead of leaving every later
@@ -1230,6 +1290,10 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 		"goroutines":        goruntime.NumGoroutine(),
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if r.hub != nil {
+		body["broker"] = r.hub.Health()
+		body["modem_ready"] = r.hub.ReadyGeneration() != ""
+	}
 	if err := jsonEncode(w, body); err != nil {
 		r.log.Error("status encode", "err", err)
 	}

@@ -63,3 +63,13 @@ func TestUnifiedScanEmitsReadOnlyJSONInventory(t *testing.T) {
 		t.Fatalf("scan output is not JSON: %v", err)
 	}
 }
+
+func TestReleaseVersion(t *testing.T) {
+	before := releaseVersion
+	t.Cleanup(func() { releaseVersion = before })
+	releaseVersion = "v1.2.3-beta.4"
+	var out bytes.Buffer
+	if err := run([]string{"version"}, &out); err != nil || out.String() != "usb4g v1.2.3-beta.4\n" {
+		t.Fatalf("version output %q, error %v", out.String(), err)
+	}
+}

@@ -285,3 +285,31 @@ func TestEngineOrphanFinalAndOversizeLineFailClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestEngineRoutesML307ADataStatusAsCommandResponse(t *testing.T) {
+	stream := newFakeStream()
+	engine, err := New(stream, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result := make(chan struct {
+		response Response
+		err      error
+	}, 1)
+	go func() {
+		response, err := engine.Exchange(ctx, "AT+MDIALUP?")
+		result <- struct {
+			response Response
+			err      error
+		}{response: response, err: err}
+	}()
+	waitWrite(t, stream, "AT+MDIALUP?\r")
+	stream.inject("\r\n+MDIALUP: 1,1,\"10.42.18.188\",\"\",\"183.230.126.225\",\"183.230.126.224\"\r\nOK\r\n")
+	got := <-result
+	if got.err != nil || got.response.Final != "OK" || len(got.response.Lines) != 1 || !strings.HasPrefix(got.response.Lines[0], "+MDIALUP:") {
+		t.Fatalf("data status response = %+v, %v", got.response, got.err)
+	}
+}

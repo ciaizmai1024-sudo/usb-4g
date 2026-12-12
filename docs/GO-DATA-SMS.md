@@ -1,0 +1,5 @@
+# Experimental Go data and SMS commands
+
+`cmd/usb4g` provides `data connect/status/disconnect` for registered mobile-data drivers (currently ML307A `AT+MDIALUP`), and `sms send/list` plus offline `sms-pdu` and `sms-decode`. Use `usb4g data -h` and `usb4g sms -h` for options. Data connect can use paid cellular traffic; DHCP, routes and DNS remain host-managed. SMS send can incur charges; list does not delete messages. Modem AT operations need exclusive ownership: stop or coordinate with any broker, SMS owner or watchdog before opening the port. Do not use during a call without separate validation.
+
+On a Pi with ML307A, one explicit test submitted a single SMS and read a reply, and a separate forced-cellular HTTPS check succeeded. These isolated tests do not establish production parity, reboot recovery, message delivery guarantees or data/call coexistence. SMS URC monitoring and multipart reassembly are not implemented; Python remains the production SMS baseline. A send with an uncertain result must not be blindly retried. No database is provided.

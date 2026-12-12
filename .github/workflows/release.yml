@@ -1,0 +1,85 @@
+name: Release build
+on:
+  push:
+    branches: ['dot/feature-*']
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: usb4g-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  gate:
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+  package:
+    needs: gate
+    if: always() && (needs.gate.result == 'success' || (github.ref_type != 'tag' && needs.gate.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: experiments/diago-gateway/go.sum
+      - name: Test updater and package three architectures
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == tag ]]; then
+            version="$REF_NAME"
+            [[ $version != *-dev.* ]]
+            git merge-base --is-ancestor HEAD origin/refactor/go-core
+          else
+            version="v0.0.0-dev.${SHA:0:12}"
+          fi
+          bash -n tools/release/build.sh
+          python3 -m unittest discover -s tools/release -p 'test_*.py' -v
+          tools/release/build.sh "$version" dist
+          tools/release/smoke.sh "$version" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usb4g-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: usb4g-release
+          path: dist
+      - name: Upload under existing tag (Stable stays draft)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          shopt -s nullglob
+          assets=(dist/usb4g-linux-* dist/usb4g_*.deb dist/usb4g-source.tar.gz dist/SHA256SUMS dist/version.json dist/CHANGELOG.md)
+          if [[ $TAG == *-beta.* ]]; then
+            gh release create "$TAG" "${assets[@]}" --verify-tag --draft --prerelease --latest=false --notes-file dist/CHANGELOG.md
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release create "$TAG" "${assets[@]}" --verify-tag --draft --notes-file dist/CHANGELOG.md
+          fi

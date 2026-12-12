@@ -16,6 +16,9 @@ import (
 	"example.com/usb4g/diago-gateway/internal/sms"
 )
 
+// releaseVersion is set by the release builder; source builds keep Go metadata.
+var releaseVersion string
+
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "usb4g:", err)
@@ -96,6 +99,10 @@ func run(args []string, output io.Writer) error {
 		}
 		return nil
 	case "version":
+		if releaseVersion != "" {
+			_, err := fmt.Fprintf(output, "usb4g %s\n", releaseVersion)
+			return err
+		}
 		info, ok := debug.ReadBuildInfo()
 		if !ok {
 			_, err := fmt.Fprintln(output, "usb4g (unknown build)")

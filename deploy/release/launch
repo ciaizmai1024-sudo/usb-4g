@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+bin=/usr/lib/usb4g/usb4g
+if [ -x /var/lib/usb4g/gateway ]; then
+    bin=/var/lib/usb4g/gateway
+fi
+exec "$bin" gateway -config /etc/usb4g/gateway.json "$@"

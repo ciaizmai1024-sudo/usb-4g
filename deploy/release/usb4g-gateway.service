@@ -1,0 +1,12 @@
+[Unit]
+Description=USB 4G SIP gateway
+After=network.target
+ConditionPathExists=/etc/usb4g/gateway.json
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/usb4g/launch
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

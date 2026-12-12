@@ -77,13 +77,19 @@ func buildSMSPDU(args []string, output io.Writer) error {
 
 func run(args []string, output io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: usb4g <gateway|scan|sms-pdu|version|help> [options]")
+		return errors.New("usage: usb4g <gateway|data|sms|scan|sms-pdu|sms-decode|version|help> [options]")
 	}
 	switch args[0] {
 	case "gateway":
 		return gatewayapp.RunCLI(args[1:])
+	case "data":
+		return runDataCLI(args[1:], output)
+	case "sms":
+		return runSMSHardware(args[1:], output)
 	case "sms-pdu":
 		return buildSMSPDU(args[1:], output)
+	case "sms-decode":
+		return decodeSMSPDU(args[1:], output)
 	case "scan":
 		if len(args) != 1 {
 			return errors.New("usage: usb4g scan")
@@ -111,7 +117,7 @@ func run(args []string, output io.Writer) error {
 		_, err := fmt.Fprintf(output, "usb4g %s\n", info.Main.Version)
 		return err
 	case "help", "-h", "--help":
-		_, err := fmt.Fprintln(output, "usage: usb4g <gateway|scan|sms-pdu|version|help> [options]\n\n  gateway  run the SIP-to-cellular gateway\n  scan     read-only USB modem inventory\n  sms-pdu  build an offline SMS-SUBMIT PDU (does not send)\n  version  show Go build version")
+		_, err := fmt.Fprintln(output, "usage: usb4g <gateway|data|sms|scan|sms-pdu|sms-decode|version|help> [options]\n\n  gateway     run the SIP-to-cellular gateway\n  data        connect/status/disconnect a supported modem data session\n  sms         send one SMS or list stored messages (AT port required)\n  scan        read-only USB modem inventory\n  sms-pdu     build an offline SMS-SUBMIT PDU (does not send)\n  sms-decode  decode an SMS-DELIVER or STATUS-REPORT PDU offline\n  version     show Go build version")
 		return err
 	default:
 		return fmt.Errorf("unknown subcommand %q (try 'usb4g help')", args[0])

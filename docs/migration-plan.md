@@ -2,6 +2,10 @@
 
 优先保留**已写好的 Go 短信和 SIP 注册/通讯**；两者的最短验证路径是分别以 fake transport 和现有 SIP 回归测试覆盖，再接入同一个 Broker。C# 只补行为/数据兼容，生产不引入 .NET。USBFS 单独验证，不为接入 USBFS 替换 Ubuntu 已实测的 tty 路径。
 
+## Phase 1C 进展与下一步
+
+统一 `usb4gd` 已实现离线端到端回归：USBFS/tty 适配到相同 Broker，内存 SMS 与 Diago 复用同一事务调度。历史 Phase 1 的物理拔插仅是独立 Probe 验收。新程序硬件模式仍是 monitor-only；真机阶段按 [integration-test.md](integration-test.md) 独立授权验证，不以本地 SIP/RTP 结果代替。SQLite、完整短信收件箱、真实媒体和安全的 auto 选择仍属于后续工作。
+
 ## 单阶段提交与准入条件
 
 1. **Phase 1：USBFS Transport。** 在现有 Probe 包基础上拆出一个最小的 stream handle，原命令保持同一 CLI 行为；复用端点和发现数据，注入 open/ioctl/clock 测试 Claim、失败清理、Release、IN/OUT 短读写、取消、阻塞 reader 并发写/关、移除和重新枚举。只允许生产接口 2，保守处理配置/节点身份；不自动复位、解绑或尝试接口 3。每次只运行一个 owner；旧 tty 不回退式抢占同一模组。交付 `docs/usbfs-integration.md`，真机验收另见下文。

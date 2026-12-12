@@ -1,4 +1,15 @@
-# Phase 0：功能映射与证据等级
+# 功能映射与证据等级
+
+## Phase 1C 增量证据
+
+| 功能 | 本阶段结果 | 未证明 |
+| --- | --- | --- |
+| 统一 AT owner | `usb4gd` 的 USBFS Manager 与 Linux tty 接同一个 Go Hub/Engine；fake ioctl 和 PTY 集成通过 | 新网关目标机实测 |
+| 现有 Go SMS | 内存队列、完整 CMGS 事务、部分回执留痕、来电/通知并存、模拟 `SM` 单条读取和回执关联测试通过 | 硬件读写、完整收件箱/重扫/拼接、SQLite 和真实报告 |
+| Diago SIP / PCMU | 原 Registrar/Digest/协调复用，统一进程在 loopback 验证 INVITE、双向 RTP、BYE 与释放；第二客户端 486 | 真实蜂窝来去电、VoLTE 媒体；SIP CANCEL 在线回归来自原 fake 呼叫后端，统一队列另测取消 |
+| 掉线恢复 | 假 USB 传输中拔出、重枚举、AT+CLCC、代际拒绝、未知结果不重放 | 新网关真机掉线/并发及长时间 soak |
+
+下文以 **Phase 0 对照基线**为主，与本增量表一起阅读。
 
 **源码**表示看到实际实现，不等于可用服务；**模拟**表示 fixture/fake ioctl/PTY/本机 SIP/RTP 回归；**历史真机**表示已有记录或用户提供结果，并非本轮实测；**缺口**尚未完成。表中 Go 路径相对 `experiments/diago-gateway`。C# 路径相对 SMSATBOX v4.1.0 `src/SmsatBox.Core`，上游版本见[架构审计](architecture.md)。
 

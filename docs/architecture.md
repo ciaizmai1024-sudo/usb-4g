@@ -1,4 +1,16 @@
-# Phase 0：架构审计与整合决策
+# 架构审计与整合决策
+
+## Phase 1C：实际接线
+
+`experiments/diago-gateway/cmd/usb4gd` 是新的统一入口，旧 SIP 实验命令及独立 USB Probe 保留。`gatewayapp` 复用 Diago、Digest、Registrar、呼叫协调和 PCMU；以进程内 BrokerClient 适配到 `internal/atbroker.Hub`，保留原 Unix socket 适配。`Hub` 接收 `atcore.Transport`，使用既有 `atcore.Engine` 和通话 Controller。`internal/sms.ATModem` 复用 PDU 与交互发送，通过同一 Controller gate 执行整笔短信事务；不会自行打开设备。
+
+| 入口模式 | AT owner 与能力 |
+| --- | --- |
+| `mock` | 内存 Fake Modem；本地 SIP/RTP、模拟 SMS 发送与通知处理共用同一个 Broker。 |
+| `serial` | 显式 Linux tty 路径，现有 `serialport`；仅状态观察和 `AT`/`CLCC` 核对。 |
+| `usbfs` | 现有 USBFS Manager/Transport，Interface 2；仅状态观察和 `AT`/`CLCC` 核对。 |
+
+Phase 1C 未启用真实拨号、读写短信或诊断音频。`auto` 未引入，任何串口打开失败都不会改走 USBFS。行为边界见 [AT Broker](at-broker.md)，测试层级见 [集成验收](integration-test.md)。下文记录 **Phase 0 基线**，其中未接线的历史结论应结合本节阅读。
 
 ## 基线与出处
 

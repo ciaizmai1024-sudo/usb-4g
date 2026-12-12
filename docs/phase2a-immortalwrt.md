@@ -20,4 +20,13 @@
 
 本次未收到操作方拔插动作确认：A2 无设备启动/动态接入和 A4 拔插/新代次/恢复耗时均未验收。A5 的重复拔插后 fd/goroutine 和 24 小时 soak 未测。测试 PID 已退出；临时目录 `/tmp/usb4gd-phase2a.lokeKc` 留作只读证据，未安装 procd。下一维护窗口可用该目录内配置重启临时实例，先从无设备启动，隔离管理链路，再由操作方插入/拔出；每秒记录 UTC、sysfs busnum/devnum、`/status` 状态/代次和 `/proc` 指标。24 小时建议每 60 秒采样资源及采样失败次数，并在用户指定的空闲时刻重复热插拔；不得用路由器重启替代。
 
-没有真实短信正文访问、发送、删除、拨号或诊断操作。以上指标仅对应测试的 Phase 1C 二进制，不是带 SQLite/Web 的新构建。
+没有真实短信正文访问、发送、删除、拨号或诊断操作。以上 40 分钟序列仅对应 Phase 1C 二进制。
+
+## 带 SQLite/Web 的 ARM64 构建：补充短测
+
+在 `/tmp/usb4gd-phase2-db.icLgoP` 重查设备所有者及端口，临时 DB 为 0600（没有生产数据），测试后 TERM 并确认 `db-check` 为 `ok`。仅启用 monitor-only，未启用 Web 登录监听之外的远程访问；测试配置实际只挂 `/status`。
+
+- 中间构建 SHA `7ae63909de7212e1bab44fbefa7ca9e7f0319f1653a2620f6cc490236c292adc`：用不存在的匹配拓扑运行约 5 秒，得到 disconnected、无可用代际，13 goroutines、9 FD、9 线程、最后瞬时 RSS 14372 KiB；这是**无匹配设备**实测，不是真正拔出。在实际 `1-1` 上另启动约 5 秒，同一构建得到 connected、17 goroutines、10 FD、9 线程、RSS 13856 KiB。
+- 最终构建 SHA `005d20060993426d7519810f1122dd3314ea6e84fa913e287efb3cbe057f2b59`：在 `1-1` 的 `/dev/bus/usb/001/005` 上确认 `modem_ready=true`、generation `179fffd73465ee10d7d0c04c`，2 秒点 `/proc` RSS 13816 KiB、VSZ 1272448 KiB、10 线程、10 FD，`/status` 17 goroutines。正常 TERM 后 DB 完整性通过。没有为最终二进制运行 40 分钟；没有用这几秒的 CPU 数据宣称稳定空闲负载。
+
+以上补测没有代替操作方物理无设备启动、同进程重枚举及 24 小时稳定性测试。所有测试进程都已退出。

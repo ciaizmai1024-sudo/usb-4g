@@ -33,6 +33,8 @@ import (
 	"example.com/usb4g/diago-gateway/internal/atbroker"
 	"example.com/usb4g/diago-gateway/internal/config"
 	"example.com/usb4g/diago-gateway/internal/sip/registrar"
+	"example.com/usb4g/diago-gateway/internal/smsstore"
+	"example.com/usb4g/diago-gateway/internal/smsweb"
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
 	"github.com/emiago/sipgo"
@@ -182,8 +184,23 @@ func runContext(parent context.Context, o options) error {
 	go registrations.Run(ctx, time.Second)
 	defer app.close()
 
+	var web http.Handler
 	if cfg.Unified() {
 		app.hub = new(atbroker.Hub)
+		if !o.dryRun && cfg.DatabasePath != "" {
+			db, err := smsstore.Open(ctx, cfg.DatabasePath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			app.hub.Store = db
+			if cfg.WebVerifierFile != "" {
+				web, err = smsweb.New(db, cfg.WebVerifierFile, cfg.Mode == config.ModeMock)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		app.broker = app.localClient("")
 		if !o.dryRun {
 			brokerCtx, cancelBroker := context.WithCancel(ctx)
@@ -195,6 +212,11 @@ func runContext(parent context.Context, o options) error {
 				}
 			}()
 			defer func() { cancelBroker(); <-done }()
+			if cfg.Mode == config.ModeMock && app.hub.Store != nil {
+				outboxDone := make(chan struct{})
+				go func() { defer close(outboxDone); app.runOutbox(brokerCtx) }()
+				defer func() { cancelBroker(); <-outboxDone }()
+			}
 		}
 	} else if cfg.Mode != modeEcho {
 		client, err := gateway.NewBrokerClient(cfg.Broker.Socket, time.Duration(cfg.Broker.TimeoutMS)*time.Millisecond)
@@ -280,10 +302,14 @@ func runContext(parent context.Context, o options) error {
 	if cfg.StatusListen != "" {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/status", app.handleStatus)
-		if cfg.Mode == config.ModeMock {
+		if cfg.Mode == config.ModeMock && app.hub.Store == nil {
 			mux.HandleFunc("/mock/sms", app.mockSMS)
 		}
-		statusServer = &http.Server{Addr: cfg.StatusListen, Handler: mux, ReadHeaderTimeout: 2 * time.Second}
+		if web != nil {
+			mux.Handle("/", web)
+		}
+		statusServer = &http.Server{Addr: cfg.StatusListen, Handler: mux, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second,
+			BaseContext: func(net.Listener) context.Context { return ctx }}
 		go func() {
 			if err := statusServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Error("status listener", "err", err)

@@ -1,0 +1,117 @@
+//go:build linux || darwin
+
+package smsweb
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/usb4g/diago-gateway/internal/smsstore"
+)
+
+func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := smsstore.Open(context.Background(), filepath.Join(dir, "sms.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const pass = "synthetic-test-password"
+	verify, err := Verifier(pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "verifier")
+	if err = os.WriteFile(path, []byte(verify), 0600); err != nil {
+		t.Fatal(err)
+	}
+	web, err := New(db, path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(web)
+	defer srv.Close()
+	client := srv.Client()
+	client.Timeout = 4 * time.Second
+	req := func(method, path, body, csrf, key string, cookie *http.Cookie) *http.Response {
+		t.Helper()
+		r, e := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		if e != nil {
+			t.Fatal(e)
+		}
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		if method == http.MethodPost {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		r.Header.Set("X-CSRF-Token", csrf)
+		r.Header.Set("Idempotency-Key", key)
+		out, e := client.Do(r)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return out
+	}
+	status := func(res *http.Response, want int) {
+		t.Helper()
+		defer res.Body.Close()
+		if res.StatusCode != want {
+			t.Fatalf("status=%d want=%d", res.StatusCode, want)
+		}
+	}
+	status(req("GET", "/api/v1/sms/messages", "", "", "", nil), 401)
+	status(req("POST", "/api/v1/sms/send", "{}", "", "", nil), 401)
+	login := req("POST", "/api/v1/login", `{"password":"`+pass+`"}`, "", "", nil)
+	var auth struct {
+		CSRF string `json:"csrf"`
+	}
+	if err = json.NewDecoder(login.Body).Decode(&auth); err != nil {
+		t.Fatal(err)
+	}
+	status(login, 200)
+	cookies := login.Cookies()
+	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatal("bad session cookie")
+	}
+	c := cookies[0]
+	status(req("POST", "/api/v1/sms/send", "{}", "", "", c), 403)
+	r := httptest.NewRequest("POST", "http://localhost/api/v1/sms/send", nil)
+	r.AddCookie(c)
+	r.Header.Set("Origin", "https://not-my-gateway.example")
+	rec := httptest.NewRecorder()
+	web.ServeHTTP(rec, r)
+	if rec.Code != 403 {
+		t.Fatal(rec.Code)
+	}
+	const sms = `{"number":"10001","text":"合成测试"}`
+	const key = "mock-test-idempotency"
+	status(req("POST", "/api/v1/sms/send", sms, auth.CSRF, key, c), 202)
+	status(req("POST", "/api/v1/sms/send", sms, auth.CSRF, key, c), 429)
+	var streams []*http.Response
+	defer func() {
+		for _, s := range streams {
+			s.Body.Close()
+		}
+	}()
+	for range 4 {
+		stream := req("GET", "/api/v1/events", "", "", "", c)
+		if stream.StatusCode != 200 || stream.Header.Get("Cache-Control") != "no-store" {
+			t.Fatal(stream.StatusCode)
+		}
+		streams = append(streams, stream)
+	}
+	status(req("GET", "/api/v1/events", "", "", "", c), 503)
+	status(req("POST", "/api/v1/logout", "{}", auth.CSRF, "", c), 200)
+	status(req("GET", "/api/v1/sms/messages", "", "", "", c), 401)
+}

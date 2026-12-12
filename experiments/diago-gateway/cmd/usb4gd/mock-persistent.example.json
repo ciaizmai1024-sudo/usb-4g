@@ -1,0 +1,16 @@
+{
+  "mode": "mock",
+  "sip": {
+    "bind_host": "127.0.0.1",
+    "port": 5064,
+    "realm": "usb4gd-mock",
+    "user": "mockphone",
+    "password_file": "/tmp/usb4gd-mock/password",
+    "lan_cidrs": ["127.0.0.0/8"]
+  },
+  "call": {"authorized_number": "10001", "max_duration_seconds": 15},
+  "broker": {"timeout_ms": 3000},
+  "status_listen": "127.0.0.1:8898",
+  "database_path": "/tmp/usb4gd-mock/sms.db",
+  "web_verifier_file": "/tmp/usb4gd-mock/web-verifier"
+}

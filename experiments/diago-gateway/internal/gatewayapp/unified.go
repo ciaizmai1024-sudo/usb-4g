@@ -2,6 +2,7 @@ package gatewayapp
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -59,6 +60,25 @@ func (r *gatewayRuntime) runUnified(ctx context.Context) error {
 	}
 	policy.AuthorizedNumber, policy.AllowAnyNumber = "", false
 	return r.serveHardware(ctx, policy)
+}
+
+func (r *gatewayRuntime) runOutbox(ctx context.Context) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			job, cancel := context.WithTimeout(ctx, 25*time.Second)
+			err := r.hub.DispatchOutbox(job)
+			cancel()
+			if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, atbroker.ErrOffline) && !errors.Is(err, atbroker.ErrBusy) && ctx.Err() == nil {
+				r.log.Warn("durable mock outbox paused")
+				return
+			}
+		}
+	}
 }
 
 func (r *gatewayRuntime) mockSMS(w http.ResponseWriter, req *http.Request) {

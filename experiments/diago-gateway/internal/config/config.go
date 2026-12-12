@@ -38,6 +38,8 @@ type Config struct {
 	StatusListen     string       `json:"status_listen"`
 	ExpectedFirmware string       `json:"expected_firmware"`
 	Device           DeviceConfig `json:"device,omitempty"`
+	DatabasePath     string       `json:"database_path,omitempty"`
+	WebVerifierFile  string       `json:"web_verifier_file,omitempty"`
 }
 
 type SIPConfig struct {
@@ -178,6 +180,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Call.AuthorizedNumber != "" && !numberPattern.MatchString(c.Call.AuthorizedNumber) {
 		return errors.New("call.authorized_number is invalid")
+	}
+	if c.DatabasePath != "" || c.WebVerifierFile != "" {
+		if !c.Unified() || !strings.HasPrefix(c.DatabasePath, "/") || (c.WebVerifierFile != "" && !strings.HasPrefix(c.WebVerifierFile, "/")) {
+			return errors.New("SMS storage requires unified mode and absolute private paths")
+		}
 	}
 	if c.Unified() {
 		if c.Audio.PermitRuntimeRAMWrites || c.Audio.ATDevice != "" || c.Broker.Socket != "" {

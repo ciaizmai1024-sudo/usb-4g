@@ -18,7 +18,7 @@
 
 - 两个 Go 模块均执行 `GOWORK=off go test ./...`、`go test -race ./...`、`go vet ./...` 并通过。Diago 模块另以 `-count=1` 重跑普通和 race 全量；USBFS 专项 `go test -race -count=20 ./internal/usbfsprobe` 通过。每轮压力用 30 组 × 96 个并发读/写/关闭任务，检查每个 worker 返回、release 不与 ioctl 重叠、fd 已关；另验证 fake Claim/Release、分片、短写、取消、全包缓存、设备重编号和新会话。没有模拟 Linux 控制器或真实调制解调器。
 - 脚本 `sh -n` 通过，宿主机 `usb-probe -help` 已验证独立入口和参数。`CGO_ENABLED=0 GOOS=linux GOARCH=arm64` 交叉构建通过。`file`: AArch64 static ELF；`ldd`: `not a dynamic executable`；`readelf`: 无 INTERP/动态段。本轮文件 `/tmp/usb4g-phase1.Unh5BX/usb4g-usb-probe-arm64`，SHA-256 `026042f40109d84ccb8669d3b95818b053ae46c9acae50694d9d5d31597562ef`（同一编译器和构建参数的本轮产物，不是通用 SHA）。旧 `/tmp/usb4g-usb-probe-arm64` 没有覆盖。
-- **本轮没有 SSH 到路由器，没有 Claim 真机 USB。** 历史证据仍只有原 Probe 在 ImmortalWrt 的 `AT` → `OK` 与 Release；新版 CLI、真实拔插和重连为**待验收**。尚未进入 Phase 1C。
+- 实现提交前未 SSH 到路由器、未 Claim 真机 USB。新版 Probe 的后续真机结果见文末操作方回报。
 
 ## 真机流程（仅在用户安排的窗口）
 
@@ -63,4 +63,8 @@ ssh -t root@172.22.22.1 'sh /tmp/immortalwrt-check.sh watch' 2>&1 | tee "usbfs-w
 2. 等 `disconnected topology=1-1 previous_path=...; waiting for re-enumeration` 后再插回原端口（轮询间隔 500 ms）。记录时间、旧节点、新节点；以重新发现为准，不要求具体设备号。若未出现断开事件，不将此次计为通过。
 3. 等新的 `claimed interface=2 ...`、`AT OK`、`interface=2 session closed`；Ctrl+C 退出。保留上述序列、版本、SHA、时间和退出码作为验收记录。若出现 permission/busy/stall/timeout 或未知结果，保留 stderr、停止；不重试可能仍在执行的操作。必要时另取同一时间窗内的 `logread` USB 相关行，分享前剔除号码、序列号及无关服务敏感信息。
 
-**H 只有在上述真机记录齐全后通过。** 不以模拟环境重新枚举或 ARM64 构建替代。
+## 真机结果：操作方回报
+
+操作方回报 ImmortalWrt 物理拔插验收通过：重新插入后第二次出现 `AT OK` 和 `session closed`。这确认了重插后再次 AT 通信及会话关闭，证据来源是操作方真机回报，不是本地模拟。
+
+原始 watch 日志未随回报提供，未独立核对 `disconnected` 行、拔插前后节点、实际运行二进制 SHA 或时间；这些字段留作验收归档补充，不填入推测值。本结果不覆盖在途拔插、SMS、SIP 或音频。

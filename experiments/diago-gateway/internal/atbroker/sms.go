@@ -12,6 +12,7 @@ import (
 
 	"example.com/usb4g/diago-gateway/internal/atcore"
 	"example.com/usb4g/diago-gateway/internal/sms"
+	"example.com/usb4g/diago-gateway/internal/smsstore"
 )
 
 const (
@@ -44,6 +45,40 @@ type smsHistory struct {
 	mu   sync.Mutex
 	next uint64
 	jobs map[uint64]*smsRecord
+}
+
+// DispatchOutbox claims at most one durable task, inside the current mock
+// generation's scheduler. A failed persistence write never causes replay.
+func (h *Hub) DispatchOutbox(ctx context.Context) error {
+	s := h.session("")
+	if s == nil || !s.mock || s.store == nil {
+		return ErrOffline
+	}
+	return s.queue.do(ctx, false, func(ctx context.Context) error {
+		task, err := s.store.ClaimNext(ctx, s.generation)
+		if err != nil {
+			return err
+		}
+		var result sms.SendResult
+		err = s.withSMS(ctx, func(modem *sms.ATModem) error {
+			var e error
+			result, e = modem.Send(ctx, sms.SendOptions{Number: task.Peer, Text: task.Body, RequestReport: true, ConcatRef: uint16(task.ID)})
+			return e
+		})
+		out := smsstore.Outcome{State: SMSFailed, Parts: result.Parts, Accepted: result.AcceptedParts, References: result.MessageReferences, Provisional: result.UnconfirmedReference}
+		if err == nil && result.Parts > 0 && result.Parts == result.AcceptedParts {
+			out.State = SMSSubmitted
+		} else if errors.Is(err, atcore.ErrUncertain) || result.AcceptedParts > 0 {
+			out.State = SMSUnknown
+		}
+		persist, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if err = s.store.Finish(persist, s.generation, task.ID, out); err != nil {
+			s.requireResync()
+			return errors.New("failed to persist durable SMS outcome; work paused")
+		}
+		return nil
+	})
 }
 
 func (h *Hub) SMSStatus(id uint64) (SMSStatus, bool) {
@@ -155,6 +190,25 @@ func (s *session) withSMS(ctx context.Context, f func(*sms.ATModem) error) error
 	return f(modem)
 }
 
+func (s *session) scanStoredMock(ctx context.Context) error {
+	return s.withSMS(ctx, func(modem *sms.ATModem) error {
+		rows, err := modem.ListStored(ctx)
+		if err != nil {
+			return err
+		}
+		if rows.ModeRestoreWarning != "" {
+			return errors.New("mock SMS scan did not restore the modem mode")
+		}
+		for _, row := range rows.Messages {
+			s.received(row.Parsed)
+			if err := s.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 var storedNotice = regexp.MustCompile(`^\+(?:CMTI|CDSI):\s*"SM",\s*([0-9]{1,5})$`)
 
 func (s *session) routeURC(line string) {
@@ -261,6 +315,21 @@ func (s *session) eventJob(f func(context.Context) error) {
 }
 
 func (s *session) received(pdu sms.ReceivedPDU) {
+	if s.store != nil {
+		ctx, cancel := context.WithTimeout(s.ctx, 4*time.Second)
+		var err error
+		switch pdu.Type {
+		case sms.PDUTypeDeliver:
+			_, err = s.store.SaveDelivery(ctx, "mock-profile", pdu.Raw)
+		case sms.PDUTypeStatusReport:
+			err = s.store.ApplyReport(ctx, s.generation, pdu)
+		}
+		cancel()
+		if err != nil {
+			s.requireResync()
+			return
+		}
+	}
 	s.eventMu.Lock()
 	s.reads++
 	s.eventMu.Unlock()

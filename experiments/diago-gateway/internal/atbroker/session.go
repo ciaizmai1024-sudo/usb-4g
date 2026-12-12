@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"example.com/usb4g/diago-gateway/internal/atcore"
+	"example.com/usb4g/diago-gateway/internal/smsstore"
 )
 
 // Hub publishes only reconciled generations. There is no cross-generation
@@ -25,7 +26,8 @@ type Hub struct {
 	state          string
 	resync         bool
 	sms            smsHistory
-	mockSMSTimeout time.Duration // zero uses the normal job budget
+	mockSMSTimeout time.Duration   // zero uses the normal job budget
+	Store          *smsstore.Store // set before Serve; nil retains the Phase 1C mock API
 }
 
 type Health struct {
@@ -136,6 +138,7 @@ type session struct {
 	owner                   PeerIdentity
 	queue                   *scheduler
 	history                 *smsHistory
+	store                   *smsstore.Store
 	smsTimeout              time.Duration
 	eventMu                 sync.Mutex
 	network, notices, reads uint64
@@ -160,7 +163,7 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 		return errors.Join(err, t.Close())
 	}
 	ctx, cancel := context.WithCancel(parent)
-	s := &session{ctx: ctx, cancel: cancel, generation: hex.EncodeToString(entropy[:]), mock: mock, history: &h.sms, smsTimeout: h.mockSMSTimeout}
+	s := &session{ctx: ctx, cancel: cancel, generation: hex.EncodeToString(entropy[:]), mock: mock, history: &h.sms, smsTimeout: h.mockSMSTimeout, store: h.Store}
 	if s.smsTimeout == 0 {
 		s.smsTimeout = 20 * time.Second
 	}
@@ -241,6 +244,14 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 	s.eventMu.Lock()
 	s.queue = newScheduler(ctx)
 	s.eventMu.Unlock()
+	if s.mock && s.store != nil {
+		scan, stop := context.WithTimeout(ctx, 5*time.Second)
+		err := s.queue.do(scan, false, s.scanStoredMock)
+		stop()
+		if err != nil {
+			return err
+		}
+	}
 	h.mu.Lock()
 	h.state = "connected"
 	if h.last != "" {

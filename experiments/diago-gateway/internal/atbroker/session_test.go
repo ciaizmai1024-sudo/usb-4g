@@ -4,8 +4,11 @@ package atbroker
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"example.com/usb4g/diago-gateway/internal/atbroker/fakemodem"
 	"example.com/usb4g/diago-gateway/internal/atcore"
 	"example.com/usb4g/diago-gateway/internal/sms"
+	"example.com/usb4g/diago-gateway/internal/smsstore"
 )
 
 func eventually(t *testing.T, cond func() bool) {
@@ -336,6 +340,85 @@ func TestUnifiedHardwareModeRefusesSideEffects(t *testing.T) {
 	}
 	if !slices.Equal(m.Commands(), []string{"AT", "AT+CLCC"}) {
 		t.Fatal(m.Commands())
+	}
+}
+
+func TestDurableMockDispatchAndReceiver(t *testing.T) {
+	path := t.TempDir()
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := smsstore.Open(context.Background(), filepath.Join(path, "sms.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	h := &Hub{Store: s}
+	m := fakemodem.New(fakemodem.Options{DropSMSFinal: true})
+	ctx, done := startHub(t, h, m, true)
+	eventually(t, func() bool { return h.ReadyGeneration() != "" })
+	if err = m.Inject(ctx, "\r\n+CMTI: \"SM\",7\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return h.Health().SMSReads == 1 })
+	id, err := s.Enqueue(ctx, "durable-mock-test", "10001", "测试")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	if err = h.DispatchOutbox(job); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("failed transport not closed")
+	}
+	page, err := s.Messages(ctx, 0, 10)
+	if err != nil || len(page) != 1 || page[0].ID != id || page[0].State != "unknown" {
+		t.Fatal(page, err)
+	}
+	if _, err = s.ClaimNext(ctx, "other"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("unknown was requeued", err)
+	}
+	for _, cmd := range m.Commands() {
+		if strings.HasPrefix(cmd, "AT+CMGD") {
+			t.Fatal("SMS was deleted")
+		}
+	}
+}
+
+func TestDurableMockStartupAndRescan(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := smsstore.Open(context.Background(), filepath.Join(dir, "sms.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const pdu = "00400A9121436587090008421020304050230E05000330020163A565366D4B8BD5"
+	parts := []string{pdu, strings.Replace(pdu, "050003300201", "050003300202", 1)}
+	h := &Hub{Store: store}
+	for cycle := 0; cycle < 2; cycle++ {
+		m := fakemodem.New(fakemodem.Options{Stored: parts})
+		ctx, done := startHub(t, h, m, true)
+		eventually(t, func() bool { return h.ReadyGeneration() != "" })
+		page, err := store.Messages(ctx, 0, 10)
+		if err != nil || len(page) != 1 || !page[0].Unread {
+			t.Fatal(page, err)
+		}
+		if !slices.Contains(m.Commands(), "AT+CMGL=4") {
+			t.Fatal("no startup/reconnect scan")
+		}
+		_ = m.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("generation stayed active")
+		}
 	}
 }
 

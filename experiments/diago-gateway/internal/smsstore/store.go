@@ -1,0 +1,222 @@
+//go:build linux || darwin
+
+// Package smsstore owns the private SQLite database. No method opens an AT channel.
+package smsstore
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+
+	"golang.org/x/sys/unix"
+	_ "modernc.org/sqlite"
+)
+
+var ErrConflict = errors.New("SMS state or idempotency conflict")
+
+const applicationID = 0x55344753 // U4GS
+
+const schema = `
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
+CREATE TABLE messages (
+ id INTEGER PRIMARY KEY, direction TEXT NOT NULL CHECK(direction IN ('in','out')),
+ peer TEXT NOT NULL, body TEXT NOT NULL, raw_pdu TEXT NOT NULL DEFAULT '', encoding TEXT NOT NULL DEFAULT '',
+ source TEXT NOT NULL, created_ms INTEGER NOT NULL, event_ms INTEGER NOT NULL,
+ unread INTEGER NOT NULL DEFAULT 0 CHECK(unread IN (0,1)), dedup TEXT UNIQUE, legacy_state TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX messages_peer_id ON messages(peer,id DESC);
+CREATE TABLE outbox (
+ message_id INTEGER PRIMARY KEY REFERENCES messages(id), idem TEXT NOT NULL UNIQUE,
+ request_hash TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('queued','sending','submitted','delivered','failed','unknown')),
+ updated_ms INTEGER NOT NULL, generation TEXT NOT NULL DEFAULT '', parts INTEGER NOT NULL DEFAULT 0,
+ accepted INTEGER NOT NULL DEFAULT 0, refs TEXT NOT NULL DEFAULT '[]', provisional INTEGER
+);
+CREATE INDEX outbox_state_id ON outbox(state,message_id);
+CREATE TABLE assemblies (
+ id INTEGER PRIMARY KEY, group_key TEXT NOT NULL, first_ms INTEGER NOT NULL,
+ completed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX assemblies_group ON assemblies(group_key,completed,first_ms);
+CREATE TABLE sms_segments (
+ fingerprint TEXT PRIMARY KEY, assembly INTEGER NOT NULL REFERENCES assemblies(id),
+ seq INTEGER NOT NULL, pdu TEXT NOT NULL, UNIQUE(assembly,seq)
+);
+CREATE TABLE delivery_reports (
+ message_id INTEGER NOT NULL REFERENCES messages(id), mr INTEGER NOT NULL, pdu TEXT NOT NULL, received_ms INTEGER NOT NULL,
+ PRIMARY KEY(message_id,mr)
+);
+CREATE TABLE contacts (peer TEXT PRIMARY KEY, label TEXT NOT NULL);
+INSERT INTO schema_migrations VALUES (1);`
+
+type Store struct {
+	db        *sql.DB
+	lock      *os.File
+	closeOnce sync.Once
+	closeErr  error
+	revision  atomic.Uint64
+}
+
+// Open takes a single-process lock and refuses a writable/shared directory or
+// an unrelated database. Journal mode remains DELETE until target FS testing.
+func Open(ctx context.Context, path string) (*Store, error) {
+	if err := privatePath(path); err != nil {
+		return nil, err
+	}
+	lock, err := privateFile(path + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = lock.Close()
+		return nil, errors.New("SMS database already locked or lock unavailable")
+	}
+	f, err := privateFile(path)
+	if err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	if err = f.Close(); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=busy_timeout(3000)&_pragma=foreign_keys(ON)&_pragma=synchronous(FULL)"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	s := &Store{db: db, lock: lock}
+	if err = s.migrate(ctx); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("SMS database schema or recovery: %w", err)
+	}
+	return s, nil
+}
+
+func privatePath(path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return errors.New("SMS database needs a clean absolute path")
+	}
+	dir := filepath.Dir(path)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("SMS database parent must be a private directory (0700)")
+	}
+	return nil
+}
+
+func privateFile(path string) (*os.File, error) {
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		_ = f.Close()
+		return nil, errors.New("SMS database files must be regular and private (0600)")
+	}
+	return f, nil
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var app, v int
+	if err = tx.QueryRowContext(ctx, "PRAGMA application_id").Scan(&app); err != nil {
+		return err
+	}
+	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
+		return err
+	}
+	if app == 0 && v == 0 {
+		var existing int
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").Scan(&existing); err != nil {
+			return err
+		}
+		if existing != 0 {
+			return errors.New("refusing to modify an unrelated SQLite database")
+		}
+		if _, err = tx.ExecContext(ctx, schema); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id=%d; PRAGMA user_version=1", applicationID)); err != nil {
+			return err
+		}
+	} else if app != applicationID || v != 1 {
+		return errors.New("unsupported SMS database schema")
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE outbox SET state='unknown',updated_ms=unixepoch()*1000 WHERE state='sending'`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Close() error {
+	s.closeOnce.Do(func() { s.closeErr = errors.Join(s.db.Close(), s.lock.Close()) })
+	return s.closeErr
+}
+
+func (s *Store) Revision() uint64 { return s.revision.Load() }
+
+func (s *Store) Check(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA integrity_check`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var result string
+		if err = rows.Scan(&result); err != nil {
+			return err
+		}
+		if result != "ok" {
+			return errors.New("SMS database integrity check failed")
+		}
+	}
+	return rows.Err()
+}
+
+// Backup takes a consistent SQLite snapshot; destination must be new and in a
+// private directory. Use a separate persistent filesystem for disaster recovery.
+func (s *Store) Backup(ctx context.Context, path string) error {
+	if err := privatePath(path); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	if _, err = s.db.ExecContext(ctx, `VACUUM INTO ?`, path); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	f, err = os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}

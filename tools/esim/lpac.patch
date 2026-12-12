@@ -1,0 +1,51 @@
+diff --git a/driver/apdu/at_cmd_unix.c b/driver/apdu/at_cmd_unix.c
+index 0290fc2..b71df15 100644
+--- a/driver/apdu/at_cmd_unix.c
++++ b/driver/apdu/at_cmd_unix.c
+@@ -78 +78 @@ int at_expect(struct at_userdata *userdata, char **response, const char *expecte
+-            int rv = poll(&pfd, 1, -1);
++            int rv = poll(&pfd, 1, 12000);
+@@ -115 +115 @@ int at_expect(struct at_userdata *userdata, char **response, const char *expecte
+-        if (strcmp(line, "ERROR") == 0) {
++        if (strcmp(line, "ERROR") == 0 || strncmp(line, "+CME ERROR", 10) == 0) {
+@@ -124 +124,4 @@ int at_expect(struct at_userdata *userdata, char **response, const char *expecte
+-        if (expected && strncmp(line, expected, strlen(expected)) == 0) {
++        if (expected && strcmp(expected, "+CCHO: ") == 0 && line[strspn(line, "0123456789")] == '\0') {
++            free(found_response_data);
++            found_response_data = strdup(line);
++        } else if (expected && strncmp(line, expected, strlen(expected)) == 0) {
+diff --git a/driver/http/curl.c b/driver/http/curl.c
+index 5643533..f5027ca 100644
+--- a/driver/http/curl.c
++++ b/driver/http/curl.c
+@@ -126,0 +127,8 @@ static int http_interface_transmit(struct euicc_ctx *ctx, const char *url, uint3
++    const char *iface = getenv("USB4G_LPAC_INTERFACE");
++    if (iface && *iface) {
++        if (libcurl._curl_easy_setopt(curl, CURLOPT_INTERFACE, iface) != CURLE_OK ||
++            libcurl._curl_easy_setopt(curl, CURLOPT_PROXY, "") != CURLE_OK)
++            goto err;
++    }
++    libcurl._curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
++    libcurl._curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
+diff --git a/src/applet/profile/download.c b/src/applet/profile/download.c
+index b75a12a..09d4f50 100644
+--- a/src/applet/profile/download.c
++++ b/src/applet/profile/download.c
+@@ -121 +121,16 @@ static int applet_main(int argc, char **argv) {
+-            matchingId = strdup(optarg);
++            if (strcmp(optarg, "@stdin") == 0) {
++                char input[257];
++                if (!fgets(input, sizeof(input), stdin) || !strchr(input, '\n')) {
++                    fprintf(stderr, "Invalid matching ID input\n");
++                    return -1;
++                }
++                input[strcspn(input, "\r\n")] = '\0';
++                if (!input[0] || !is_strict_matching_id(input)) {
++                    fprintf(stderr, "Invalid matching ID input\n");
++                    return -1;
++                }
++                matchingId = strdup(input);
++                memset(input, 0, sizeof(input));
++            } else {
++                matchingId = strdup(optarg);
++            }

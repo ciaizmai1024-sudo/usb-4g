@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -37,11 +38,36 @@ func main() {
 	wait := flag.Int("wait-seconds", 120, "how long to wait for the gateway to answer, including its retries")
 	record := flag.String("record", "", "write the received encoded audio here")
 	tone := flag.Int("tone", 0, "send a sine tone at this frequency in Hz (0 sends PCMU silence)")
+	wavPath := flag.String("wav", "", "send an 8 kHz mono signed 16-bit PCM WAV once, then silence (excludes -tone)")
 	flag.Parse()
 
 	if *to == "" || *passwordFile == "" {
 		log.Fatal("-to and -password-file are required")
 	}
+	if *wavPath != "" && *tone != 0 {
+		log.Fatal("-wav and -tone are mutually exclusive")
+	}
+	var wav *io.SectionReader
+	if *wavPath != "" {
+		initial, err := os.Stat(*wavPath)
+		if err != nil || !initial.Mode().IsRegular() {
+			log.Fatal("WAV input must be a readable regular file")
+		}
+		f, err := os.Open(*wavPath)
+		if err != nil {
+			log.Fatalf("open WAV: %v", err)
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			log.Fatal("WAV input must be a regular file")
+		}
+		wav, err = openVoiceWAV(f)
+		if err != nil {
+			log.Fatalf("invalid WAV input: %v", err)
+		}
+	}
+
 	host, portText, err := net.SplitHostPort(*addr)
 	if err != nil {
 		log.Fatalf("addr: %v", err)
@@ -90,7 +116,7 @@ func main() {
 	}
 	defer d.Close()
 	defer med.Close()
-	log.Printf("answered to=%s after=%s", *to, time.Since(start).Round(10*time.Millisecond))
+	log.Printf("answered after=%s", time.Since(start).Round(10*time.Millisecond))
 
 	reader, err := med.AudioReader()
 	if err != nil {
@@ -144,6 +170,9 @@ func main() {
 		}
 		return out, nil
 	}
+	var wavPCM [wavFrameBytes]byte
+	var wavPayload [160]byte
+	var wavErr error
 	sent := 0
 	deadline := time.After(time.Duration(*seconds) * time.Second)
 loop:
@@ -155,7 +184,15 @@ loop:
 			break loop
 		case <-ticker.C:
 			payload := silence
-			if *tone > 0 {
+			if wav != nil {
+				if wavErr = nextVoiceFrame(wav, &wavPCM); wavErr == nil {
+					wavErr = gateway.EncodePCMU(wavPayload[:], wavPCM[:])
+				}
+				if wavErr != nil {
+					break loop
+				}
+				payload = wavPayload[:]
+			} else if *tone > 0 {
 				payload, err = toneFrame()
 				if err != nil {
 					log.Printf("tone: %v", err)
@@ -180,6 +217,9 @@ loop:
 		log.Print("no reader summary")
 	}
 	log.Printf("sent_pkts=%d received_bytes=%d record=%q elapsed=%s", sent, got, *record, time.Since(start).Round(time.Millisecond))
+	if wavErr != nil {
+		log.Fatalf("send WAV: %v", wavErr)
+	}
 	if got == 0 {
 		log.Fatal(errors.New("no audio came back from the gateway"))
 	}

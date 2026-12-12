@@ -85,3 +85,20 @@ linux/arm64. See `../../docs/STATUS-MATRIX.md` for what is real versus
 simulated, and `../../docs/diago/33-gateway-command.md`,
 `../../docs/diago/34-call-lease.md`. A compiler or unit-test pass is not
 cellular, full-duplex, TLS/SRTP or DTMF acceptance.
+
+## Speech file as test input
+
+`cmd/sipdial` accepts `-wav` instead of `-tone`. Convert a short, synthetic
+or consented clip locally:
+
+```sh
+ffmpeg -i input.wav -ar 8000 -ac 1 -c:a pcm_s16le test-speech.wav
+```
+
+Set `-wav test-speech.wav` and choose `-seconds` long enough for the clip.
+The probe checks the WAV header before sending a SIP INVITE. It sends one
+20 ms G.711 μ-law frame at a time, pads the final frame, then sends silence
+until the call budget expires. It never opens a modem directly. Start with
+the loopback echo gateway, not a real-modem gateway. A successful echo
+does not prove cellular uplink or full duplex; any real call needs separate
+authorization and an audible check on the receiving phone.

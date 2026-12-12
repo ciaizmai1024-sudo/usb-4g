@@ -28,12 +28,16 @@ func run() error {
 	topology := flag.String("topology", "", "select one USB topology when multiple ML307A devices exist")
 	wait := flag.Duration("wait", 0, "wait up to this duration for a matching device; 0 = one scan")
 	timeout := flag.Duration("timeout", 5*time.Second, "AT probe deadline (100ms to 30s)")
+	watch := flag.Bool("watch", false, "wait for physical re-enumeration and probe once per attachment (requires -at=2, no -wait)")
 	flag.Parse()
-	if flag.NArg() != 0 || (*at != 0 && *at != 2 && *at != 3) || *wait < 0 || *wait > 10*time.Minute || *timeout < 100*time.Millisecond || *timeout > 30*time.Second {
+	if flag.NArg() != 0 || (*at != 0 && *at != 2 && *at != 3) || *wait < 0 || *wait > 10*time.Minute || *timeout < 100*time.Millisecond || *timeout > 30*time.Second || (*watch && (*at != 2 || *wait != 0)) {
 		return errors.New("invalid arguments")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *watch {
+		return watchAT(ctx, *topology, *timeout)
+	}
 	scanctx := ctx
 	cancel := func() {}
 	if *wait > 0 {
@@ -79,4 +83,31 @@ func run() error {
 	closeErr := h.Close()
 	fmt.Printf("AT raw=%q\nAT hex=%s\n", response, hex.EncodeToString(response))
 	return errors.Join(probeErr, closeErr)
+}
+
+func watchAT(ctx context.Context, topology string, timeout time.Duration) error {
+	fmt.Println("waiting for ML307A AT interface 2")
+	err := usbfsprobe.NewManager(topology).Run(ctx, func(ctx context.Context, d usbfsprobe.Device, h *usbfsprobe.USBFSTransport) error {
+		fmt.Printf("claimed interface=2 topology=%s path=%s\n", d.Topology, d.Path)
+		probectx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		_, probeErr := h.Probe(probectx)
+		if probeErr == nil {
+			fmt.Println("AT OK")
+		} else {
+			// Do not print the raw byte stream: unrelated URCs can be sensitive.
+			fmt.Fprintln(os.Stderr, "AT probe:", probeErr)
+		}
+		closeErr := h.Close()
+		if closeErr == nil {
+			fmt.Println("interface=2 session closed")
+		}
+		return errors.Join(probeErr, closeErr)
+	}, func(d usbfsprobe.Device) {
+		fmt.Printf("disconnected topology=%s previous_path=%s; waiting for re-enumeration\n", d.Topology, d.Path)
+	})
+	if err == context.Canceled && ctx.Err() != nil {
+		return nil
+	}
+	return err
 }

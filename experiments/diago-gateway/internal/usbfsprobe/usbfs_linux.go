@@ -1,6 +1,6 @@
 //go:build linux
 
-// Package usbfsprobe is an isolated, read-only ML307A USBFS experiment.
+// Package usbfsprobe implements the Linux ML307A AT transport and standalone probe.
 // It never detaches kernel drivers, changes USB configuration, or accesses RNDIS.
 package usbfsprobe
 
@@ -12,12 +12,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -44,12 +41,15 @@ type Endpoint struct {
 type Interface struct {
 	Number, Alternate, Class, Subclass, Protocol byte
 	Endpoints                                    []Endpoint
+	configuration                                byte
 }
 type Device struct {
 	Topology, Path  string
 	Bus, Number     int
 	Vendor, Product uint16
 	Interfaces      []Interface
+	sysPath         string
+	enumeration     os.FileInfo
 }
 
 // ParseDescriptors accepts a USB device descriptor followed by configuration
@@ -60,6 +60,8 @@ func ParseDescriptors(b []byte) (uint16, uint16, []Interface, error) {
 	}
 	vid, pid := binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
 	var out []Interface
+	var configuration byte
+	configEnd, current := int(b[0]), -1
 	for off := int(b[0]); off < len(b); {
 		if len(b)-off < 2 {
 			return 0, 0, nil, ErrProtocol
@@ -69,18 +71,34 @@ func ParseDescriptors(b []byte) (uint16, uint16, []Interface, error) {
 		if n < 2 || n > len(b)-off {
 			return 0, 0, nil, ErrProtocol
 		}
+		if off == configEnd {
+			if typ != 2 || n < 9 {
+				return 0, 0, nil, ErrProtocol
+			}
+			configEnd = off + int(binary.LittleEndian.Uint16(b[off+2:]))
+			configuration = b[off+5]
+			current = -1
+			if configuration == 0 || configEnd > len(b) {
+				return 0, 0, nil, ErrProtocol
+			}
+		} else if typ == 2 {
+			return 0, 0, nil, ErrProtocol
+		}
+		if off+n > configEnd {
+			return 0, 0, nil, ErrProtocol
+		}
 		switch typ {
 		case 4:
 			if n < 9 {
 				return 0, 0, nil, ErrProtocol
 			}
-			out = append(out, Interface{Number: b[off+2], Alternate: b[off+3], Class: b[off+5], Subclass: b[off+6], Protocol: b[off+7]})
+			current = len(out)
+			out = append(out, Interface{Number: b[off+2], Alternate: b[off+3], Class: b[off+5], Subclass: b[off+6], Protocol: b[off+7], configuration: configuration})
 		case 5:
-			if n < 7 || len(out) == 0 {
+			if n < 7 || current < 0 {
 				return 0, 0, nil, ErrProtocol
 			}
-			i := len(out) - 1
-			out[i].Endpoints = append(out[i].Endpoints, Endpoint{b[off+2], b[off+3], binary.LittleEndian.Uint16(b[off+4:])})
+			out[current].Endpoints = append(out[current].Endpoints, Endpoint{b[off+2], b[off+3], binary.LittleEndian.Uint16(b[off+4:])})
 		}
 		off += n
 	}
@@ -105,6 +123,13 @@ func Discover(sysroot, devroot string) ([]Device, error) {
 		if e1 != nil || e2 != nil || !strings.EqualFold(vs, "2ecc") || !strings.EqualFold(ps, "3012") {
 			continue
 		}
+		enumeration, err := os.Stat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
 		bs, e1 := read("busnum")
 		ds, e2 := read("devnum")
 		bus, e3 := strconv.Atoi(bs)
@@ -113,6 +138,9 @@ func Discover(sysroot, devroot string) ([]Device, error) {
 			continue
 		}
 		desc, err := os.ReadFile(filepath.Join(dir, "descriptors"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("read descriptors %s: %w", e.Name(), err)
 		}
@@ -123,7 +151,8 @@ func Discover(sysroot, devroot string) ([]Device, error) {
 		if vid != vendor || pid != product {
 			return nil, ErrProtocol
 		}
-		found = append(found, Device{e.Name(), filepath.Join(devroot, fmt.Sprintf("%03d/%03d", bus, num)), bus, num, vid, pid, ifs})
+		found = append(found, Device{Topology: e.Name(), Path: filepath.Join(devroot, fmt.Sprintf("%03d/%03d", bus, num)),
+			Bus: bus, Number: num, Vendor: vid, Product: pid, Interfaces: ifs, sysPath: dir, enumeration: enumeration})
 	}
 	sort.Slice(found, func(i, j int) bool { return found[i].Topology < found[j].Topology })
 	return found, nil
@@ -172,25 +201,20 @@ func classify(err error) error {
 	switch {
 	case errors.Is(err, unix.ENODEV), errors.Is(err, unix.ESHUTDOWN), errors.Is(err, unix.ENOENT):
 		return fmt.Errorf("%w: %v", ErrDisconnected, err)
-	case errors.Is(err, unix.EBUSY):
+	case errors.Is(err, unix.EBUSY), errors.Is(err, unix.EWOULDBLOCK):
 		return fmt.Errorf("%w: %v", ErrBusy, err)
 	case errors.Is(err, unix.EACCES), errors.Is(err, unix.EPERM):
 		return fmt.Errorf("%w: %v", ErrPermission, err)
+	case errors.Is(err, unix.ETIMEDOUT):
+		return errors.Join(ErrTimeout, err)
+	case errors.Is(err, unix.EPIPE):
+		return errors.Join(ErrEndpointStall, err)
 	default:
 		return err
 	}
 }
 
-type Handle struct {
-	f       *os.File
-	ioctl   ioctlFunc
-	number  int
-	in, out byte
-	mu      sync.Mutex
-	closed  bool
-}
-
-func endpoints(d Device, number int) (byte, byte, error) {
+func endpoints(d Device, number int, configuration byte) (inEP, outEP byte, maxIN int, err error) {
 	var wantIn, wantOut byte
 	switch number {
 	case 2:
@@ -198,124 +222,166 @@ func endpoints(d Device, number int) (byte, byte, error) {
 	case 3:
 		wantIn, wantOut = 0x86, 0x0f
 	default:
-		return 0, 0, errors.New("only AT interfaces 2 and 3 are permitted")
+		return 0, 0, 0, errors.New("only AT interfaces 2 and 3 are permitted")
 	}
+	matched := false
 	for _, it := range d.Interfaces {
-		if int(it.Number) != number || it.Alternate != 0 {
+		if int(it.Number) != number || it.Alternate != 0 || it.configuration != configuration {
 			continue
 		}
+		if matched {
+			return 0, 0, 0, fmt.Errorf("duplicate AT interface: %w", ErrProtocol)
+		}
+		matched = true
 		var in, out bool
 		for _, e := range it.Endpoints {
 			if e.Attributes&3 != 2 {
 				continue
 			}
 			if e.Address == wantIn {
-				in = true
+				if in || e.MaxPacket == 0 || e.MaxPacket > 1024 {
+					return 0, 0, 0, ErrProtocol
+				}
+				in, maxIN = true, int(e.MaxPacket)
 			}
 			if e.Address == wantOut {
+				if out || e.MaxPacket == 0 || e.MaxPacket > 1024 {
+					return 0, 0, 0, ErrProtocol
+				}
 				out = true
 			}
 		}
-		if in && out {
-			return wantIn, wantOut, nil
+		if !in || !out {
+			return 0, 0, 0, fmt.Errorf("AT endpoints not present: %w", ErrProtocol)
 		}
 	}
-	return 0, 0, fmt.Errorf("AT endpoints not present: %w", ErrProtocol)
+	if !matched {
+		return 0, 0, 0, fmt.Errorf("AT interface not present: %w", ErrProtocol)
+	}
+	return wantIn, wantOut, maxIN, nil
 }
 
 // OpenAT claims exactly one verified AT interface; it never disconnects drivers.
-func OpenAT(d Device, number int) (*Handle, error) {
-	in, out, err := endpoints(d, number)
-	if err != nil {
-		return nil, err
+// Interface 3 remains available only for explicit standalone probe use. The
+// session manager always opens interface 2.
+func OpenAT(d Device, number int) (*USBFSTransport, error) {
+	if d.enumeration == nil || d.Vendor != vendor || d.Product != product || (number != 2 && number != 3) {
+		return nil, errors.Join(ErrClaim, ErrProtocol)
 	}
 	f, err := os.OpenFile(d.Path, os.O_RDWR, 0)
 	if err != nil {
-		return nil, classify(err)
+		return nil, errors.Join(ErrClaim, classify(err))
+	}
+	fail := func(err error) (*USBFSTransport, error) {
+		return nil, errors.Join(ErrClaim, classify(err), f.Close())
 	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		f.Close()
-		return nil, classify(err)
+		return fail(err)
 	}
-	// Confirm the node still has the VID/PID that was discovered, before claim.
 	var head [18]byte
 	n, err := f.ReadAt(head[:], 0)
 	if err != nil && err != io.EOF {
-		f.Close()
-		return nil, classify(err)
+		return fail(err)
 	}
-	if n != 18 || head[1] != 1 || binary.LittleEndian.Uint16(head[8:]) != vendor || binary.LittleEndian.Uint16(head[10:]) != product {
-		f.Close()
-		return nil, fmt.Errorf("USB identity changed: %w", ErrDisconnected)
+	if n != len(head) || head[1] != 1 || binary.LittleEndian.Uint16(head[8:]) != vendor || binary.LittleEndian.Uint16(head[10:]) != product {
+		return fail(fmt.Errorf("USB identity changed: %w", ErrDisconnected))
 	}
-	h := &Handle{f: f, ioctl: realIOCTL, number: number, in: in, out: out}
-	v := uint32(number)
-	if _, err = h.ioctl(f.Fd(), claimRequest, unsafe.Pointer(&v)); err != nil {
-		f.Close()
-		return nil, classify(err)
+	in, out, maxIN, err := verifySelection(d, f, number)
+	if err != nil {
+		return fail(err)
 	}
-	return h, nil
-}
-func (h *Handle) Close() error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return nil
-	}
-	h.closed = true
-	v := uint32(h.number)
-	_, err := h.ioctl(h.f.Fd(), releaseRequest, unsafe.Pointer(&v))
-	cerr := h.f.Close()
-	return errors.Join(classify(err), cerr)
-}
-func (h *Handle) transfer(ctx context.Context, endpoint byte, b []byte, read bool) (int, error) {
-	if len(b) == 0 || len(b) > 4096 {
-		return 0, errors.New("invalid USB transfer length")
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return 0, ErrClosed
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		timeout := 100 * time.Millisecond
-		if deadline, ok := ctx.Deadline(); ok {
-			left := time.Until(deadline)
-			if left <= 0 {
-				return 0, context.DeadlineExceeded
-			}
-			if left < timeout {
-				timeout = left
-			}
-		}
-		ms := uint32((timeout + time.Millisecond - 1) / time.Millisecond)
-		x := bulkTransfer{uint32(endpoint), uint32(len(b)), ms, unsafe.Pointer(&b[0])}
-		r, err := h.ioctl(h.f.Fd(), bulkRequest(), unsafe.Pointer(&x))
-		runtime.KeepAlive(b)
-		if err == nil {
-			if r > uintptr(len(b)) {
-				return 0, ErrProtocol
-			}
-			return int(r), nil
-		}
-		if errors.Is(err, unix.ETIMEDOUT) && read {
-			continue
-		}
-		return 0, classify(err)
-	}
+	return claimAT(f, realIOCTL, number, in, out, maxIN)
 }
 
-// Probe sends exactly AT\r once. The read loop is bounded by context and 4096 bytes.
-func (h *Handle) Probe(ctx context.Context) ([]byte, error) {
+// claimAT takes ownership of f even when the kernel refuses the claim.
+func claimAT(f *os.File, ioctl ioctlFunc, number int, in, out byte, maxIN int) (*USBFSTransport, error) {
+	v := uint32(number)
+	if _, err := ioctl(f.Fd(), claimRequest, unsafe.Pointer(&v)); err != nil {
+		return nil, errors.Join(ErrClaim, classify(err), f.Close())
+	}
+	return newTransport(f, ioctl, number, in, out, maxIN), nil
+}
+
+func verifySelection(d Device, f *os.File, number int) (byte, byte, int, error) {
+	attr := func(dir, name string) (int, error) {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return 0, err
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil {
+			return 0, fmt.Errorf("invalid %s: %w", name, ErrProtocol)
+		}
+		return v, nil
+	}
+	bus, err := attr(d.sysPath, "busnum")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	dev, err := attr(d.sysPath, "devnum")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	config, err := attr(d.sysPath, "bConfigurationValue")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if config < 1 || config > 255 {
+		return 0, 0, 0, ErrProtocol
+	}
+	in, out, maxIN, err := endpoints(d, number, byte(config))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	alt, err := attr(fmt.Sprintf("%s:%d.%d", d.sysPath, config, number), "bAlternateSetting")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	devAttr, err := os.ReadFile(filepath.Join(d.sysPath, "dev"))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	fresh, err := os.Stat(d.sysPath)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	node, err := os.Stat(d.Path)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if bus != d.Bus || dev != d.Number || !os.SameFile(d.enumeration, fresh) || !os.SameFile(node, opened) {
+		return 0, 0, 0, ErrDisconnected
+	}
+	if alt != 0 || opened.Mode()&os.ModeCharDevice == 0 {
+		return 0, 0, 0, ErrProtocol
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &stat); err != nil {
+		return 0, 0, 0, err
+	}
+	rdev := uint64(stat.Rdev)
+	if strings.TrimSpace(string(devAttr)) != fmt.Sprintf("%d:%d", unix.Major(rdev), unix.Minor(rdev)) {
+		return 0, 0, 0, ErrDisconnected
+	}
+	return in, out, maxIN, nil
+}
+
+// Probe sends exactly AT\r once. Use on an exclusively owned probe session,
+// not concurrently with another consumer of the AT stream.
+func (h *USBFSTransport) Probe(ctx context.Context) ([]byte, error) {
+	if ctx == nil {
+		return nil, errors.New("AT probe requires a context")
+	}
 	if _, ok := ctx.Deadline(); !ok {
 		return nil, errors.New("AT probe requires a context deadline")
 	}
-	n, err := h.transfer(ctx, h.out, []byte("AT\r"), false)
+	n, err := h.WriteContext(ctx, []byte("AT\r"))
 	if err != nil {
-		return nil, fmt.Errorf("AT write outcome uncertain: %w", err)
+		return nil, fmt.Errorf("AT write: %w", err)
 	}
 	if n != 3 {
 		return nil, io.ErrShortWrite
@@ -328,7 +394,7 @@ func (h *Handle) Probe(ctx context.Context) ([]byte, error) {
 		if remaining < len(chunk) {
 			chunk = chunk[:remaining]
 		}
-		n, err = h.transfer(ctx, h.in, chunk, true)
+		n, err = h.ReadContext(ctx, chunk)
 		if n > 0 {
 			result = append(result, buf[:n]...)
 			lines := strings.Split(string(result), "\n")
@@ -342,15 +408,8 @@ func (h *Handle) Probe(ctx context.Context) ([]byte, error) {
 			}
 		}
 		if err != nil {
-			return result, err
-		}
-		if n == 0 {
-			select {
-			case <-ctx.Done():
-				return result, ctx.Err()
-			case <-time.After(10 * time.Millisecond):
-			}
+			return result, errors.Join(ErrUnknownOutcome, err)
 		}
 	}
-	return result, fmt.Errorf("AT response exceeds limit: %w", ErrProtocol)
+	return result, errors.Join(ErrUnknownOutcome, fmt.Errorf("AT response exceeds limit: %w", ErrProtocol))
 }

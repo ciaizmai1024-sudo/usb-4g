@@ -48,10 +48,10 @@ func TestParseAndDiscover(t *testing.T) {
 	if _, e = Select(got, "1-9"); !errors.Is(e, ErrNotFound) {
 		t.Fatal(e)
 	}
-	if _, _, e = endpoints(got[0], 0); e == nil {
+	if _, _, _, e = endpoints(got[0], 0, 1); e == nil {
 		t.Fatal("RNDIS allowed")
 	}
-	if _, _, e = endpoints(got[0], 4); e == nil {
+	if _, _, _, e = endpoints(got[0], 4, 1); e == nil {
 		t.Fatal("diag allowed")
 	}
 	// Simulate disconnect and re-enumeration with a changed device number.
@@ -76,16 +76,14 @@ func TestParseAndDiscover(t *testing.T) {
 	}
 }
 
-// The fake ioctl directly exercises the exact Linux bulk ABI, including timeout
-// retries, short writes and release. It never opens a hardware device.
+// This fake drives idle timeout, a fragmented response and one release.
 func TestATProbeFakeIOCTL(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "usb")
 	if err != nil {
 		t.Fatal(err)
 	}
 	writes, reads, releases := 0, 0, 0
-	h := &Handle{f: f, number: 2, in: 0x81, out: 0x0a}
-	h.ioctl = func(_ uintptr, req uintptr, arg unsafe.Pointer) (uintptr, error) {
+	h := newTransport(f, func(_ uintptr, req uintptr, arg unsafe.Pointer) (uintptr, error) {
 		if req == releaseRequest {
 			releases++
 			if *(*uint32)(unsafe.Pointer(arg)) != 2 {
@@ -115,15 +113,19 @@ func TestATProbeFakeIOCTL(t *testing.T) {
 		if reads == 1 {
 			return 0, unix.ETIMEDOUT
 		}
-		return uintptr(copy(b, []byte("\r\nOK\r\n"))), nil
-	}
+		if reads == 2 {
+			return uintptr(copy(b, "\r\nO")), nil
+		}
+		return uintptr(copy(b, "K\r\n")), nil
+	}, 2, 0x81, 0x0a, 512)
+	t.Cleanup(func() { _ = h.Close() })
 	if _, err := h.Probe(context.Background()); err == nil || writes != 0 {
 		t.Fatal("probe without deadline must fail before writing")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	b, e := h.Probe(ctx)
-	if e != nil || string(b) != "\r\nOK\r\n" || writes != 1 || reads != 2 {
+	if e != nil || string(b) != "\r\nOK\r\n" || writes != 1 || reads != 3 {
 		t.Fatal(string(b), e, writes, reads)
 	}
 	if e = h.Close(); e != nil || releases != 1 {
@@ -133,19 +135,72 @@ func TestATProbeFakeIOCTL(t *testing.T) {
 		t.Fatal(e, releases)
 	}
 }
+func TestClaimCleanupAndConfigurationIsolation(t *testing.T) {
+	b := descriptors()
+	other := append([]byte(nil), b[18:]...)
+	other[5], other[9+2] = 2, 0 // active config 2 has no AT interface
+	b[17] = 2
+	_, _, interfaces, err := ParseDescriptors(append(b, other...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := Device{Interfaces: interfaces}
+	if in, out, maxIN, err := endpoints(d, 2, 1); err != nil || in != 0x81 || out != 0x0a || maxIN != 512 {
+		t.Fatalf("valid config not selected: %x/%x %d, %v", in, out, maxIN, err)
+	}
+	if _, _, _, err := endpoints(d, 2, 2); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("endpoints leaked across configs: %v", err)
+	}
+	for _, busy := range []bool{false, true} {
+		f, err := os.CreateTemp(t.TempDir(), "usb")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var requests []uintptr
+		h, err := claimAT(f, func(_, req uintptr, arg unsafe.Pointer) (uintptr, error) {
+			requests = append(requests, req)
+			if *(*uint32)(arg) != 2 {
+				t.Fatal("unexpected interface")
+			}
+			if req == claimRequest && busy {
+				return 0, unix.EBUSY
+			}
+			return 0, nil
+		}, 2, 0x81, 0x0a, 512)
+		if busy {
+			if h != nil || !errors.Is(err, ErrClaim) || !errors.Is(err, ErrBusy) || len(requests) != 1 {
+				t.Fatalf("busy claim: %v %v %v", h != nil, err, requests)
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Close(); err != nil || len(requests) != 2 || requests[1] != releaseRequest {
+				t.Fatalf("claim/release order: %v %v", requests, err)
+			}
+		}
+		if len(requests) == 0 || requests[0] != claimRequest {
+			t.Fatal(requests)
+		}
+		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("fd left open: %v", err)
+		}
+	}
+}
+
 func TestCancelAndClassify(t *testing.T) {
 	f, e := os.CreateTemp(t.TempDir(), "usb")
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer f.Close()
-	h := &Handle{f: f, in: 0x81, ioctl: func(_, _ uintptr, _ unsafe.Pointer) (uintptr, error) {
+	h := newTransport(f, func(_, _ uintptr, _ unsafe.Pointer) (uintptr, error) {
 		time.Sleep(time.Millisecond)
 		return 0, unix.ETIMEDOUT
-	}}
+	}, 2, 0x81, 0x0a, 512)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 	defer cancel()
-	_, e = h.transfer(ctx, 0x81, make([]byte, 4), true)
+	_, e = h.ReadContext(ctx, make([]byte, 4))
 	if !errors.Is(e, context.DeadlineExceeded) {
 		t.Fatal(e)
 	}

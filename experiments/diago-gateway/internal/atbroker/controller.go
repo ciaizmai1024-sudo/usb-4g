@@ -27,7 +27,8 @@ type DialPolicy struct {
 	// MaxCallSeconds triggers autonomous CLCC-verified cleanup; a live owner
 	// retains the lease until it acknowledges the ended call. Linux also checks
 	// process start identity for owner-death cleanup.
-	MaxCallSeconds int
+	MaxCallSeconds     int
+	verifyBeforeHangup bool // enabled for unified sessions
 }
 
 type incomingSnapshot struct {
@@ -61,9 +62,16 @@ type Controller struct {
 	dialUsed        bool
 	failed          bool
 	closed          bool
+	onURC           func(string)
+	urcSeen         uint64
+	urcWake         chan struct{}
 }
 
 func NewController(engine *atcore.Engine, generation string, policy DialPolicy) (*Controller, error) {
+	return newController(engine, generation, policy, nil)
+}
+
+func newController(engine *atcore.Engine, generation string, policy DialPolicy, onURC func(string)) (*Controller, error) {
 	if engine == nil || generation == "" {
 		return nil, errors.New("AT engine and device generation are required")
 	}
@@ -83,7 +91,7 @@ func NewController(engine *atcore.Engine, generation string, policy DialPolicy) 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Controller{engine: engine, book: book, generation: generation, policy: policy,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), watchDone: make(chan struct{}), gate: make(chan struct{}, 1),
-		incoming: incomingSnapshot{State: "none"}}
+		incoming: incomingSnapshot{State: "none"}, onURC: onURC, urcWake: make(chan struct{}, 1)}
 	go c.readURCs()
 	go c.watchCalls()
 	return c, nil
@@ -329,6 +337,27 @@ func (c *Controller) hangup(ctx context.Context, peer PeerIdentity, token string
 	if lease == nil {
 		return nil, errors.New("no call lease is held")
 	}
+	if c.policy.verifyBeforeHangup {
+		if err := c.book.VerifyCall(peer, c.generation, token, lease.Record); err != nil {
+			return nil, err
+		}
+		calls, err := c.readCLCC(ctx)
+		if err != nil {
+			return nil, err
+		}
+		switch len(calls) {
+		case 0:
+			if err := c.book.MarkRemoteEnd(peer, c.generation, token); err != nil {
+				return nil, err
+			}
+		case 1:
+			if err := c.book.VerifyCall(peer, c.generation, token, calls[0]); err != nil {
+				return nil, c.clccFailure("call identity changed before hangup")
+			}
+		default:
+			return nil, c.clccFailure("multiple calls before hangup")
+		}
+	}
 	command, err := c.book.HangupPlan(peer, c.generation, token)
 	if err != nil {
 		return nil, err
@@ -375,7 +404,9 @@ func (c *Controller) readCLCC(ctx context.Context) ([]CallRecord, error) {
 	if response.Final != "OK" {
 		return nil, c.clccFailure("CLCC query did not finish with OK")
 	}
-	c.drainURCs(ctx)
+	if err := c.waitURCs(ctx, response.URCSequence); err != nil {
+		return nil, err
+	}
 	if len(response.Lines) > 16 {
 		return nil, c.clccFailure("too many CLCC records")
 	}
@@ -422,15 +453,21 @@ func (c *Controller) execute(ctx context.Context, request atcore.Request) (atcor
 	return c.engine.Execute(commandCtx, request)
 }
 
-func (c *Controller) drainURCs(ctx context.Context) {
+func (c *Controller) waitURCs(ctx context.Context, through uint64) error {
 	for {
-		drainCtx, cancel := context.WithTimeout(ctx, time.Millisecond)
-		line, err := c.engine.NextURC(drainCtx)
-		cancel()
-		if err != nil {
-			return
+		c.mu.Lock()
+		seen := c.urcSeen
+		c.mu.Unlock()
+		if seen >= through {
+			return nil
 		}
-		c.handleURC(line)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.done:
+			return atcore.ErrUnavailable
+		case <-c.urcWake:
+		}
 	}
 }
 
@@ -445,6 +482,16 @@ func (c *Controller) readURCs() {
 			return
 		}
 		c.handleURC(line)
+		if c.onURC != nil {
+			c.onURC(line)
+		}
+		c.mu.Lock()
+		c.urcSeen++
+		c.mu.Unlock()
+		select {
+		case c.urcWake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -457,7 +504,7 @@ func (c *Controller) handleURC(line string) {
 			return
 		}
 		c.mu.Lock()
-		if c.lease == nil && !c.failed && !c.closed {
+		if c.lease == nil && !c.failed && !c.closed && c.incoming.State != "ringing" {
 			c.incoming = incomingSnapshot{EventID: hex.EncodeToString(event[:]), State: "ringing"}
 		}
 		c.mu.Unlock()

@@ -44,12 +44,13 @@ type SendOptions struct {
 }
 
 type SendResult struct {
-	Number             string   `json:"number"`
-	Encoding           Encoding `json:"encoding"`
-	Parts              int      `json:"parts"`
-	AcceptedParts      int      `json:"accepted_parts"`
-	MessageReferences  []int    `json:"message_references,omitempty"`
-	ModeRestoreWarning string   `json:"mode_restore_warning,omitempty"`
+	Number               string   `json:"number"`
+	Encoding             Encoding `json:"encoding"`
+	Parts                int      `json:"parts"`
+	AcceptedParts        int      `json:"accepted_parts"`
+	MessageReferences    []int    `json:"message_references,omitempty"`
+	UnconfirmedReference *int     `json:"unconfirmed_reference,omitempty"`
+	ModeRestoreWarning   string   `json:"mode_restore_warning,omitempty"`
 }
 
 type StoredMessage struct {
@@ -118,7 +119,12 @@ func (m *ATModem) Send(ctx context.Context, options SendOptions) (SendResult, er
 				ExpectPrompt: true, PromptData: []byte(pdu), SendCtrlZ: true,
 			})
 			if sendErr != nil {
-				return fmt.Errorf("send SMS part %d/%d (do not retry without checking inbox): %w", i+1, len(pdus), sendErr)
+				if response.PromptSent {
+					if ref, ok := parseMessageReference(response.Lines, "+CMGS:"); ok {
+						result.UnconfirmedReference = &ref
+					}
+				}
+				return fmt.Errorf("send SMS part %d/%d (do not replay an uncertain submission): %w", i+1, len(pdus), sendErr)
 			}
 			if !response.PromptSent {
 				return fmt.Errorf("send SMS part %d/%d ended before the modem prompt; no PDU was submitted", i+1, len(pdus))
@@ -126,10 +132,12 @@ func (m *ATModem) Send(ctx context.Context, options SendOptions) (SendResult, er
 			if !strings.EqualFold(response.Final, "OK") {
 				return fmt.Errorf("send SMS part %d/%d failed with %q", i+1, len(pdus), response.Final)
 			}
-			result.AcceptedParts++
-			if reference, ok := parseMessageReference(response.Lines, "+CMGS:"); ok {
-				result.MessageReferences = append(result.MessageReferences, reference)
+			reference, ok := parseMessageReference(response.Lines, "+CMGS:")
+			if !ok || reference < 0 || reference > 255 {
+				return errors.Join(atcore.ErrUncertain, errors.New("SMS final lacked a valid message reference"))
 			}
+			result.AcceptedParts++
+			result.MessageReferences = append(result.MessageReferences, reference)
 		}
 		return nil
 	})
@@ -174,6 +182,27 @@ func (m *ATModem) ListStored(ctx context.Context) (ListResult, error) {
 	return result, nil
 }
 
+// ReadStored fetches one message from the already selected store. It never
+// deletes the record. A caller must hold the broker's SMS transaction gate.
+func (m *ATModem) ReadStored(ctx context.Context, index int) (ReceivedPDU, error) {
+	if index < 0 || index > 65535 {
+		return ReceivedPDU{}, errors.New("invalid SMS index")
+	}
+	var pdu ReceivedPDU
+	opErr, restoreErr := m.withPDUMode(ctx, func() error {
+		r, err := m.at.Exchange(ctx, fmt.Sprintf("AT+CMGR=%d", index))
+		if err != nil {
+			return err
+		}
+		if r.Final != "OK" || len(r.Lines) != 2 || !strings.HasPrefix(r.Lines[0], "+CMGR:") {
+			return errors.New("invalid CMGR response")
+		}
+		pdu, err = ParsePDU(r.Lines[1])
+		return err
+	})
+	return pdu, errors.Join(opErr, restoreErr)
+}
+
 func (m *ATModem) withPDUMode(ctx context.Context, operation func() error) (operationErr, restoreErr error) {
 	response, err := m.at.Exchange(ctx, "AT+CMGF?")
 	if err != nil {
@@ -184,7 +213,7 @@ func (m *ATModem) withPDUMode(ctx context.Context, operation func() error) (oper
 	}
 	mode, ok := parseCMGF(response.Lines)
 	if !ok {
-		return nil, errors.New("modem returned no valid +CMGF mode; refusing to change SMS configuration")
+		return errors.New("modem returned no valid +CMGF mode; refusing to change SMS configuration"), nil
 	}
 	if mode == 0 {
 		return operation(), nil

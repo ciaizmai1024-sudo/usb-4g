@@ -286,6 +286,43 @@ func TestEngineOrphanFinalAndOversizeLineFailClosed(t *testing.T) {
 	})
 }
 
+func TestEngineURCOverflowStopsReaderWithoutSubscriber(t *testing.T) {
+	stream := newFakeStream()
+	engine, err := New(stream, Config{MaxURCs: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	stream.inject("\r\nRING\r\n+CLIP: \"10001\",129\r\n")
+	select {
+	case <-engine.Done():
+	case <-time.After(time.Second):
+		t.Fatal("blocked URC consumer stalled reader")
+	}
+	if engine.Available() || !errors.Is(engine.Failure(), ErrUncertain) {
+		t.Fatal("overflow did not invalidate engine")
+	}
+}
+
+func TestEngineCoalescedOrphanCannotFinishNextCommand(t *testing.T) {
+	stream := newFakeStream()
+	engine, err := New(stream, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { _, _ = engine.Exchange(ctx, "AT"); close(done) }()
+	waitWrite(t, stream, "AT\r")
+	stream.inject("\r\nOK\r\nOK\r\n")
+	<-done
+	if _, err := engine.Exchange(ctx, "AT+CSQ"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("late final was not isolated: %v", err)
+	}
+}
+
 func TestEngineRoutesML307ADataStatusAsCommandResponse(t *testing.T) {
 	stream := newFakeStream()
 	engine, err := New(stream, Config{})

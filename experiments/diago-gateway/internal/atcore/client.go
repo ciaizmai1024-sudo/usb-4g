@@ -51,10 +51,11 @@ type Request struct {
 }
 
 type Response struct {
-	Command    string
-	Lines      []string
-	Final      string
-	PromptSent bool
+	Command     string
+	Lines       []string
+	Final       string
+	PromptSent  bool
+	URCSequence uint64 // successfully queued URC lines before this final
 }
 
 type transaction struct {
@@ -65,6 +66,7 @@ type transaction struct {
 	final              string
 	lines              []string
 	lineBytes          int
+	urcSequence        uint64
 	err                error
 	allowPostConnectOK bool
 	urcFinals          map[string]struct{}
@@ -80,12 +82,14 @@ type Engine struct {
 	commands  chan struct{}
 	urcs      chan string
 
+	feedMu         sync.Mutex // lets a complete read batch drain before next transaction
 	mu             sync.Mutex
 	active         *transaction
 	failed         error
 	closed         bool
 	line           []byte
 	pendingURCData bool
+	urcSequence    uint64
 	tailOKUntil    time.Time
 	tailOK         chan struct{}
 }
@@ -160,18 +164,27 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 	}
 	tx := &transaction{command: request.Command, expectPrompt: request.ExpectPrompt,
 		allowPostConnectOK: request.AllowPostConnectOK, urcFinals: urcFinals, wake: make(chan struct{}, 1)}
+	e.feedMu.Lock()
 	e.mu.Lock()
 	if e.closed || e.failed != nil {
 		err := e.unavailableLocked()
 		e.mu.Unlock()
+		e.feedMu.Unlock()
+		return Response{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		e.mu.Unlock()
+		e.feedMu.Unlock()
 		return Response{}, err
 	}
 	if e.active != nil {
 		e.mu.Unlock()
+		e.feedMu.Unlock()
 		return Response{}, e.lockUncertain(errors.New("concurrent active AT transaction"))
 	}
 	e.active = tx
 	e.mu.Unlock()
+	e.feedMu.Unlock()
 
 	wire := []byte(request.Command + "\r")
 	written, err := e.writeAll(ctx, wire)
@@ -188,6 +201,15 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 		if !prompt {
 			return response, nil
 		}
+		e.feedMu.Lock()
+		e.mu.Lock()
+		premature := tx.done || e.failed != nil || e.closed
+		tx.expectPrompt = false
+		e.mu.Unlock()
+		e.feedMu.Unlock()
+		if premature {
+			return Response{}, e.abort(tx, errors.New("prompt transaction ended before payload"))
+		}
 		payload := append([]byte(nil), request.PromptData...)
 		if request.SendCtrlZ {
 			payload = append(payload, 0x1a)
@@ -198,13 +220,15 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 			}
 		}
 		promptSent = true
-		e.mu.Lock()
-		tx.expectPrompt = false
-		e.mu.Unlock()
 	}
 	response, err := e.waitFinal(ctx, tx)
 	if err != nil {
-		return Response{}, e.abort(tx, err)
+		failure := e.abort(tx, err)
+		e.mu.Lock()
+		partial := e.responseLocked(tx)
+		e.mu.Unlock()
+		partial.PromptSent = promptSent
+		return partial, failure // retain evidence, never treat it as a confirmed final
 	}
 	response.PromptSent = promptSent
 	if response.Final == "CONNECT" && request.AllowPostConnectOK {
@@ -224,6 +248,10 @@ func (e *Engine) waitPromptOrFinal(ctx context.Context, tx *transaction) (bool, 
 			return false, Response{}, err
 		}
 		if tx.promptSeen {
+			if tx.done {
+				e.mu.Unlock()
+				return false, Response{}, errors.New("final arrived before prompt payload")
+			}
 			tx.promptSeen = false
 			e.mu.Unlock()
 			return true, Response{}, nil
@@ -269,7 +297,7 @@ func (e *Engine) waitFinal(ctx context.Context, tx *transaction) (Response, erro
 }
 
 func (e *Engine) responseLocked(tx *transaction) Response {
-	return Response{Command: tx.command, Lines: append([]string(nil), tx.lines...), Final: tx.final}
+	return Response{Command: tx.command, Lines: append([]string(nil), tx.lines...), Final: tx.final, URCSequence: tx.urcSequence}
 }
 
 func (e *Engine) writeAll(ctx context.Context, data []byte) (int, error) {
@@ -317,6 +345,8 @@ func (e *Engine) readLoop() {
 }
 
 func (e *Engine) feed(data []byte) {
+	e.feedMu.Lock()
+	defer e.feedMu.Unlock()
 	for _, b := range data {
 		e.mu.Lock()
 		if e.closed || e.failed != nil {
@@ -363,6 +393,14 @@ func (e *Engine) dispatch(line string) {
 		return
 	}
 	tx := e.active
+	if e.pendingURCData && isHexBlob(line) {
+		e.pendingURCData = false
+		if err := e.publishURCLocked(line); err != nil {
+			e.failLocked(err)
+		}
+		e.mu.Unlock()
+		return
+	}
 	if tx == nil {
 		if strings.EqualFold(line, "OK") && time.Now().Before(e.tailOKUntil) {
 			e.tailOKUntil = time.Time{}
@@ -371,13 +409,11 @@ func (e *Engine) dispatch(line string) {
 			return
 		}
 		if isOrphanFinal(line) {
-			e.failLocked(fmt.Errorf("orphan AT final %q", line))
+			e.failLocked(errors.New("orphan AT final"))
 			e.mu.Unlock()
 			return
 		}
-		if err := e.publishURCLocked(line); err != nil {
-			e.failLocked(err)
-		}
+		e.dispatchURCLocked(line)
 		e.mu.Unlock()
 		return
 	}
@@ -396,19 +432,15 @@ func (e *Engine) dispatch(line string) {
 		e.mu.Unlock()
 		return
 	}
-	if e.pendingURCData && isHexBlob(line) {
-		e.pendingURCData = false
+	if _, isCallURC := tx.urcFinals[strings.ToUpper(line)]; isCallURC || (isCallProgress(line) && !isVoiceAction(tx.command)) {
 		if err := e.publishURCLocked(line); err != nil {
 			e.failLocked(err)
 		}
 		e.mu.Unlock()
 		return
 	}
-	e.pendingURCData = false
-	if _, isCallURC := tx.urcFinals[strings.ToUpper(line)]; isCallURC {
-		if err := e.publishURCLocked(line); err != nil {
-			e.failLocked(err)
-		}
+	if e.pendingURCData && !isURC(line) {
+		e.failLocked(errors.New("missing unsolicited PDU continuation"))
 		e.mu.Unlock()
 		return
 	}
@@ -419,6 +451,7 @@ func (e *Engine) dispatch(line string) {
 	}
 	if isFinal(line) {
 		tx.final = line
+		tx.urcSequence = e.urcSequence
 		tx.done = true
 		if strings.EqualFold(line, "CONNECT") && tx.allowPostConnectOK {
 			e.tailOKUntil = time.Now().Add(300 * time.Millisecond)
@@ -429,12 +462,7 @@ func (e *Engine) dispatch(line string) {
 		return
 	}
 	if isURC(line) {
-		if err := e.publishURCLocked(line); err != nil {
-			e.failLocked(err)
-			e.mu.Unlock()
-			return
-		}
-		e.pendingURCData = expectsURCData(line)
+		e.dispatchURCLocked(line)
 		e.mu.Unlock()
 		return
 	}
@@ -452,9 +480,23 @@ func (e *Engine) addResponseLocked(tx *transaction, line string) {
 	signal(tx.wake)
 }
 
+func (e *Engine) dispatchURCLocked(line string) {
+	if expectsURCData(line) {
+		if e.pendingURCData {
+			e.failLocked(errors.New("overlapping unsolicited PDU headers"))
+			return
+		}
+		e.pendingURCData = true
+	}
+	if err := e.publishURCLocked(line); err != nil {
+		e.failLocked(err)
+	}
+}
+
 func (e *Engine) publishURCLocked(line string) error {
 	select {
 	case e.urcs <- line:
+		e.urcSequence++
 		return nil
 	default:
 		return errors.New("AT unsolicited queue overflow")
@@ -464,6 +506,7 @@ func (e *Engine) publishURCLocked(line string) error {
 func (e *Engine) failLocked(cause error) {
 	if e.failed == nil {
 		e.failed = errors.Join(ErrUncertain, cause)
+		e.cancel()
 	}
 	if e.active != nil {
 		e.active.err = e.failed
@@ -486,6 +529,7 @@ func (e *Engine) abort(tx *transaction, cause error) error {
 	}
 	if e.failed == nil {
 		e.failed = err
+		e.cancel()
 	}
 	tx.err = e.failed
 	signal(tx.wake)
@@ -512,6 +556,15 @@ func (e *Engine) unavailable() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.unavailableLocked()
+}
+
+// Done closes when the single reader has stopped. Failure invalidates the engine.
+func (e *Engine) Done() <-chan struct{} { return e.done }
+
+func (e *Engine) Failure() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.failed
 }
 
 // Available reports whether this engine remains open and synchronized. It
@@ -589,7 +642,7 @@ func signal(ch chan struct{}) {
 }
 
 var urcPrefixes = []string{
-	"+CMTI", "+CMT", "+CDS", "+CBM", "+CBS", "+CGEV", "+CPIN", "+CREG",
+	"+CMTI", "+CMT", "+CDS", "+CDSI", "+CBM", "+CBS", "+CLIP", "+CLCC", "+CGEV", "+CPIN", "+CREG",
 	"+CGREG", "+CEREG", "+C5GREG", "+CEND", "+NMI", "+WIND", "+QIND", "+IND",
 	"RING", "+CRING", "NO CARRIER", "BUSY", "NO ANSWER", "VOICE",
 	"+SYSINFO", "^SYSINFO", "+MDPI", "+MDEVT", "+MSMSGRPT", "+MMIW",
@@ -598,7 +651,7 @@ var urcPrefixes = []string{
 func isURC(line string) bool {
 	upper := strings.ToUpper(line)
 	for _, prefix := range urcPrefixes {
-		if strings.HasPrefix(upper, prefix) {
+		if upper == prefix || strings.HasPrefix(upper, prefix+":") || strings.HasPrefix(upper, prefix+" ") {
 			return true
 		}
 	}
@@ -632,6 +685,19 @@ func isFinal(line string) bool {
 	return false
 }
 
+func isCallProgress(line string) bool {
+	switch strings.ToUpper(line) {
+	case "CONNECT", "NO CARRIER", "BUSY", "NO ANSWER", "NO DIALTONE":
+		return true
+	}
+	return false
+}
+
+func isVoiceAction(command string) bool {
+	command = strings.ToUpper(command)
+	return strings.HasPrefix(command, "ATD") || command == "ATA" || command == "ATH" || command == "AT+CHUP"
+}
+
 func isOrphanFinal(line string) bool {
 	upper := strings.ToUpper(line)
 	if upper == "NO CARRIER" || upper == "BUSY" || upper == "NO ANSWER" || upper == "NO DIALTONE" || upper == "CONNECT" {
@@ -656,13 +722,13 @@ func isCommandResponse(line, command string) bool {
 	if end == 0 {
 		return false
 	}
-	return strings.HasPrefix(strings.ToUpper(line), "+"+name[:end])
+	return strings.HasPrefix(strings.ToUpper(line), "+"+name[:end]+":")
 }
 
 func expectsURCData(line string) bool {
 	upper := strings.ToUpper(line)
 	for _, prefix := range []string{"+CMT", "+CDS", "+CBM", "+CBS"} {
-		if strings.HasPrefix(upper, prefix) {
+		if strings.HasPrefix(upper, prefix+":") {
 			payload := ""
 			if i := strings.IndexByte(upper, ':'); i >= 0 {
 				payload = strings.TrimSpace(upper[i+1:])

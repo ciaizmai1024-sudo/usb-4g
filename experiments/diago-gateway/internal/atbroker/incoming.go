@@ -40,7 +40,11 @@ func (c *Controller) answerIncoming(ctx context.Context, peer PeerIdentity, even
 	if err != nil {
 		return nil, err
 	}
-	answer, err := c.execute(ctx, atcore.Request{Command: "AT+ATA"})
+	command := "AT+ATA" // legacy IPC fixture
+	if c.policy.verifyBeforeHangup {
+		command = "ATA"
+	}
+	answer, err := c.execute(ctx, atcore.Request{Command: command})
 	if err != nil || answer.Final != "OK" {
 		c.latchFailure()
 		return nil, errors.New("incoming answer outcome is uncertain")

@@ -483,7 +483,13 @@ func (d *Duplex) Read(ctx context.Context, b []byte) (int, error) {
 	d.tail = d.tail[n:]
 	return n, nil
 }
-func (d *Duplex) Close() error {
+func (d *Duplex) Close() error { return d.finish(true) }
+
+// Abort stops media and releases the host transport without sending restore
+// commands. It is not evidence that the modem's runtime state was restored.
+func (d *Duplex) Abort() error { return d.finish(false) }
+
+func (d *Duplex) finish(restore bool) error {
 	d.closed.Do(func() {
 		d.queueMu.Lock()
 		d.ending = true
@@ -492,6 +498,12 @@ func (d *Duplex) Close() error {
 		if d.stopWriter != nil {
 			d.stopWriter()
 			<-d.writerDone
+		}
+		if !restore {
+			d.pumpCancel()
+			<-d.pumpDone
+			d.closeError = d.transport.Close()
+			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

@@ -83,6 +83,17 @@ func (m *pacingModem) Close() error {
 	})
 	return err
 }
+func (m *pacingModem) Restore(ctx context.Context, valid func() bool) error {
+	if !valid() {
+		return gateway.ErrMediaAuthority
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return m.Close()
+}
+func (m *pacingModem) Abort() error { return m.Close() }
+
 func (m *pacingModem) Stats() (framesCaptured, framesInjected uint64) {
 	return m.ticks.Load(), m.injected.Load()
 }

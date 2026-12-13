@@ -147,6 +147,24 @@ func (f *simulatedDiagnostic) value(a uint32) uint32 {
 	defer f.mu.Unlock()
 	return f.memory[a]
 }
+func TestAbortDoesNotRestoreRuntimeState(t *testing.T) {
+	fixture := newSimulatedDiagnostic()
+	d := newDuplex(fixture)
+	d.touched = true
+	d.originalRate = 8000
+	if err := d.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	if !fixture.closed || fixture.writeCount != 0 {
+		t.Fatal("abort must close without restore writes")
+	}
+}
+
 func TestUplinkDoubleBufferAndRestore(t *testing.T) {
 	f := newSimulatedDiagnostic()
 	d := newDuplex(f)

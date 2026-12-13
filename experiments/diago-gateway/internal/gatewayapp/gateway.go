@@ -369,6 +369,7 @@ type gatewayRuntime struct {
 	broker         *gateway.BrokerClient
 	hub            *atbroker.Hub
 	cell           gateway.BrokerCellController
+	mockMedia      gateway.MediaGuard
 	coord          *gateway.OutboundCoordinator
 	diagoServer    *diago.Diago
 	started        time.Time
@@ -1229,7 +1230,14 @@ func (r *gatewayRuntime) echo(d *diago.DialogServerSession) error {
 // openModemAudio runs only after the cellular controller confirmed active, so
 // AudioPermit.ActiveCallConfirmed is backed by an independent CLCC check.
 func (r *gatewayRuntime) openModemAudio(ctx context.Context) (gateway.ModemAudio, error) {
-	if r.cfg.Mode == modeMockModem || r.cfg.Mode == config.ModeMock {
+	if r.cfg.Mode == config.ModeMock {
+		valid, err := r.hub.BindMockMedia(r.brokerGeneration)
+		if err != nil {
+			return nil, err
+		}
+		return r.mockMedia.Open(ctx, valid, func(run context.Context) (gateway.ManagedMedia, error) { return newPacingModem(run), nil })
+	}
+	if r.cfg.Mode == modeMockModem {
 		return newPacingModem(ctx), nil
 	}
 	if r.cfg.Unified() {

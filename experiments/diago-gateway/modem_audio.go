@@ -68,9 +68,12 @@ func OpenVerifiedAudio(ctx context.Context, atDevice string, query func(string) 
 		return nil, err
 	}
 	after, err := voice.Resolve(atDevice)
-	if err != nil || before != after || ctx.Err() != nil {
-		// Do not forget cleanup errors if disconnect follows setup.
-		return nil, errors.Join(errors.New("USB generation changed or open cancelled"), ctx.Err(), stream.Close())
+	if err != nil || before != after {
+		// Lost identity is not permission to issue any restore writes.
+		return nil, errors.Join(ErrMediaAuthority, ErrMediaRecovery, err, stream.Abort())
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, stream.Close())
 	}
 	d := newDiagAudio(stream)
 	go func() {

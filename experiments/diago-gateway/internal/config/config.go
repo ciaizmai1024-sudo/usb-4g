@@ -49,14 +49,19 @@ type Config struct {
 }
 
 type SIPConfig struct {
-	BindHost     string             `json:"bind_host"`
-	Port         int                `json:"port"`
-	Realm        string             `json:"realm"`
-	User         string             `json:"user"`
-	IncomingUser string             `json:"incoming_user,omitempty"`
-	PasswordFile string             `json:"password_file"`
-	Accounts     []SIPAccountConfig `json:"accounts,omitempty"`
-	LANCIDRs     []string           `json:"lan_cidrs"`
+	BindHost           string             `json:"bind_host"`
+	Port               int                `json:"port"`
+	Realm              string             `json:"realm"`
+	User               string             `json:"user"`
+	IncomingUser       string             `json:"incoming_user,omitempty"`
+	PasswordFile       string             `json:"password_file"`
+	Accounts           []SIPAccountConfig `json:"accounts,omitempty"`
+	LANCIDRs           []string           `json:"lan_cidrs"`
+	RegistrationOnly   bool               `json:"registration_only,omitempty"`
+	TailscaleOnly      bool               `json:"tailscale_only,omitempty"`
+	RegisterMaxExpires int                `json:"register_max_expires,omitempty"`
+	RTPPortMin         int                `json:"rtp_port_min,omitempty"`
+	RTPPortMax         int                `json:"rtp_port_max,omitempty"`
 }
 
 type SIPAccountConfig struct {
@@ -117,17 +122,21 @@ func (c *Config) Validate() error {
 	if ip == nil {
 		return errors.New("sip.bind_host must be a literal address")
 	}
-	if !privateIP(ip) {
-		return errors.New("sip.bind_host must be loopback or a private LAN address; this gateway is never public")
+	if err := c.SIP.validateNetwork(ip); err != nil {
+		return err
 	}
-	if len(c.SIP.LANCIDRs) == 0 {
-		return errors.New("sip.lan_cidrs must list the trusted LAN networks")
+	if c.SIP.RegisterMaxExpires == 0 {
+		c.SIP.RegisterMaxExpires = 120
 	}
-	for _, cidr := range c.SIP.LANCIDRs {
-		_, network, err := net.ParseCIDR(cidr)
-		if err != nil || !privateIP(network.IP) {
-			return fmt.Errorf("sip.lan_cidrs entry %q is not a private network", cidr)
-		}
+	if c.SIP.RegisterMaxExpires < 60 || c.SIP.RegisterMaxExpires > 3600 {
+		return errors.New("sip.register_max_expires must be between 60 and 3600 seconds")
+	}
+	minPort, maxPort := c.SIP.RTPPortMin, c.SIP.RTPPortMax
+	if (minPort != 0 || maxPort != 0) && (minPort < 1024 || maxPort > 65535 || minPort >= maxPort || minPort%2 != 0 || maxPort%2 != 1 || maxPort-minPort > 1023) {
+		return errors.New("SIP RTP range must contain up to 512 even/odd RTP/RTCP pairs in 1024–65535")
+	}
+	if minPort != 0 && c.SIP.Port >= minPort && c.SIP.Port <= maxPort {
+		return errors.New("SIP port overlaps RTP range")
 	}
 	if c.SIP.Realm == "" || strings.ContainsAny(c.SIP.Realm, " \t\"\\\r\n") {
 		return errors.New("a quote-free sip.realm is required")

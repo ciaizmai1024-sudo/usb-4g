@@ -169,7 +169,10 @@ func runContext(parent context.Context, o options) error {
 	ctx, stop := context.WithCancel(parent)
 	defer stop()
 
-	registrations, err := registrar.New(registerMaxExpires*time.Second, 8)
+	if err := cfg.SIP.VerifySIPInterface(); err != nil {
+		return err
+	}
+	registrations, err := registrar.New(time.Duration(cfg.SIP.RegisterMaxExpires)*time.Second, 8)
 	if err != nil {
 		return fmt.Errorf("registrar: %w", err)
 	}
@@ -293,6 +296,9 @@ func runContext(parent context.Context, o options) error {
 		return nil
 	}
 
+	if err := configureRTPPorts(cfg.SIP.RTPPortMin, cfg.SIP.RTPPortMax); err != nil {
+		return err
+	}
 	ua, err := sipgo.NewUA(sipgo.WithUserAgent("usb4g-lan-gateway/0.1"))
 	if err != nil {
 		return err
@@ -416,7 +422,11 @@ func (r *gatewayRuntime) registerResponse(req *sip.Request) (*sip.Response, int)
 		return sip.NewResponseFromRequest(req, 400, "Bad Address Of Record", nil), 0
 	}
 
-	expires := registerMaxExpires
+	limit := registerMaxExpires
+	if r.cfg != nil && r.cfg.SIP.RegisterMaxExpires > 0 {
+		limit = r.cfg.SIP.RegisterMaxExpires
+	}
+	expires := limit
 	expiresHeaders := req.GetHeaders("Expires")
 	if len(expiresHeaders) > 1 {
 		return sip.NewResponseFromRequest(req, 400, "Bad Expires", nil), 0
@@ -427,8 +437,8 @@ func (r *gatewayRuntime) registerResponse(req *sip.Request) (*sip.Response, int)
 			return sip.NewResponseFromRequest(req, 400, "Bad Expires", nil), 0
 		}
 	}
-	if expires > registerMaxExpires {
-		expires = registerMaxExpires
+	if expires > limit {
+		expires = limit
 	}
 
 	contactHeaders := req.GetHeaders("Contact")
@@ -672,6 +682,9 @@ func (r *gatewayRuntime) retryBudget() time.Duration {
 }
 
 func (r *gatewayRuntime) dialAllowed() bool {
+	if r.cfg.SIP.RegistrationOnly {
+		return false
+	}
 	if r.cfg.Mode == modeRealModem {
 		// An open destination policy has no single number to confirm, so the
 		// explicit -allow-real-dial opt-in plus the broker's own dial gate applies.
@@ -681,6 +694,9 @@ func (r *gatewayRuntime) dialAllowed() bool {
 }
 
 func (r *gatewayRuntime) incomingActionsAllowed() bool {
+	if r.cfg.SIP.RegistrationOnly {
+		return false
+	}
 	if r.cfg.Unified() {
 		return r.cfg.Mode == config.ModeMock
 	}

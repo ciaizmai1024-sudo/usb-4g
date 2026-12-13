@@ -203,7 +203,11 @@ func (s *guardedMedia) operation(ctx context.Context, f func(context.Context) er
 		s.fail()
 		return errors.Join(ErrMediaAuthority, err)
 	}
-	if err != nil && s.run.Err() == nil && ctx.Err() == nil {
+	// Transport-reported uncertainty wins over a concurrent cancellation;
+	// treating it as a clean stop could cause further restore writes.
+	var outcome interface{ UncertainMediaOutcome() bool }
+	uncertain := errors.As(err, &outcome) && outcome.UncertainMediaOutcome()
+	if uncertain || (err != nil && s.run.Err() == nil && ctx.Err() == nil) {
 		s.fail()
 	}
 	return errors.Join(err, s.run.Err(), ctx.Err())

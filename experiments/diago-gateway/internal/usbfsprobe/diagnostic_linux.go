@@ -36,13 +36,17 @@ func (h *USBFSTransport) releaseDiagnostic(child *USBFSTransport) error {
 		return err
 	}
 	h.diagnostic = nil
+	if child.uncertain.Load() {
+		h.diagnosticUncertain = true
+		return ErrUnknownOutcome
+	}
 	return nil
 }
 
 type selectionVerifier func(Device, *os.File, int) (byte, byte, int, error)
 
-// openDiagnostic is intentionally not exposed or wired to the gateway. A future
-// hardware phase must authorize the claim and separately enable protocol I/O.
+// openDiagnostic is claim-only. The child cannot issue bulk transfers even if
+// a future internal caller accidentally retains its handle.
 // It reuses the existing AT owner's open file description. A separate open and
 // flock would contend with this process's own device-wide exclusive lock.
 func (h *USBFSTransport) openDiagnostic() (*USBFSTransport, error) {
@@ -50,6 +54,13 @@ func (h *USBFSTransport) openDiagnostic() (*USBFSTransport, error) {
 }
 
 func (h *USBFSTransport) claimDiagnostic(verify selectionVerifier) (*USBFSTransport, error) {
+	return h.claimDiagnosticScoped(verify, nil)
+}
+
+// claimDiagnosticScoped is an offline extension point. No production code
+// supplies authority. A caller must bind a nonblocking predicate to the exact
+// call lease and enumeration, and must arm a durable recovery lock first.
+func (h *USBFSTransport) claimDiagnosticScoped(verify selectionVerifier, valid func() bool) (*USBFSTransport, error) {
 	h.childMu.Lock()
 	defer h.childMu.Unlock()
 	if h.iface != 2 || h.device.enumeration == nil || h.device.Vendor != vendor || h.device.Product != product || verify == nil {
@@ -58,10 +69,14 @@ func (h *USBFSTransport) claimDiagnostic(verify selectionVerifier) (*USBFSTransp
 	if err := h.stoppedErr(); err != nil {
 		return nil, err
 	}
-	// One claim per enumeration in this offline scaffold. In particular, do not
-	// re-claim if a previous release failed and ownership remains ambiguous.
+	if h.diagnosticUncertain {
+		return nil, errors.Join(ErrClaim, ErrUnknownOutcome)
+	}
 	if h.diagnostic != nil {
-		return nil, errors.Join(ErrClaim, errors.New("diagnostic claim already used for this enumeration"))
+		return nil, errors.Join(ErrClaim, errors.New("diagnostic claim still held or release failed"))
+	}
+	if valid != nil && !valid() {
+		return nil, errors.Join(ErrClaim, ErrDiagnosticAuthority)
 	}
 	fd, err := unix.FcntlInt(h.fd, unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
@@ -78,9 +93,25 @@ func (h *USBFSTransport) claimDiagnostic(verify selectionVerifier) (*USBFSTransp
 	if err = h.stoppedErr(); err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
+	if valid != nil && !valid() {
+		return nil, errors.Join(ErrClaim, ErrDiagnosticAuthority, f.Close())
+	}
 	child, err := claimAT(f, h.ioctl, diagnosticInterface, in, out, packet)
 	if err != nil {
 		return nil, err
+	}
+	child.ioAuthority = func() error {
+		if err := h.stoppedErr(); err != nil {
+			return err
+		}
+		if valid == nil {
+			return ErrDiagnosticAuthority
+		}
+		if !valid() {
+			child.stop(ErrDiagnosticAuthority)
+			return ErrDiagnosticAuthority
+		}
+		return nil
 	}
 	h.diagnostic = child
 	if err = h.stoppedErr(); err != nil {

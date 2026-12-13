@@ -88,7 +88,7 @@ func TestDiagnosticSharesEnumerationAndDecodesFragmentedMedia(t *testing.T) {
 		}
 		return 0, unix.EINVAL
 	})
-	d, err := h.claimDiagnostic(fakeDiagSelection)
+	d, err := h.claimDiagnosticScoped(fakeDiagSelection, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,6 +161,12 @@ func TestClaimOnlyThreeCyclesWithoutDiagnosticIO(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if n, err := c.ReadContext(context.Background(), make([]byte, 1)); n != 0 || !errors.Is(err, ErrDiagnosticAuthority) {
+			t.Fatal("claim-only read accepted", n, err)
+		}
+		if n, err := c.WriteContext(context.Background(), []byte{1}); n != 0 || !errors.Is(err, ErrDiagnosticAuthority) {
+			t.Fatal("claim-only write accepted", n, err)
+		}
 		if err = h.releaseDiagnostic(c); err != nil {
 			t.Fatal(err)
 		}
@@ -188,7 +194,7 @@ func TestDiagnosticTimeoutDisconnectAndReplacement(t *testing.T) {
 	if _, err := old.claimDiagnostic(func(Device, *os.File, int) (byte, byte, int, error) { return 0x82, 0x0b, 64, nil }); !errors.Is(err, ErrProtocol) {
 		t.Fatal("bad max packet accepted", err)
 	}
-	child, err := old.claimDiagnostic(fakeDiagSelection)
+	child, err := old.claimDiagnosticScoped(fakeDiagSelection, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}

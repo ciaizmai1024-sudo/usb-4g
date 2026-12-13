@@ -9,17 +9,24 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
 
 var (
-	ErrTimeout        = errors.New("USB transfer timed out")
-	ErrClaim          = errors.New("USB interface claim failed")
-	ErrEndpointStall  = errors.New("USB endpoint stalled")
-	ErrTransfer       = errors.New("USB bulk transfer failed")
-	ErrUnknownOutcome = errors.New("USB write outcome unknown; do not replay")
+	ErrTimeout             = errors.New("USB transfer timed out")
+	ErrClaim               = errors.New("USB interface claim failed")
+	ErrEndpointStall       = errors.New("USB endpoint stalled")
+	ErrTransfer            = errors.New("USB bulk transfer failed")
+	ErrUnknownOutcome      = uncertainWriteError{}
+	ErrDiagnosticAuthority = errors.New("diagnostic USB I/O lacks active authority")
 )
+
+type uncertainWriteError struct{}
+
+func (uncertainWriteError) Error() string               { return "USB write outcome unknown; do not replay" }
+func (uncertainWriteError) UncertainMediaOutcome() bool { return true }
 
 const (
 	bulkLimit = 4096
@@ -30,14 +37,17 @@ const (
 // USBFSTransport owns exactly one claimed USB interface and its fd. It is an
 // byte stream, not a command parser. It must not be copied or used as a zero value.
 type USBFSTransport struct {
-	file       *os.File
-	fd         uintptr
-	ioctl      ioctlFunc
-	iface      uint32
-	in, out    byte
-	device     Device // verified enumeration assigned by OpenAT
-	childMu    sync.Mutex
-	diagnostic *USBFSTransport // only an Interface 2 owner can have this child
+	file                *os.File
+	fd                  uintptr
+	ioctl               ioctlFunc
+	iface               uint32
+	in, out             byte
+	device              Device // verified enumeration assigned by OpenAT
+	childMu             sync.Mutex
+	diagnostic          *USBFSTransport // only an Interface 2 owner can have this child
+	diagnosticUncertain bool            // childMu; retired for this enumeration
+	ioAuthority         func() error    // immutable after publishing a diagnostic child
+	uncertain           atomic.Bool     // this child's OUT outcome was not confirmed
 
 	readGate, writeGate chan struct{}
 	packet              []byte // one max-size IN packet; guarded by readGate
@@ -160,6 +170,13 @@ func (h *USBFSTransport) ReadContext(ctx context.Context, p []byte) (int, error)
 		case <-timer.C:
 		}
 	}
+	if h.ioAuthority != nil {
+		// A previously buffered suffix is also scoped to the original lease.
+		if err := h.ioAuthority(); err != nil {
+			h.pending = nil
+			return 0, err
+		}
+	}
 	n := copy(p, h.pending)
 	h.pending = h.pending[n:]
 	return n, nil
@@ -184,6 +201,10 @@ func (h *USBFSTransport) WriteContext(ctx context.Context, p []byte) (int, error
 		if err != nil {
 			if attempted || written > 0 {
 				err = errors.Join(ErrUnknownOutcome, err)
+				if h.iface == diagnosticInterface {
+					h.uncertain.Store(true)
+					h.stop(err)
+				}
 			}
 			return written, err
 		}
@@ -214,6 +235,14 @@ func (h *USBFSTransport) bulk(ctx context.Context, endpoint byte, p []byte) (n i
 	}
 	ms := uint32((timeout + time.Millisecond - 1) / time.Millisecond)
 	x := bulkTransfer{uint32(endpoint), uint32(len(p)), ms, unsafe.Pointer(&p[0])}
+	if h.ioAuthority != nil {
+		if err := h.ioAuthority(); err != nil {
+			return 0, false, err
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, false, contextErr(err)
+		}
+	}
 	r, err := h.ioctl(h.fd, bulkRequest(), unsafe.Pointer(&x))
 	runtime.KeepAlive(p)
 	if err != nil {
@@ -225,6 +254,16 @@ func (h *USBFSTransport) bulk(ctx context.Context, endpoint byte, p []byte) (n i
 	}
 	if r > uintptr(len(p)) {
 		return 0, true, errors.Join(ErrTransfer, ErrProtocol)
+	}
+	if h.ioAuthority != nil {
+		if err := h.ioAuthority(); err != nil {
+			// Suppress stale input; retain the known transferred byte count
+			// for OUT, which still has an uncertain protocol outcome.
+			if endpoint == h.out {
+				return int(r), true, err
+			}
+			return 0, true, err
+		}
 	}
 	return int(r), true, nil
 }

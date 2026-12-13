@@ -129,10 +129,22 @@ async function refresh() {
   } catch(e){if(ticket===state.session)fail(e);}
   finally {state.busy=false;if(state.pending){state.pending=false;void refresh();}}
 }
+let smsSyncPending=false;
 function updateSMSReceive(status){
   const labels={disabled:'真实短信自动接收未启用，历史短信仅供查看',mock:'模拟短信接收（不连接真实网络）',offline:'短信线路离线，可能存在未接收的短信',needs_scan:'短信需要核对，断线期间可能有遗漏',monitoring:'短信接收监听中；送达及 SIM 容量仍取决于运营商和设备'};
-  el('sms-receive-state').textContent=labels[status?.sms_receive] || '短信接收状态未知';
+  el('sms-receive-state').textContent=smsSyncPending?'正在核对短信，请勿重复操作…':labels[status?.sms_receive] || '短信接收状态未知';
+  const button=el('sync-sms');button.hidden=status?.sms_receive!=='needs_scan';
+  button.dataset.generation=button.hidden?'':status?.broker?.generation || '';
+  button.disabled=smsSyncPending || !button.dataset.generation;
 }
+el('sync-sms').onclick=async()=>{
+  const button=el('sync-sms'), generation=button.dataset.generation, ticket=state.session;
+  if(!generation || smsSyncPending || !confirm('将读取 SIM 中的短信以核对遗漏，可能把未读短信标为已读，核对期间电话操作可能延迟；不会删除短信。确认执行一次？'))return;
+  smsSyncPending=true;button.disabled=true;el('sms-receive-state').textContent='正在核对短信，请勿重复操作…';
+  try{await api('sms/reconcile',{generation,acknowledge:'read_sm_may_mark_read'});if(ticket===state.session)notice('短信核对完成。');}
+  catch(e){if(ticket===state.session)notice('短信核对未完成，请检查线路状态；不会自动重试。');}
+  finally{smsSyncPending=false;if(ticket===state.session)void refresh();}
+};
 let recoveryPending=false;
 function updateLine(status){
   const b=status?.broker, button=el('recover-line');

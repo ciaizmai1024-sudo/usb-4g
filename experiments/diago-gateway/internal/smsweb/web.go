@@ -48,6 +48,7 @@ type Web struct {
 	modemStatus         func() any // assigned before the HTTP server starts
 	recoverLine         func(string) bool
 	historyImport       func(context.Context) (any, error)
+	syncInbound         func(context.Context, string) error
 }
 
 // SetModemStatus attaches an in-memory snapshot provider, never an AT command.
@@ -56,6 +57,9 @@ func (web *Web) SetLineRecovery(f func(string) bool) { web.recoverLine = f }
 
 // SetHistoryImport is enabled only by explicit local configuration.
 func (web *Web) SetHistoryImport(f func(context.Context) (any, error)) { web.historyImport = f }
+
+// SetInboundSync attaches one explicitly confirmed, generation-bound scan.
+func (web *Web) SetInboundSync(f func(context.Context, string) error) { web.syncInbound = f }
 
 func Verifier(password string) (string, error) {
 	// The minimum is a floor against empty/trivial secrets, not a strength
@@ -170,6 +174,35 @@ func (web *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respond(w, 200, result)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sms/reconcile":
+		if web.syncInbound == nil {
+			fail(w, 403, "sms_reconcile_disabled")
+			return
+		}
+		var in struct {
+			Generation  string `json:"generation"`
+			Acknowledge string `json:"acknowledge"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		if in.Generation == "" || in.Acknowledge != "read_sm_may_mark_read" {
+			fail(w, 400, "acknowledgement_required")
+			return
+		}
+		if !web.budget(true) {
+			fail(w, 429, "rate_limited")
+			return
+		}
+		// A browser closing cannot interrupt an admitted AT exchange. The
+		// independent bound still fences uncertain or stalled transactions.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+		defer cancel()
+		if err := web.syncInbound(ctx, in.Generation); err != nil {
+			fail(w, 503, "sms_reconcile_incomplete")
+			return
+		}
+		respond(w, 200, map[string]bool{"complete": true})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/calls/recover":
 		if web.recoverLine == nil {
 			fail(w, 403, "recovery_disabled")

@@ -226,6 +226,9 @@ func runContext(parent context.Context, o options) error {
 				if cfg.VoiceService.Enabled {
 					ui.SetLineRecovery(app.requestRecovery)
 				}
+				if cfg.SMSReceive {
+					ui.SetInboundSync(app.hub.ReconcileStoredInbound)
+				}
 				ui.SetModemStatus(func() any {
 					health := app.hub.Health()
 					smsReceive := app.hub.InboundReceiveStatus()

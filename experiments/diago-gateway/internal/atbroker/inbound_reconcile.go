@@ -15,10 +15,21 @@ type inboundReconcileResult struct {
 	ReceiveTotal int
 }
 
-// reconcileInbound is experimental and has no production entry point. A
-// caller must explicitly authorize one scan; each invocation operates only on
-// the initially observed generation. It does not delete or send SMS.
-func (h *Hub) reconcileInbound(ctx context.Context, profile string, allowScan bool) (out inboundReconcileResult, err error) {
+// ReconcileStoredInbound is an explicitly authorized single scan for the
+// displayed generation. It never runs automatically or deletes/sends SMS.
+func (h *Hub) ReconcileStoredInbound(ctx context.Context, generation string) error {
+	if generation == "" || !h.inboundSync {
+		return ErrOffline
+	}
+	_, err := h.reconcileInboundPinned(ctx, h.inboundProfile, true, generation)
+	return err
+}
+
+func (h *Hub) reconcileInbound(ctx context.Context, profile string, allowScan bool) (inboundReconcileResult, error) {
+	return h.reconcileInboundPinned(ctx, profile, allowScan, "")
+}
+
+func (h *Hub) reconcileInboundPinned(ctx context.Context, profile string, allowScan bool, expected string) (out inboundReconcileResult, err error) {
 	if ctx == nil || !allowScan {
 		return out, errors.New("inbound scan requires explicit authorization")
 	}
@@ -26,11 +37,20 @@ func (h *Hub) reconcileInbound(ctx context.Context, profile string, allowScan bo
 		return out, ErrBusy
 	}
 	defer h.inboundRecoveryMu.Unlock()
-	s := h.session("")
+	s := h.session(expected)
 	if s == nil || s.store == nil || s.inboundProfile == "" || s.inboundProfile != profile {
 		return out, ErrOffline
 	}
 	generation := s.generation
+	if s.inboundSync {
+		needs, epoch, e := s.store.InboundSyncState(ctx, profile)
+		if e != nil {
+			return out, e
+		}
+		if !needs || epoch != s.inboundEpoch {
+			return out, ErrOffline
+		}
+	}
 	var cursor int64
 	for {
 		if h.ReadyGeneration() != generation {

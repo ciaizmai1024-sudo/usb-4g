@@ -51,8 +51,12 @@ func TestInboundReconcileQueuesNoticeDuringScan(t *testing.T) {
 	if slices.Contains(m.Commands(), "AT+CMGL=4") {
 		t.Fatal("unconsented scan")
 	}
+	if err = h.ReconcileStoredInbound(ctx, "stale-generation"); err == nil {
+		t.Fatal("stale generation accepted")
+	}
+	generation := h.ReadyGeneration()
 	finished := make(chan error, 1)
-	go func() { _, err := h.reconcileInbound(ctx, profile, true); finished <- err }()
+	go func() { finished <- h.ReconcileStoredInbound(ctx, generation) }()
 	eventually(t, func() bool { return slices.Contains(m.Commands(), "AT+CMGL=4") })
 	if err = m.Inject(ctx, "\r\n+CMTI: \"SM\",1\r\n"); err != nil {
 		t.Fatal(err)
@@ -67,6 +71,9 @@ func TestInboundReconcileQueuesNoticeDuringScan(t *testing.T) {
 	}
 	if h.Health().SMSReads != 1 {
 		t.Fatal("scan cleared before queued notice was handled")
+	}
+	if err = h.ReconcileStoredInbound(ctx, generation); err == nil {
+		t.Fatal("scan repeated after synchronization")
 	}
 	if got := h.InboundReceiveStatus(); got != "monitoring" {
 		t.Fatal("wrong receive status", got)

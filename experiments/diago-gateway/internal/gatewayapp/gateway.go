@@ -219,7 +219,12 @@ func runContext(parent context.Context, o options) error {
 					ui.SetHistoryImport(func(ctx context.Context) (any, error) { return importAndBackup(ctx, app.hub, db, cfg) })
 				}
 				ui.SetModemStatus(func() any {
-					return map[string]any{"transport": cfg.Mode, "broker": app.hub.Health(), "capabilities": app.hub.Capabilities()}
+					return map[string]any{
+						"transport":     cfg.Mode,
+						"broker":        app.hub.Health(),
+						"capabilities":  app.hub.Capabilities(),
+						"voice_enabled": app.dialAllowed() || app.incomingActionsAllowed(),
+					}
 				})
 				web = ui
 			}
@@ -693,7 +698,7 @@ func (r *gatewayRuntime) dialAllowed() bool {
 		return r.allowRealDial && (r.cfg.OpenDestinations() || r.oneShotConfirmed)
 	}
 	if r.cfg.Mode == config.ModeUSBFS {
-		return r.windowOpen()
+		return r.hardwareVoiceEnabled()
 	}
 	return r.cfg.Mode == modeMockModem || r.cfg.Mode == modeEcho || r.cfg.Mode == config.ModeMock
 }
@@ -703,7 +708,7 @@ func (r *gatewayRuntime) incomingActionsAllowed() bool {
 		return false
 	}
 	if r.cfg.Unified() {
-		return r.cfg.Mode == config.ModeMock || (r.cfg.Mode == config.ModeUSBFS && r.windowOpen())
+		return r.cfg.Mode == config.ModeMock || (r.cfg.Mode == config.ModeUSBFS && r.hardwareVoiceEnabled())
 	}
 	return r.cfg.Mode != modeRealModem || r.allowRealIncoming
 }
@@ -741,6 +746,7 @@ func (r *gatewayRuntime) incomingLoop(ctx context.Context) {
 			} else if !r.incomingActionsAllowed() {
 				if r.markIncomingHandled(event.EventID) {
 					r.log.Warn("incoming call ignored: real incoming-call action not authorized")
+					r.recordCallHistory("in", "missed", event.Caller, time.Now(), 0)
 				}
 			} else if r.line.TryLock() {
 				if r.markIncomingHandled(event.EventID) {
@@ -750,11 +756,15 @@ func (r *gatewayRuntime) incomingLoop(ctx context.Context) {
 						defer r.line.Unlock()
 						if err := r.prepareLocalCall(event.Generation); err == nil {
 							r.handleIncoming(ctx, event)
+						} else {
+							r.recordCallHistory("in", "failed", event.Caller, time.Now(), 0)
 						}
 					}(event)
 				} else {
 					r.line.Unlock()
 				}
+			} else if r.markIncomingHandled(event.EventID) {
+				r.recordCallHistory("in", "missed", event.Caller, time.Now(), 0)
 			}
 		}
 		select {
@@ -829,7 +839,18 @@ func (r *gatewayRuntime) rejectIncoming(ctx context.Context, event gateway.Incom
 
 var errIncomingEventChanged = errors.New("incoming event changed during SIP route")
 
-func (r *gatewayRuntime) watchIncomingEvent(ctx context.Context, event gateway.IncomingCall, cancel context.CancelFunc) <-chan error {
+func (r *gatewayRuntime) recordCallHistory(direction, status, peer string, started time.Time, duration time.Duration) {
+	if r.hub == nil || r.hub.Store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := r.hub.Store.RecordCall(ctx, direction, status, peer, started, duration); err != nil {
+		r.log.Warn("call record persist failed")
+	}
+}
+
+func (r *gatewayRuntime) watchIncomingEvent(ctx context.Context, event gateway.IncomingCall, onCaller func(string), cancel context.CancelFunc) <-chan error {
 	done := make(chan error, 1)
 	go func() {
 		var result error
@@ -844,6 +865,9 @@ func (r *gatewayRuntime) watchIncomingEvent(ctx context.Context, event gateway.I
 					cancel()
 				}
 				return
+			}
+			if current.Caller != "" && onCaller != nil {
+				onCaller(current.Caller)
 			}
 			if current.Generation != event.Generation || current.State != "ringing" || current.EventID != event.EventID {
 				result = errIncomingEventChanged
@@ -860,7 +884,98 @@ func (r *gatewayRuntime) watchIncomingEvent(ctx context.Context, event gateway.I
 	return done
 }
 
+// awaitIncomingCaller gives CLIP/CLCC a short chance to arrive after RING.
+// Identity must stay tied to the same event and broker generation. A withheld
+// or late number remains anonymous; no modem command is issued here.
+func awaitIncomingCaller(ctx context.Context, event gateway.IncomingCall, poll func(context.Context) (gateway.IncomingCall, error)) (string, error) {
+	if validDialNumber(event.Caller) {
+		return event.Caller, nil
+	}
+	if poll == nil {
+		return "", nil
+	}
+	wait, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		current, err := poll(wait)
+		if err != nil {
+			if errors.Is(wait.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				return "", nil
+			}
+			return "", err
+		}
+		if current.EventID != event.EventID || current.Generation != event.Generation || current.State != "ringing" {
+			return "", errIncomingEventChanged
+		}
+		if validDialNumber(current.Caller) {
+			return current.Caller, nil
+		}
+		select {
+		case <-wait.Done():
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return "", nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func incomingIdentityHeaders(peer, host string) []sip.Header {
+	user, display := "anonymous", "Anonymous"
+	if validDialNumber(peer) {
+		user, display = peer, peer
+	}
+	from := &sip.FromHeader{DisplayName: display, Address: sip.Uri{Scheme: "sip", User: user, Host: host}}
+	from.Params.Add("tag", sip.GenerateTagN(16))
+	headers := []sip.Header{from}
+	if user != "anonymous" {
+		headers = append(headers, sip.NewHeader("P-Asserted-Identity", fmt.Sprintf("<sip:%s@%s>", user, host)))
+	}
+	return headers
+}
+
 func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.IncomingCall) {
+	ringStarted := time.Now()
+	var callerMu sync.Mutex
+	caller := event.Caller
+	setCaller := func(c string) {
+		if c == "" {
+			return
+		}
+		callerMu.Lock()
+		if caller == "" {
+			caller = c
+		}
+		callerMu.Unlock()
+	}
+	getCaller := func() string {
+		callerMu.Lock()
+		defer callerMu.Unlock()
+		return caller
+	}
+	callStatus := "failed"
+	var callDuration time.Duration
+	defer func() {
+		r.recordCallHistory("in", callStatus, getCaller(), ringStarted, callDuration)
+	}()
+
+	var poll func(context.Context) (gateway.IncomingCall, error)
+	if r.broker != nil {
+		poll = r.broker.IncomingCall
+	}
+	peer, err := awaitIncomingCaller(ctx, event, poll)
+	if err != nil {
+		if errors.Is(err, errIncomingEventChanged) {
+			callStatus = "missed"
+		} else {
+			r.record(err)
+		}
+		return
+	}
+	setCaller(peer)
 	bindings := r.registrations.LookupUser(r.incomingUser)
 	var target sip.Uri
 	for _, binding := range bindings {
@@ -871,27 +986,31 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 		}
 	}
 	if target.Host == "" {
+		callStatus = "rejected"
 		r.rejectIncoming(ctx, event, "no permitted registered Contact")
 		return
 	}
 
 	inviteCtx, cancelInvite := context.WithTimeout(ctx, time.Duration(r.cfg.Call.IncomingRingTimeoutSeconds)*time.Second)
-	watchDone := r.watchIncomingEvent(inviteCtx, event, cancelInvite)
-	headers := make([]sip.Header, 0, 1)
-	if event.Caller != "" {
-		headers = append(headers, sip.NewHeader("P-Asserted-Identity", fmt.Sprintf("<sip:%s@%s>", event.Caller, r.cfg.SIP.Realm)))
-	}
+	watchDone := r.watchIncomingEvent(inviteCtx, event, setCaller, cancelInvite)
+	headers := incomingIdentityHeaders(getCaller(), r.cfg.SIP.BindHost)
 	dialog, med, err := r.diagoServer.Invite(inviteCtx, target, diago.InviteOptions{Headers: headers})
 	cancelInvite()
 	watchErr := <-watchDone
 	if err != nil {
 		if errors.Is(watchErr, errIncomingEventChanged) {
+			callStatus = "missed"
 			r.log.Info("incoming caller ended before SIP answer")
 			return
 		}
 		if watchErr != nil {
 			r.record(watchErr)
 			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			callStatus = "missed"
+		} else {
+			callStatus = "rejected"
 		}
 		r.log.Info("incoming SIP route failed", "reason", classify(err))
 		r.rejectIncoming(ctx, event, "SIP contact did not answer")
@@ -910,6 +1029,7 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 			_ = dialog.Close()
 		}
 		if errors.Is(watchErr, errIncomingEventChanged) {
+			callStatus = "missed"
 			r.log.Info("incoming caller ended during SIP answer")
 		} else {
 			r.record(watchErr)
@@ -953,10 +1073,12 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	}()
 
 	if dialog.Context().Err() != nil {
+		callStatus = "rejected"
 		r.rejectIncoming(ctx, event, "SIP caller left before cellular answer")
 		return
 	}
 	if !r.takeIncomingAnswer() {
+		callStatus = "rejected"
 		r.rejectIncoming(ctx, event, "voice window answer budget used")
 		return
 	}
@@ -976,7 +1098,7 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	// Bypass the fixed RTP jitter buffer on hardware/USBFS voice window legs:
 	// startup latency and RTP sequence jumps otherwise wedge the 10-packet buffer.
 	adapter := gateway.NewNegotiatedPCMU
-	if r.cfg.Mode == modeRealModem || r.cfg.VoiceWindow.Enabled {
+	if r.cfg.Mode == modeRealModem || r.hardwareVoiceConfigured() {
 		adapter = gateway.NewModemPCMU
 	}
 	adapted, err := adapter(med)
@@ -1000,6 +1122,8 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	began := time.Now()
 	runErr := r.runIncomingBridge(callCtx, cancelCall, bridge)
 	stopProgress()
+	callStatus = "answered"
+	callDuration = time.Since(began)
 	stats := bridge.Stats()
 	rx, tx := adapted.RTPStats()
 	r.log.Info("incoming media summary", "rtp_rx", rx, "rtp_tx", tx,
@@ -1148,8 +1272,11 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 		_ = d.Respond(403, "Dial Not Authorized", nil)
 		return
 	}
+	dialStarted := time.Now()
+	outTarget := d.ToUser()
 	if r.hub != nil {
 		if err := r.prepareLocalCall(r.hub.ReadyGeneration()); err != nil {
+			r.recordCallHistory("out", "failed", outTarget, dialStarted, 0)
 			_ = d.Respond(503, "Modem Unavailable", nil)
 			return
 		}
@@ -1164,6 +1291,11 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 		runCtx, stopBudget = context.WithTimeout(d.Context(), budget)
 		defer stopBudget()
 	}
+	outStatus := "failed"
+	var outDuration time.Duration
+	defer func() {
+		r.recordCallHistory("out", outStatus, outTarget, dialStarted, outDuration)
+	}()
 	err := r.coord.RunRetry(runCtx, d.ToUser(), r.cfg.Call.MaxAttempts,
 		time.Duration(r.cfg.Call.RetryGapSeconds)*time.Second, func(run context.Context) error {
 			med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
@@ -1172,12 +1304,12 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 			}
 			r.accepted.Add(1)
 			// Bypass the fixed RTP jitter buffer on hardware/USBFS voice window legs:
-	// startup latency and RTP sequence jumps otherwise wedge the 10-packet buffer.
-	adapter := gateway.NewNegotiatedPCMU
-	if r.cfg.Mode == modeRealModem || r.cfg.VoiceWindow.Enabled {
-		adapter = gateway.NewModemPCMU
-	}
-	adapted, err := adapter(med)
+			// startup latency and RTP sequence jumps otherwise wedge the 10-packet buffer.
+			adapter := gateway.NewNegotiatedPCMU
+			if r.cfg.Mode == modeRealModem || r.hardwareVoiceConfigured() {
+				adapter = gateway.NewModemPCMU
+			}
+			adapted, err := adapter(med)
 			if err != nil {
 				_ = med.Close()
 				return fmt.Errorf("codec negotiation: %w", err)
@@ -1201,6 +1333,8 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 			began := time.Now()
 			runErr := r.runOutgoingBridge(run, bridge)
 			stopProgress()
+			outStatus = "answered"
+			outDuration = time.Since(began)
 			stats := bridge.Stats()
 			r.packetsIn.Add(stats.PacketsIn)
 			r.packetsOut.Add(stats.PacketsOut)
@@ -1241,7 +1375,7 @@ func (r *gatewayRuntime) echo(d *diago.DialogServerSession) error {
 	// Bypass the fixed RTP jitter buffer on hardware/USBFS voice window legs:
 	// startup latency and RTP sequence jumps otherwise wedge the 10-packet buffer.
 	adapter := gateway.NewNegotiatedPCMU
-	if r.cfg.Mode == modeRealModem || r.cfg.VoiceWindow.Enabled {
+	if r.cfg.Mode == modeRealModem || r.hardwareVoiceConfigured() {
 		adapter = gateway.NewModemPCMU
 	}
 	adapted, err := adapter(med)
@@ -1281,7 +1415,7 @@ func (r *gatewayRuntime) openModemAudio(ctx context.Context) (gateway.ModemAudio
 	if r.cfg.Mode == modeMockModem {
 		return newPacingModem(ctx), nil
 	}
-	if r.cfg.Mode == config.ModeUSBFS && r.cfg.VoiceWindow.Enabled {
+	if r.cfg.Mode == config.ModeUSBFS && r.hardwareVoiceConfigured() {
 		return r.openWindowAudio(ctx)
 	}
 	if r.cfg.Unified() {
@@ -1394,20 +1528,21 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 			}
 			return total
 		}(),
-		"rtp_in":            r.packetsIn.Load(),
-		"rtp_out":           r.packetsOut.Load(),
-		"rtp_rx":            rx,
-		"rtp_tx":            tx,
-		"last_error":        lastErr,
-		"last_error_detail": lastDetail,
-		"broker_failure":    brokerFailure,
-		"last_call":         lastCall,
-		"rss_kb":            rss,
-		"cpu_ms":            cpu,
-		"dial_allowed":      r.dialAllowed(),
-		"voice_window_open": r.windowOpen(),
-		"open_destinations": r.cfg.OpenDestinations(),
-		"goroutines":        goruntime.NumGoroutine(),
+		"rtp_in":                r.packetsIn.Load(),
+		"rtp_out":               r.packetsOut.Load(),
+		"rtp_rx":                rx,
+		"rtp_tx":                tx,
+		"last_error":            lastErr,
+		"last_error_detail":     lastDetail,
+		"broker_failure":        brokerFailure,
+		"last_call":             lastCall,
+		"rss_kb":                rss,
+		"cpu_ms":                cpu,
+		"dial_allowed":          r.dialAllowed(),
+		"voice_window_open":     r.windowOpen(),
+		"voice_service_enabled": r.cfg.VoiceService.Enabled,
+		"open_destinations":     r.cfg.OpenDestinations(),
+		"goroutines":            goruntime.NumGoroutine(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if r.hub != nil {

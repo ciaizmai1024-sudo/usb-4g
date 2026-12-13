@@ -17,6 +17,7 @@ import (
 
 var controllerCLCC = regexp.MustCompile(`^\+CLCC:\s*([0-9]{1,3})\s*,\s*([01])\s*,\s*([0-5])\s*,\s*([0-9]{1,2})\s*,\s*([01])(?:\s*,([ -~]{0,128}))?\s*$`)
 var controllerCaller = regexp.MustCompile(`^\+CLIP:\s*"(\+?[0-9]{3,15})"`)
+var clccAddressCaller = regexp.MustCompile(`^\s*"(\+?[0-9]{3,15})"`)
 
 // DialPolicy is an explicit PTY-broker policy. It does not change production
 // config and must be selected by the caller of NewController.
@@ -70,6 +71,7 @@ type Controller struct {
 	watchdogExpired bool
 	watchdogCleaned bool
 	incoming        incomingSnapshot
+	pendingCaller   string
 	dialUsed        bool
 	failed          bool
 	closed          bool
@@ -442,6 +444,15 @@ func (c *Controller) readCLCC(ctx context.Context) ([]CallRecord, error) {
 			return nil, c.clccFailure("unbalanced CLCC address field")
 		}
 		call.Tag = CallTag([]byte(match[6]))
+		if call.Direction == 1 && call.State == 4 {
+			if m := clccAddressCaller.FindStringSubmatch(match[6]); m != nil {
+				c.mu.Lock()
+				if c.incoming.State == "ringing" && c.incoming.Caller == "" {
+					c.incoming.Caller = m[1]
+				}
+				c.mu.Unlock()
+			}
+		}
 		if prev, duplicate := seen[call.Index]; duplicate {
 			// Some modems emit a URC +CLCC alongside AT+CLCC; keep the latest state.
 			calls[prev] = call
@@ -524,9 +535,26 @@ func (c *Controller) handleURC(line string) {
 		}
 		c.mu.Lock()
 		if c.lease == nil && !c.failed && !c.closed && c.incoming.State != "ringing" {
-			c.incoming = incomingSnapshot{EventID: hex.EncodeToString(event[:]), State: "ringing"}
+			c.incoming = incomingSnapshot{EventID: hex.EncodeToString(event[:]), State: "ringing", Caller: c.pendingCaller}
+			c.pendingCaller = ""
 		}
 		c.mu.Unlock()
+		return
+	}
+	if match := controllerCLCC.FindStringSubmatch(strings.TrimSpace(line)); match != nil {
+		if match[2] == "1" && match[3] == "4" {
+			if cm := clccAddressCaller.FindStringSubmatch(match[6]); cm != nil {
+				c.mu.Lock()
+				if c.incoming.State == "ringing" {
+					if c.incoming.Caller == "" {
+						c.incoming.Caller = cm[1]
+					}
+				} else if c.lease == nil && !c.failed && !c.closed {
+					c.pendingCaller = cm[1]
+				}
+				c.mu.Unlock()
+			}
+		}
 		return
 	}
 	if match := controllerCaller.FindStringSubmatch(line); match != nil {
@@ -552,6 +580,7 @@ func (c *Controller) handleURC(line string) {
 			c.incoming.State = "ended"
 			c.incoming.EndedAt = time.Now()
 		}
+		c.pendingCaller = ""
 	}
 }
 

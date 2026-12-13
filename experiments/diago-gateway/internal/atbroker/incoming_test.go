@@ -135,3 +135,17 @@ func TestControllerIncomingRejectConfirmsRingingBeforeCHUP(t *testing.T) {
 		t.Fatalf("rejected event state = %q", state)
 	}
 }
+
+func TestControllerIncomingExtractsCallerFromCLCCURC(t *testing.T) {
+	controller, stream, _ := newTestController(t, DialPolicy{AllowAnyNumber: true, AllowIncomingActions: true})
+	stream.inject("\r\n+CLCC: 1,1,4,0,0,\"13800138000\",129\r\nRING\r\n")
+	_ = waitIncomingEvent(t, controller, "ringing")
+	raw, err := controller.Handle(context.Background(), PeerIdentity{}, Request{ID: json.RawMessage("7"), Method: "call.incoming"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := decodeControllerResult(t, raw)
+	if result["caller"] != "13800138000" {
+		t.Fatalf("caller from +CLCC URC = %#v", result["caller"])
+	}
+}

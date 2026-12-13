@@ -132,8 +132,8 @@ func (r *gatewayRuntime) runOutbox(ctx context.Context) {
 			job, cancel := context.WithTimeout(ctx, 25*time.Second)
 			err := r.hub.DispatchOutbox(job)
 			cancel()
-			if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, atbroker.ErrOffline) && !errors.Is(err, atbroker.ErrBusy) && ctx.Err() == nil {
-				r.log.Warn("durable mock outbox paused")
+			if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, atbroker.ErrOffline) && !errors.Is(err, atbroker.ErrBusy) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				r.log.Warn("durable outbox paused")
 				return
 			}
 		}

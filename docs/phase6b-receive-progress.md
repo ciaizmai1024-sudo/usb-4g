@@ -1,6 +1,8 @@
 # Phase 6B：真实接收开发状态
 
-当前源码暂时拒绝 `sms_receive:true`；epoch/代次安全审计未通过，**不得在现网启用**。详见 [安全审计](phase6b-safety-audit.md)。开启前需要 USBFS、稳定的 `history_profile`、私有 SQLite、Web verifier，以及已核验的持久挂载/设备/UUID。数据库必须已通过独立备份先行流程准备为 v4；服务不会自行升级 v3 到 v4。见 [数据库准备](phase6b-database-preparation.md)。
+> **最新状态（2026-12-13）**：epoch/代次栅栏修复、离线备份升级 schema v4、已校验 SIM 槽位自动释放、实时 `+CMTI` 接收与幂等硬件短信发送已全部完成并上线，详见 [`docs/phase6-realtime-sms-voice.md`](phase6-realtime-sms-voice.md)。下文为上线前阶段记录。
+
+此前源码曾暂时拒绝 `sms_receive:true`；epoch/代次安全审计未通过前未在现网启用。详见 [安全审计](phase6b-safety-audit.md)。开启前需要 USBFS、稳定的 `history_profile`、私有 SQLite、Web verifier，以及已核验的持久挂载/设备/UUID。数据库必须已通过独立备份先行流程准备为 v4；服务不会自行升级 v3 到 v4。见 [数据库准备](phase6b-database-preparation.md)。
 
 启用后，新代次发布前会记录持久同步缺口、只读核查 PDU 模式、SM 读取/接收存储及支持的 CNMI；不符合时拒绝发布代次，不修改模组参数。`+CMTI` 通过单一 Broker 读取，先保存原始记录再解码；不发送短信、不删除 SIM 记录。不自动触发 CMGL；断线期间可能漏收，状态保持“需要核对”。实验性网页入口仅在登录、CSRF 校验并明确确认读取可能改变已读状态后，对当前代次执行一次扫描；失败不会自动重试。该入口尚未部署或真机验收。
 

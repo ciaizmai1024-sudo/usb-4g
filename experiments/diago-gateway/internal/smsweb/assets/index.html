@@ -27,6 +27,7 @@
   <div class="global-menu"><span id="mode-badge" class="badge">只读</span><div class="menu-wrap"><button class="icon-button" id="menu-toggle" aria-label="更多选项" aria-expanded="false" aria-controls="account-menu">···</button><div id="account-menu" class="account-menu" hidden><button id="logout" class="menu-item">退出登录</button></div></div></div>
   <section id="tab-sms">
     <div id="conversation-view">
+      <div class="utility"><button id="new-sms" class="text-button" type="button" hidden>写短信</button></div>
       <h1>信息</h1>
       <div class="actions"><p id="sms-receive-state" class="hint" role="status">短信接收状态未知</p><button id="sync-sms" class="text-button" type="button" hidden disabled>核对短信</button></div>
       <div class="search-row"><label class="search-box"><svg aria-hidden="true"><use href="#search-icon"/></svg><input id="search" type="search" placeholder="搜索短信、号码或联系人" aria-label="搜索短信、号码或联系人"></label><button class="icon-button" id="filters-toggle" aria-label="筛选" aria-expanded="false" aria-controls="filters"><svg><use href="#filter-icon"/></svg></button></div>
@@ -35,6 +36,7 @@
     </div>
     <section id="thread-view" hidden>
       <header class="thread-head"><button id="back" class="text-button back">‹ <span>信息</span></button><div id="thread-person"></div><button id="mark-read" class="text-button" hidden>标为已读</button></header>
+      <div id="compose-peer-wrap" class="compose-peer" hidden><label for="compose-peer">收件人</label><input id="compose-peer" type="tel" list="contact-peers" maxlength="20" placeholder="输入手机号（如 13800138000）" autocomplete="off"><datalist id="contact-peers"></datalist></div>
       <ol id="thread" class="thread" aria-label="短信内容"></ol>
     </section>
   </section>
@@ -48,6 +50,7 @@
   </section>
   <section id="tab-dial" hidden><h1>拨号键盘</h1><div class="dial"><input id="dial-number" type="tel" inputmode="tel" maxlength="16" autocomplete="off" aria-label="号码"><div id="keypad" class="keypad"></div><button id="erase" class="text-button" aria-label="删除最后一位">删除</button><p id="dial-hint" class="hint">拨号功能尚未启用</p></div></section>
   <div id="readonly-bar" class="readonly-bar" hidden>当前为只读模式</div>
+  <form id="compose-bar" class="compose-bar" hidden><textarea id="compose-text" rows="1" maxlength="512" placeholder="短信内容" aria-label="短信内容" required></textarea><button id="compose-send" class="primary" type="submit">发送</button></form>
   <nav class="tabs" aria-label="主导航">
     <button type="button" data-tab="calls"><svg aria-hidden="true"><use href="#phone"/></svg>电话</button>
     <button type="button" data-tab="sms" aria-current="page"><svg aria-hidden="true"><use href="#message"/></svg>信息</button>

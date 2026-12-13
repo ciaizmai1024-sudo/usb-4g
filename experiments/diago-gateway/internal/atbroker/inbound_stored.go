@@ -57,16 +57,23 @@ func (s *session) routeInboundStored(notice string) {
 			if err != nil {
 				return errors.New("stored inbound PDU cannot be decoded")
 			}
-			if pdu.Type != sms.PDUTypeDeliver {
-				return errors.New("stored inbound PDU type is not supported")
-			}
 			persist, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			if _, err = s.store.SaveHistoryDelivery(persist, s.inboundProfile, record.Raw, fmt.Sprintf("SM:%d", index)); err != nil {
-				return err
+			switch pdu.Type {
+			case sms.PDUTypeDeliver:
+				if _, err = s.store.SaveHistoryDelivery(persist, s.inboundProfile, record.Raw, fmt.Sprintf("SM:%d", index)); err != nil {
+					return err
+				}
+			case sms.PDUTypeStatusReport:
+				_ = s.store.ApplyReport(persist, s.generation, pdu)
+			default:
+				return errors.New("stored inbound PDU type is not supported")
 			}
 			if err = s.store.MarkHistoryDecoded(persist, s.inboundProfile, "SM", index, record.Raw); err != nil {
 				return err
+			}
+			if s.inboundAutoFree {
+				_ = s.deleteVerifiedStoredSlot(ctx, s.inboundProfile, index, record.Raw)
 			}
 			s.eventMu.Lock()
 			s.reads++
@@ -78,4 +85,28 @@ func (s *session) routeInboundStored(notice string) {
 		}
 		return err
 	})
+}
+
+// deleteVerifiedStoredSlot deletes one single SM index only after verifying
+// that the exact raw PDU observed at that index is persisted in SQLite.
+func (s *session) deleteVerifiedStoredSlot(ctx context.Context, profile string, index int, raw string) error {
+	if s.store == nil || profile == "" || index < 0 || index > 65535 || raw == "" {
+		return errors.New("refusing unverified SIM slot deletion")
+	}
+	verifyCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ok, err := s.store.HasHistoryRecord(verifyCtx, profile, "SM", index, raw)
+	cancel()
+	if err != nil || !ok {
+		return errors.New("SIM slot raw record not verified in database")
+	}
+	delCtx, delCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer delCancel()
+	resp, err := s.engine.Exchange(delCtx, fmt.Sprintf("AT+CMGD=%d", index))
+	if err != nil {
+		return err
+	}
+	if resp.Final != "OK" {
+		return errors.New("SIM slot delete did not return OK")
+	}
+	return nil
 }

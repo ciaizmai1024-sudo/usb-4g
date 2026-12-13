@@ -1,18 +1,25 @@
 'use strict';
 const el = id => document.getElementById(id);
 const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
-const state = {csrf:'', session:0, events:null, busy:false, pending:false, messages:[], contacts:[], calls:[], voiceEnabled:false, peer:null, tab:'sms', scroll:0};
+const state = {csrf:'', session:0, events:null, busy:false, pending:false, messages:[], contacts:[], calls:[], voiceEnabled:false, sendEnabled:false, peer:null, tab:'sms', scroll:0};
 const byTime = (a,b) => b.event_ms - a.event_ms || b.id - a.id;
 const day = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'long', day:'numeric'});
 const clock = new Intl.DateTimeFormat('zh-CN', {hour:'2-digit', minute:'2-digit'});
 const brief = new Intl.DateTimeFormat('zh-CN', {month:'short', day:'numeric'});
 const briefClock = new Intl.DateTimeFormat('zh-CN', {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
-const statuses = {login_failed:'管理密码不正确', rate_limited:'操作太频繁，请稍后再试', login_required:'登录已过期，请重新登录', contact_not_saved:'无法保存，请检查姓名和号码'};
+const statuses = {login_failed:'管理密码不正确', rate_limited:'操作太频繁，请稍后再试', login_required:'登录已过期，请重新登录', contact_not_saved:'无法保存，请检查姓名和号码', send_disabled:'短信发送未启用', enqueue_failed:'发送失败，请检查收件人号码和短信内容', idempotency_conflict:'请勿重复提交同一请求'};
+const outboxLabels = {queued:'排队中', sending:'发送中…', submitted:'已发送', delivered:'已送达', failed:'发送失败', unknown:'状态未知'};
 function notice(text='') { el('status').textContent=text; el('status').hidden=!text; }
 function fail(e) { if(e.message==='login_required') reset(); notice(statuses[e.message] || '操作未完成，请稍后再试。'); }
-async function api(path, body) {
+function makeIdemKey() {
+  const bytes=new Uint8Array(16);
+  if(globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
+  else for(let i=0;i<16;i++) bytes[i]=Math.floor(Math.random()*256);
+  return Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function api(path, body, extraHeaders) {
   const init={cache:'no-store'};
-  if(body!==undefined) Object.assign(init,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':state.csrf},body:JSON.stringify(body)});
+  if(body!==undefined) Object.assign(init,{method:'POST',headers:Object.assign({'Content-Type':'application/json','X-CSRF-Token':state.csrf},extraHeaders||{}),body:JSON.stringify(body)});
   const response=await fetch('/api/v1/'+path,init);
   const value=await response.json();
   if(!response.ok) throw Error(value.error);
@@ -69,17 +76,28 @@ function renderList() {
   });
   el('empty-messages').hidden=rows.length>0;
 }
-function openThread(peer) {
-  state.scroll=window.scrollY; state.peer=peer; el('conversation-view').hidden=true; el('thread-view').hidden=false;el('readonly-bar').hidden=false;
-  renderThread(); window.scrollTo(0,document.documentElement.scrollHeight); el('back').focus({preventScroll:true});
+function syncComposeBars() {
+  const inThread=state.tab==='sms' && state.peer!==null;
+  el('readonly-bar').hidden=!inThread || state.sendEnabled;
+  el('compose-bar').hidden=!inThread || !state.sendEnabled;
+  el('new-sms').hidden=!state.sendEnabled;
 }
-function closeThread() { state.peer=null; el('thread-view').hidden=true; el('thread').replaceChildren(); el('conversation-view').hidden=false;el('readonly-bar').hidden=true; window.scrollTo(0,state.scroll); }
+function openThread(peer) {
+  state.scroll=window.scrollY; state.peer=peer; el('conversation-view').hidden=true; el('thread-view').hidden=false;
+  const isNew=peer==='';
+  el('compose-peer-wrap').hidden=!isNew;
+  if(isNew) el('compose-peer').value='';
+  syncComposeBars();
+  renderThread(); window.scrollTo(0,document.documentElement.scrollHeight);
+  if(isNew) el('compose-peer').focus({preventScroll:true}); else el('back').focus({preventScroll:true});
+}
+function closeThread() { state.peer=null; el('thread-view').hidden=true; el('compose-peer-wrap').hidden=true; el('thread').replaceChildren(); el('conversation-view').hidden=false; syncComposeBars(); window.scrollTo(0,state.scroll); }
 function renderThread() {
   if(state.peer===null)return;
-  const thread=el('thread'), label=nameFor(state.peer);
-  const messages=state.messages.filter(m=>m.peer===state.peer).reverse();
+  const thread=el('thread'), isNew=state.peer==='', label=isNew?'新建短信':nameFor(state.peer);
+  const messages=isNew?[]:state.messages.filter(m=>m.peer===state.peer).reverse();
   const person=el('thread-person');
-  const identity=JSON.stringify([state.peer,label]); if(person.signature!==identity){person.replaceChildren(avatar(label),node('strong','truncate',label||state.peer)); person.signature=identity;}
+  const identity=JSON.stringify([state.peer,label]); if(person.signature!==identity){person.replaceChildren(avatar(isNew?'':label),node('strong','truncate',label||state.peer)); person.signature=identity;}
   el('mark-read').hidden=!messages.some(m=>m.unread);
   const atBottom=window.scrollY+window.innerHeight>=document.documentElement.scrollHeight-90;
   const rows=[]; let previous;
@@ -92,7 +110,10 @@ function renderThread() {
   reconcile(thread,rows,({date,m,compact})=>{
     if(date) return node('li','date',date);
     const li=node('li','bubble-row '+(m.direction==='out'?'out':'in')+(compact?' compact':''));
-    const bubble=node('div','bubble',m.body); const time=node('time','bubble-time',clock.format(m.event_ms)); time.dateTime=new Date(m.event_ms).toISOString();
+    const bubble=node('div','bubble',m.body);
+    const stateText=m.direction==='out' && m.state ? ' · '+(outboxLabels[m.state]||m.state) : '';
+    const time=node('time','bubble-time'+(m.state==='failed'?' failed':''),clock.format(m.event_ms)+stateText);
+    time.dateTime=new Date(m.event_ms).toISOString();
     li.append(bubble,time); return li;
   });
   if(atBottom && state.tab==='sms') window.scrollTo(0,document.documentElement.scrollHeight);
@@ -121,9 +142,13 @@ async function refresh() {
     if(ticket!==state.session)return;
     state.contacts=contacts;state.messages=messages.sort(byTime);state.calls=calls;
     state.voiceEnabled=Boolean(modemStatus && modemStatus.voice_enabled);
+    if(modemStatus && typeof modemStatus.sms_send==='boolean') state.sendEnabled=modemStatus.sms_send;
+    const dl=el('contact-peers'); dl.replaceChildren(...contacts.map(c=>{const o=document.createElement('option');o.value=c.peer;o.label=c.label;return o;}));
     updateLine(modemStatus);
     updateSMSReceive(modemStatus);
-    el('mode-badge').textContent=state.voiceEnabled?'语音已启用 · 短信只读':'只读';
+    syncComposeBars();
+    const smsActive=state.sendEnabled || (modemStatus?.sms_receive && modemStatus.sms_receive!=='disabled');
+    el('mode-badge').textContent=state.voiceEnabled?(smsActive?'语音 · 短信收发':'语音已启用 · 短信只读'):(smsActive?'短信收发':'只读');
     el('dial-hint').textContent=state.voiceEnabled?'请使用已注册的 SIP 客户端拨号与接听':'拨号功能尚未启用';
     renderList();renderThread();renderContacts();renderCalls();
   } catch(e){if(ticket===state.session)fail(e);}
@@ -228,12 +253,13 @@ function contactDetail(c={label:'',peer:''}) {
   el('contact-person').replaceChildren(avatar(c.label),node('h2','',c.label||'新增联系人'));form.elements.label.focus();
 }
 function closeContact(){el('contact-detail').hidden=true;el('contact-list').hidden=false;el('contact-form').reset();el('contact-person').replaceChildren();}
-function selectTab(tab){state.tab=tab;el('readonly-bar').hidden=!(tab==='sms'&&state.peer!==null);el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===tab;el('tab-'+b.dataset.tab).hidden=!active;if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');}window.scrollTo(0,0);}
+function selectTab(tab){state.tab=tab;syncComposeBars();el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===tab;el('tab-'+b.dataset.tab).hidden=!active;if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');}window.scrollTo(0,0);}
 function reset(){
-  state.session++;state.events?.close();state.events=null;state.csrf='';state.peer=null;state.messages=[];state.contacts=[];state.calls=[];state.voiceEnabled=false;state.pending=false;state.scroll=0;
-  el('app').hidden=true;el('login-view').hidden=false;el('conversation-view').hidden=false;el('thread-view').hidden=true;
-  for(const id of ['conversations','thread','thread-person','contact-list','calls-list'])el(id).replaceChildren();
-  for(const id of ['search','contact-search','call-search','call-filter','dial-number','direction','peer'])el(id).value='';
+  state.session++;state.events?.close();state.events=null;state.csrf='';state.peer=null;state.messages=[];state.contacts=[];state.calls=[];state.voiceEnabled=false;state.sendEnabled=false;state.pending=false;state.scroll=0;
+  el('app').hidden=true;el('login-view').hidden=false;el('conversation-view').hidden=false;el('thread-view').hidden=true;el('compose-peer-wrap').hidden=true;
+  for(const id of ['conversations','thread','thread-person','contact-list','calls-list','contact-peers'])el(id).replaceChildren();
+  for(const id of ['search','contact-search','call-search','call-filter','dial-number','direction','peer','compose-peer','compose-text'])el(id).value='';
+  syncComposeBars();
   updateLine(null);updateSMSReceive(null);
   el('empty-calls').hidden=false;el('mode-badge').textContent='只读';el('dial-hint').textContent='拨号功能尚未启用';
   el('peer').replaceChildren(new Option('全部会话',''));el('peer').signature=null;el('thread-person').signature=null;
@@ -241,7 +267,7 @@ function reset(){
   closeContact();selectTab('sms');
 }
 function signed(info){
-  state.session++;state.csrf=info.csrf;el('login-view').hidden=true;el('app').hidden=false;notice();
+  state.session++;state.csrf=info.csrf;state.sendEnabled=Boolean(info.send_enabled);syncComposeBars();el('login-view').hidden=true;el('app').hidden=false;notice();
   state.events?.close();state.events=new EventSource('/api/v1/events');state.events.addEventListener('refresh',()=>void refresh());
   const ticket=state.session;
   state.events.onerror=()=>{if(ticket===state.session && state.events.readyState===EventSource.CLOSED) void refresh();};
@@ -254,6 +280,24 @@ document.addEventListener('click',e=>{if(!e.target.closest('.menu-wrap')){el('ac
 el('filters-toggle').onclick=()=>{const open=el('filters').hidden;el('filters').hidden=!open;el('filters-toggle').setAttribute('aria-expanded',String(open));};
 el('search').oninput=el('peer').onchange=el('direction').onchange=renderList;
 el('back').onclick=closeThread;
+el('new-sms').onclick=()=>openThread('');
+el('compose-text').onkeydown=e=>{if(e.key==='Enter' && !e.shiftKey && !e.isComposing){e.preventDefault();el('compose-bar').requestSubmit();}};
+el('compose-bar').onsubmit=async e=>{
+  e.preventDefault();
+  const target=(state.peer===''?el('compose-peer').value:state.peer).trim(), text=el('compose-text').value.trim();
+  if(!target || !text){notice('请填写收件人号码和短信内容。');return;}
+  const btn=el('compose-send'), idem=makeIdemKey(), ticket=state.session;
+  btn.disabled=true;
+  try{
+    await api('sms/send',{number:target,text},{'Idempotency-Key':idem});
+    if(ticket!==state.session)return;
+    el('compose-text').value=''; notice();
+    if(state.peer===''){state.peer=target;el('compose-peer-wrap').hidden=true;}
+    await refresh();
+    window.scrollTo(0,document.documentElement.scrollHeight);
+  }catch(err){if(ticket===state.session)fail(err);}
+  finally{btn.disabled=false;}
+};
 el('mark-read').onclick=async()=>{const button=el('mark-read'), peer=state.peer, ticket=state.session;button.disabled=true;try{for(const m of state.messages.filter(m=>m.peer===peer && m.unread)){if(ticket!==state.session)return;await api('sms/messages/read',{id:m.id});}}catch(e){fail(e);}finally{button.disabled=false;void refresh();}};
 el('contact-search').oninput=renderContacts;el('add-contact').onclick=()=>contactDetail();el('close-contact').onclick=closeContact;
 el('call-search').oninput=el('call-filter').onchange=renderCalls;

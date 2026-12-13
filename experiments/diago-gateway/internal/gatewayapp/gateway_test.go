@@ -198,6 +198,20 @@ func TestContactTargetRestrictsRoutesToTrustedUDPIPContacts(t *testing.T) {
 	}
 }
 
+func TestContactTargetFallsBackToLANRegisterSourceForNATClients(t *testing.T) {
+	_, network, _ := net.ParseCIDR("127.0.0.0/8")
+	r := &gatewayRuntime{networks: []*net.IPNet{network}}
+	got, err := r.contactTarget(registrar.Binding{URI: "<sip:iphone@100.101.102.103:5060>", Received: "127.0.0.1:40123"})
+	if err != nil || got.User != "iphone" || got.Host != "127.0.0.1" || got.Port != 40123 {
+		t.Fatalf("NAT contact target = %+v, %v", got, err)
+	}
+	for _, received := range []string{"", "8.8.8.8:5060", "127.0.0.1", "127.0.0.1:0", "not-an-addr"} {
+		if _, err := r.contactTarget(registrar.Binding{URI: "<sip:iphone@100.101.102.103:5060>", Received: received}); err == nil {
+			t.Fatalf("unsafe Received %q accepted as fallback", received)
+		}
+	}
+}
+
 func TestLoadConfigRefusesPublicBindAndBadInput(t *testing.T) {
 	cases := []string{
 		`{"mode":"echo","sip":{"bind_host":"8.8.8.8","port":5060,"realm":"r","user":"u","password_file":"/x","lan_cidrs":["10.0.0.0/8"]},"call":{"max_duration_seconds":45}}`,

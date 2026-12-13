@@ -211,12 +211,16 @@ func runContext(parent context.Context, o options) error {
 			}
 			app.hub.Store = db
 			if cfg.SMSReceive {
-				if err := app.hub.ConfigureStoredInbound(ctx, cfg.HistoryProfile); err != nil {
+				if err := app.hub.ConfigureStoredInboundOptions(ctx, cfg.HistoryProfile, cfg.SMSAutoDeleteArchived); err != nil {
 					return fmt.Errorf("SMS receive: %w", err)
 				}
 			}
+			allowSMSSend := cfg.Mode == config.ModeMock || cfg.SMSSend
+			if cfg.SMSSend {
+				app.hub.ConfigureHardwareSend(true)
+			}
 			if cfg.WebVerifierFile != "" {
-				ui, err := smsweb.New(db, cfg.WebVerifierFile, cfg.Mode == config.ModeMock)
+				ui, err := smsweb.New(db, cfg.WebVerifierFile, allowSMSSend)
 				if err != nil {
 					return err
 				}
@@ -242,6 +246,7 @@ func runContext(parent context.Context, o options) error {
 						"capabilities":       app.hub.Capabilities(),
 						"voice_enabled":      app.dialAllowed() || app.incomingActionsAllowed(),
 						"sms_receive":        smsReceive,
+						"sms_send":           allowSMSSend,
 					}
 				})
 				web = ui
@@ -263,7 +268,7 @@ func runContext(parent context.Context, o options) error {
 				go func() { defer close(probeDone); app.runCapabilityProbe(brokerCtx) }()
 				defer func() { cancelBroker(); <-probeDone }()
 			}
-			if cfg.Mode == config.ModeMock && app.hub.Store != nil {
+			if (cfg.Mode == config.ModeMock || cfg.SMSSend) && app.hub.Store != nil {
 				outboxDone := make(chan struct{})
 				go func() { defer close(outboxDone); app.runOutbox(brokerCtx) }()
 				defer func() { cancelBroker(); <-outboxDone }()
@@ -806,7 +811,16 @@ func (r *gatewayRuntime) contactTarget(binding registrar.Binding) (sip.Uri, erro
 	}
 	ip := net.ParseIP(target.Host)
 	if ip == nil || !r.inLAN(ip) {
-		return sip.Uri{}, errors.New("registered Contact is not a permitted LAN IP")
+		// A client behind a Tailscale subnet router or NAT advertises an address this
+		// gateway cannot reach. The REGISTER source was already accepted by the LAN
+		// allowlist and is the address replies actually travel back through.
+		host, port, err := net.SplitHostPort(binding.Received)
+		rip := net.ParseIP(host)
+		rport, perr := strconv.Atoi(port)
+		if err != nil || rip == nil || !r.inLAN(rip) || perr != nil || rport < 1 || rport > 65535 {
+			return sip.Uri{}, errors.New("registered Contact is not a permitted LAN IP")
+		}
+		target.Host, target.Port = host, rport
 	}
 	if target.Port == 0 {
 		target.Port = 5060
@@ -1013,7 +1027,7 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	inviteCtx, cancelInvite := context.WithTimeout(ctx, time.Duration(r.cfg.Call.IncomingRingTimeoutSeconds)*time.Second)
 	watchDone := r.watchIncomingEvent(inviteCtx, event, setCaller, cancelInvite)
 	headers := incomingIdentityHeaders(getCaller(), r.cfg.SIP.BindHost)
-	dialog, med, err := r.diagoServer.Invite(inviteCtx, target, diago.InviteOptions{Headers: headers})
+	dialog, med, err := r.diagoServer.Invite(inviteCtx, target, diago.InviteOptions{Headers: headers, RTPNAT: media.RTPNATSymetric})
 	cancelInvite()
 	watchErr := <-watchDone
 	if err != nil {
@@ -1328,7 +1342,7 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 	}()
 	err := r.coord.RunRetry(runCtx, d.ToUser(), r.cfg.Call.MaxAttempts,
 		time.Duration(r.cfg.Call.RetryGapSeconds)*time.Second, func(run context.Context) error {
-			med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
+			med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}, RTPNAT: media.RTPNATSymetric})
 			if err != nil {
 				return fmt.Errorf("sip answer: %w", err)
 			}
@@ -1411,7 +1425,7 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 // echo mirrors the caller's own PCMU back on the LAN. It proves Diago media
 // plumbing and phone interoperability, not the cellular audio path.
 func (r *gatewayRuntime) echo(d *diago.DialogServerSession) error {
-	med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
+	med, err := d.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}, RTPNAT: media.RTPNATSymetric})
 	if err != nil {
 		return err
 	}

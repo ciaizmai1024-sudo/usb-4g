@@ -91,6 +91,7 @@ func (h *Hub) importHistory(ctx context.Context, profile string, allowRead bool,
 	}()
 	groups := map[string]*historyGroup{}
 	seenSlots := map[int]bool{}
+	var archivedSlots []sms.HistoryRecord
 	pendingIndex, pendingStatus := -1, -1
 	stream := func(line string) error {
 		if i, status, ok := sms.ParseHistoryHeader(line); ok {
@@ -151,9 +152,18 @@ func (h *Hub) importHistory(ctx context.Context, profile string, allowRead bool,
 			result.Binary++
 		}
 		if p.Type != sms.PDUTypeDeliver {
+			if expectedGeneration != "" && s.inboundSync {
+				if err = s.store.InboundEpochMatches(persist, profile, s.inboundEpoch); err != nil {
+					return errors.Join(errHistoryStore, err)
+				}
+			}
+			if p.Type == sms.PDUTypeStatusReport {
+				_ = s.store.ApplyReport(persist, s.generation, p)
+			}
 			if err = s.store.MarkHistoryDecoded(persist, profile, "SM", record.Index, record.Raw); err != nil {
 				return errors.Join(errHistoryStore, err)
 			}
+			archivedSlots = append(archivedSlots, record)
 			return nil
 		}
 		result.Deliveries++
@@ -174,6 +184,11 @@ func (h *Hub) importHistory(ctx context.Context, profile string, allowRead bool,
 		} else if chinese {
 			result.ChineseMessages++
 		}
+		if expectedGeneration != "" && s.inboundSync {
+			if err = s.store.InboundEpochMatches(persist, profile, s.inboundEpoch); err != nil {
+				return errors.Join(errHistoryStore, err)
+			}
+		}
 		saved, err := s.store.SaveHistoryDelivery(persist, profile, record.Raw, fmt.Sprintf("SM:%d", record.Index))
 		if err != nil {
 			return errors.Join(errHistoryStore, err)
@@ -184,9 +199,14 @@ func (h *Hub) importHistory(ctx context.Context, profile string, allowRead bool,
 		if err = s.store.MarkHistoryDecoded(persist, profile, "SM", record.Index, record.Raw); err != nil {
 			return errors.Join(errHistoryStore, err)
 		}
+		archivedSlots = append(archivedSlots, record)
 		return nil
 	}
-	query, cancel := context.WithTimeout(ctx, 30*time.Second)
+	scanBudget := 30 * time.Second
+	if s.inboundAutoFree {
+		scanBudget = 55 * time.Second
+	}
+	query, cancel := context.WithTimeout(ctx, scanBudget)
 	defer cancel()
 	err = s.queue.do(query, false, func(ctx context.Context) error {
 		select {
@@ -218,6 +238,13 @@ func (h *Hub) importHistory(ctx context.Context, profile string, allowRead bool,
 		}
 		if response.Final != "OK" || pendingIndex >= 0 {
 			return errors.New("history scan incomplete")
+		}
+		if s.inboundAutoFree {
+			for _, rec := range archivedSlots {
+				if err := s.deleteVerifiedStoredSlot(ctx, profile, rec.Index, rec.Raw); err != nil {
+					return err
+				}
+			}
 		}
 		// Reconciliation must enqueue all URCs observed before this final
 		// before a later scheduler barrier can consider the scan complete.

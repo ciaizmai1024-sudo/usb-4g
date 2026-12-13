@@ -677,6 +677,12 @@ func (c *Controller) available() error {
 	return nil
 }
 
+func (c *Controller) busyForSMS() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lease != nil || c.incoming.State == "ringing"
+}
+
 func (c *Controller) latchFailure() {
 	c.mu.Lock()
 	c.failed = true

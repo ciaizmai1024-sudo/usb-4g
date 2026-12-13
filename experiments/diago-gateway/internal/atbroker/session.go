@@ -30,6 +30,8 @@ type Hub struct {
 	mockSMSTimeout    time.Duration   // zero uses the normal job budget
 	inboundProfile    string          // experimental; immutable once Serve begins
 	inboundSync       bool            // experimental opt-in; schema preparation remains explicit
+	inboundAutoFree   bool            // delete SM slot only after raw PDU is verified in SQLite
+	allowHardwareSend bool            // explicit opt-in for durable hardware SMS outbox
 	Store             *smsstore.Store // set before Serve; nil retains the Phase 1C mock API
 	capabilities      *CapabilityReport
 	historyMu         sync.Mutex
@@ -148,6 +150,7 @@ type session struct {
 	store                   *smsstore.Store
 	inboundProfile          string
 	inboundSync             bool
+	inboundAutoFree         bool
 	inboundEpoch            int64
 	inboundReady            atomic.Bool
 	smsTimeout              time.Duration
@@ -174,7 +177,7 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 		return errors.Join(err, t.Close())
 	}
 	ctx, cancel := context.WithCancel(parent)
-	s := &session{ctx: ctx, cancel: cancel, generation: hex.EncodeToString(entropy[:]), mock: mock, history: &h.sms, smsTimeout: h.mockSMSTimeout, store: h.Store, inboundProfile: h.inboundProfile, inboundSync: h.inboundSync}
+	s := &session{ctx: ctx, cancel: cancel, generation: hex.EncodeToString(entropy[:]), mock: mock, history: &h.sms, smsTimeout: h.mockSMSTimeout, store: h.Store, inboundProfile: h.inboundProfile, inboundSync: h.inboundSync, inboundAutoFree: h.inboundAutoFree}
 	if s.smsTimeout == 0 {
 		s.smsTimeout = 20 * time.Second
 	}
@@ -300,6 +303,14 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 	}
 	h.last, h.ready, h.resync = s.generation, s, false
 	h.mu.Unlock()
+	if s.inboundSync && s.inboundAutoFree {
+		gen := s.generation
+		go func() {
+			rctx, rcancel := context.WithTimeout(ctx, 60*time.Second)
+			defer rcancel()
+			_ = h.ReconcileStoredInbound(rctx, gen)
+		}()
+	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {

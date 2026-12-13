@@ -47,14 +47,23 @@ type smsHistory struct {
 	jobs map[uint64]*smsRecord
 }
 
-// DispatchOutbox claims at most one durable task, inside the current mock
+// DispatchOutbox claims at most one durable task, inside the current
 // generation's scheduler. A failed persistence write never causes replay.
 func (h *Hub) DispatchOutbox(ctx context.Context) error {
+	h.mu.Lock()
+	allowHW := h.allowHardwareSend
+	h.mu.Unlock()
 	s := h.session("")
-	if s == nil || !s.mock || s.store == nil {
+	if s == nil || !(s.mock || allowHW) || s.store == nil {
 		return ErrOffline
 	}
+	if s.controller != nil && s.controller.busyForSMS() {
+		return ErrBusy
+	}
 	return s.queue.do(ctx, false, func(ctx context.Context) error {
+		if s.controller != nil && s.controller.busyForSMS() {
+			return ErrBusy
+		}
 		task, err := s.store.ClaimNext(ctx, s.generation)
 		if err != nil {
 			return err

@@ -42,9 +42,11 @@ type Config struct {
 	DatabasePath     string       `json:"database_path,omitempty"`
 	WebVerifierFile  string       `json:"web_verifier_file,omitempty"`
 	CapabilityProbe  bool         `json:"capability_probe,omitempty"`
-	HistoryProfile   string       `json:"history_profile,omitempty"`
-	SMSReceive       bool         `json:"sms_receive,omitempty"`
-	DatabaseMount    string       `json:"database_mount,omitempty"`
+	HistoryProfile        string       `json:"history_profile,omitempty"`
+	SMSReceive            bool         `json:"sms_receive,omitempty"`
+	SMSAutoDeleteArchived bool         `json:"sms_auto_delete_archived,omitempty"`
+	SMSSend               bool         `json:"sms_send,omitempty"`
+	DatabaseMount         string       `json:"database_mount,omitempty"`
 	DatabaseDevice   string       `json:"database_device,omitempty"`
 	DatabaseUUID     string       `json:"database_uuid,omitempty"`
 	DatabaseWAL      bool         `json:"database_wal,omitempty"`
@@ -248,10 +250,14 @@ func (c *Config) Validate() error {
 	if c.HistoryProfile != "" && (!c.Unified() || c.DatabasePath == "" || c.WebVerifierFile == "" || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(c.HistoryProfile)) {
 		return errors.New("history_profile requires unified mode, private database, verifier and 64 lowercase hex characters")
 	}
-	// Do not expose experimental reception through production configuration
-	// until per-write epoch fencing and generation-atomic completion are proven.
-	if c.SMSReceive {
-		return errors.New("sms_receive is unavailable pending synchronization safety acceptance")
+	if c.SMSReceive && (c.Mode != ModeUSBFS || c.HistoryProfile == "" || c.DatabaseUUID == "" || c.WebVerifierFile == "") {
+		return errors.New("sms_receive requires usbfs mode, history_profile, web_verifier_file and database_uuid")
+	}
+	if c.SMSAutoDeleteArchived && !c.SMSReceive {
+		return errors.New("sms_auto_delete_archived requires sms_receive")
+	}
+	if c.SMSSend && ((c.Mode != ModeUSBFS && c.Mode != ModeMock) || c.DatabasePath == "" || c.WebVerifierFile == "" || (c.Mode == ModeUSBFS && c.DatabaseUUID == "")) {
+		return errors.New("sms_send requires usbfs/mock mode, private database, web_verifier_file and database_uuid")
 	}
 	if c.CapabilityProbe && !c.Unified() {
 		return errors.New("capability_probe requires unified mode")

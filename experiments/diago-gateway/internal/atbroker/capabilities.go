@@ -73,19 +73,21 @@ func (h *Hub) probeCapabilities(ctx context.Context, queries []string, merge boo
 		if h.ReadyGeneration() != s.generation {
 			return CapabilityReport{}, ErrOffline
 		}
-		query, cancel := context.WithTimeout(ctx, 3*time.Second)
+		waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Second)
 		result := CapabilityResult{Command: command}
-		err := s.queue.do(query, false, func(ctx context.Context) error {
+		err := s.queue.do(waitCtx, false, func(qctx context.Context) error {
 			select {
 			case s.controller.gate <- struct{}{}:
 				defer func() { <-s.controller.gate }()
-			case <-ctx.Done():
-				return ctx.Err()
+			case <-qctx.Done():
+				return qctx.Err()
 			}
 			if err := s.controller.available(); err != nil {
 				return err
 			}
-			response, err := s.engine.Exchange(ctx, command)
+			wireCtx, cancelWire := context.WithTimeout(qctx, 3*time.Second)
+			defer cancelWire()
+			response, err := s.engine.Exchange(wireCtx, command)
 			if err != nil {
 				return err
 			}
@@ -113,7 +115,7 @@ func (h *Hub) probeCapabilities(ctx context.Context, queries []string, merge boo
 			}
 			return nil
 		})
-		cancel()
+		cancelWait()
 		if err != nil {
 			return CapabilityReport{}, errors.Join(ErrOffline, err)
 		}

@@ -224,6 +224,7 @@ func (m *Modem) respond(ctx context.Context, cmd string) error {
 		m.call = strings.Replace(m.call, "1,1,4", "1,1,0", 1)
 	case cmd == "ATH" || cmd == "AT+CHUP":
 		m.call = ""
+	case strings.HasPrefix(cmd, "AT+CMGD="):
 	default:
 		final = "ERROR"
 	}

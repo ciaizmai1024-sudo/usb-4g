@@ -86,7 +86,9 @@ func (h *Hub) reconcileInboundPinned(ctx context.Context, profile string, allowS
 	// queue. This barrier runs after their work, and does not clear the gap
 	// if any preceding job failed and fenced this generation.
 	err = s.queue.do(ctx, false, func(ctx context.Context) error {
-		if h.ReadyGeneration() != generation || s.controller.available() != nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.ready != s || !s.engine.Available() || s.ctx.Err() != nil || s.controller.available() != nil {
 			return ErrOffline
 		}
 		return s.store.CompleteInboundScan(ctx, profile, s.inboundEpoch, out.Scan.Job, generation)

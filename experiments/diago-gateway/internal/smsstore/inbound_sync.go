@@ -94,6 +94,19 @@ func (s *Store) InboundSyncState(ctx context.Context, profile string) (needsScan
 	return needs != 0, epoch, nil
 }
 
+// InboundEpochMatches verifies that profile is still in the active scan epoch.
+func (s *Store) InboundEpochMatches(ctx context.Context, profile string, epoch int64) error {
+	if !validInboundProfile(profile) || epoch < 1 {
+		return ErrConflict
+	}
+	var ok int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM inbound_sync WHERE profile=? AND epoch=? AND needs_scan=1`, profile, epoch).Scan(&ok)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrConflict
+	}
+	return err
+}
+
 // CompleteInboundScan can clear only the exact epoch and a newer, complete,
 // generation-bound SM scan. The caller must also ensure all notifications
 // through the scan boundary are durably handled before invoking this method.

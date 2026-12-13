@@ -11,6 +11,34 @@ import (
 
 const diagnosticInterface = 4
 
+// WithDiagnosticClaim temporarily holds Interface 4 without exposing its
+// bytes or fd. The caller may verify AT interoperability via Interface 2.
+// A failed release does not allow re-claim in the same enumeration.
+func (h *USBFSTransport) WithDiagnosticClaim(check func() error) (result error) {
+	if check == nil {
+		return ErrProtocol
+	}
+	child, err := h.openDiagnostic()
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, h.releaseDiagnostic(child)) }()
+	return check()
+}
+
+func (h *USBFSTransport) releaseDiagnostic(child *USBFSTransport) error {
+	h.childMu.Lock()
+	defer h.childMu.Unlock()
+	if child != h.diagnostic || child == nil {
+		return ErrProtocol
+	}
+	if err := child.Close(); err != nil {
+		return err
+	}
+	h.diagnostic = nil
+	return nil
+}
+
 type selectionVerifier func(Device, *os.File, int) (byte, byte, int, error)
 
 // openDiagnostic is intentionally not exposed or wired to the gateway. A future

@@ -139,6 +139,37 @@ func TestDiagnosticSharesEnumerationAndDecodesFragmentedMedia(t *testing.T) {
 	}
 }
 
+func TestClaimOnlyThreeCyclesWithoutDiagnosticIO(t *testing.T) {
+	var claims, releases int
+	h := diagFixture(t, func(_ uintptr, req uintptr, arg unsafe.Pointer) (uintptr, error) {
+		switch req {
+		case claimRequest:
+			if *(*uint32)(arg) == 4 {
+				claims++
+			}
+		case releaseRequest:
+			if *(*uint32)(arg) == 4 {
+				releases++
+			}
+		default:
+			t.Fatal("claim-only test sent data")
+		}
+		return 0, nil
+	})
+	for range 3 {
+		c, err := h.claimDiagnostic(fakeDiagSelection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = h.releaseDiagnostic(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if claims != 3 || releases != 3 {
+		t.Fatal(claims, releases)
+	}
+}
+
 func TestDiagnosticTimeoutDisconnectAndReplacement(t *testing.T) {
 	var mu sync.Mutex
 	removed := false

@@ -200,11 +200,11 @@ const releaseRequest uintptr = 0x80045510
 func classify(err error) error {
 	switch {
 	case errors.Is(err, unix.ENODEV), errors.Is(err, unix.ESHUTDOWN), errors.Is(err, unix.ENOENT):
-		return fmt.Errorf("%w: %v", ErrDisconnected, err)
+		return fmt.Errorf("%w: %w", ErrDisconnected, err)
 	case errors.Is(err, unix.EBUSY), errors.Is(err, unix.EWOULDBLOCK):
-		return fmt.Errorf("%w: %v", ErrBusy, err)
+		return fmt.Errorf("%w: %w", ErrBusy, err)
 	case errors.Is(err, unix.EACCES), errors.Is(err, unix.EPERM):
-		return fmt.Errorf("%w: %v", ErrPermission, err)
+		return fmt.Errorf("%w: %w", ErrPermission, err)
 	case errors.Is(err, unix.ETIMEDOUT):
 		return errors.Join(ErrTimeout, err)
 	case errors.Is(err, unix.EPIPE):

@@ -19,6 +19,7 @@ type Options struct {
 	CMGLPauseAfter int
 	CMGLPause      <-chan struct{}
 	CMGLDropFinal  bool
+	CMGRPDU        string // optional synthetic response body for CMGR tests
 }
 
 type Modem struct {
@@ -202,7 +203,11 @@ func (m *Modem) respond(ctx context.Context, cmd string) error {
 		}()
 		return nil
 	case strings.HasPrefix(cmd, "AT+CMGR=") && m.mode == "0":
-		body = "+CMGR: 0,,28\r\n00400A9121436587090008421020304050230E05000330020163A565366D4B8BD5"
+		pdu := m.options.CMGRPDU
+		if pdu == "" {
+			pdu = "00400A9121436587090008421020304050230E05000330020163A565366D4B8BD5"
+		}
+		body = "+CMGR: 0,,28\r\n" + pdu
 	case strings.HasPrefix(cmd, "ATD") && m.call == "":
 		m.call = `+CLCC: 1,0,0,0,0,"` + strings.TrimSuffix(cmd[3:], ";") + `",129`
 		if m.options.DropDialFinal {

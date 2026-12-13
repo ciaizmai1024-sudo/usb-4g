@@ -55,11 +55,11 @@ func (s *session) routeInboundStored(notice string) {
 			}
 			pdu, err := sms.ParsePDU(record.Raw)
 			if err != nil {
-				return nil
-			} // preserve undecodable raw for later inspection
+				return errors.New("stored inbound PDU cannot be decoded")
+			}
 			if pdu.Type != sms.PDUTypeDeliver {
-				return nil
-			} // report processing is separate
+				return errors.New("stored inbound PDU type is not supported")
+			}
 			persist, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
 			if _, err = s.store.SaveHistoryDelivery(persist, s.inboundProfile, record.Raw, fmt.Sprintf("SM:%d", index)); err != nil {

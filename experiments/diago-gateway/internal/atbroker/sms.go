@@ -263,6 +263,12 @@ func (s *session) routeURC(line string) {
 		s.eventMu.Lock()
 		s.notices++
 		s.eventMu.Unlock()
+		if !s.mock && s.inboundProfile != "" {
+			// No durable direct-PDU path yet. Fence immediately, even if the
+			// continuation never arrives or is malformed.
+			s.requireResync()
+			return
+		}
 		s.pduHeader = strings.SplitN(u, ":", 2)[0]
 		inline := strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
 		if looksLikePDU(inline) {

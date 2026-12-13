@@ -30,7 +30,11 @@ type AudioBridge struct {
 	// without recording or logging speech.
 	downPeak, upPeak       atomic.Int64
 	downFrames, downSilent atomic.Uint64
+	downFills, downDrops   atomic.Uint64
+	bufferedDownlink       bool
 	upFrames, upSilent     atomic.Uint64
+	injectErrors           atomic.Uint64
+	injectFailureHook      func(error, uint64)
 	once                   sync.Once
 	errMu                  sync.Mutex
 	result                 error
@@ -40,14 +44,21 @@ type AudioBridge struct {
 // quiet stream from anything that resembles speech or tone.
 const silenceFrameFloor = 120
 
+// InjectMuteThreshold bounds consecutive injection failures before muting
+// uplink instead of dropping an otherwise working call.
+const InjectMuteThreshold = 5
+
 type BridgeStats struct {
 	PacketsIn, PacketsOut uint64
 	DownPeak              int64
 	DownFrames            uint64
 	DownSilentFrames      uint64
+	DownFillPackets       uint64
+	DownDropPackets       uint64
 	UpPeak                int64
 	UpFrames              uint64
 	UpSilentFrames        uint64
+	InjectErrors          uint64
 }
 
 func observePeak(peak *atomic.Int64, frames, silent *atomic.Uint64, samples []int16) {
@@ -82,7 +93,21 @@ func NewAudioBridge(m *NegotiatedPCMU, d ModemAudio, channel int, closeMedia fun
 func (b *AudioBridge) Stats() BridgeStats {
 	return BridgeStats{PacketsIn: b.packetsIn.Load(), PacketsOut: b.packetsOut.Load(),
 		DownPeak: b.downPeak.Load(), DownFrames: b.downFrames.Load(), DownSilentFrames: b.downSilent.Load(),
-		UpPeak: b.upPeak.Load(), UpFrames: b.upFrames.Load(), UpSilentFrames: b.upSilent.Load()}
+		DownFillPackets: b.downFills.Load(), DownDropPackets: b.downDrops.Load(),
+		UpPeak: b.upPeak.Load(), UpFrames: b.upFrames.Load(), UpSilentFrames: b.upSilent.Load(),
+		InjectErrors: b.injectErrors.Load()}
+}
+
+// SetBufferedDownlink separates bursty modem capture from the paced RTP writer.
+// Enable only for a writer that supplies its own 20ms clock. Call before Run.
+func (b *AudioBridge) SetBufferedDownlink(enabled bool) {
+	b.bufferedDownlink = enabled
+}
+
+// SetInjectFailureHook receives every injection failure together with the
+// running total. After InjectMuteThreshold consecutive errors, uplink mutes.
+func (b *AudioBridge) SetInjectFailureHook(hook func(err error, total uint64)) {
+	b.injectFailureHook = hook
 }
 func (b *AudioBridge) setErr(e error) {
 	if e == nil {
@@ -104,10 +129,26 @@ func (b *AudioBridge) Run(ctx context.Context) error {
 	}
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errs := make(chan error, 2)
+	errs := make(chan error, 3)
 	go func() { errs <- b.uplink(run) }()
-	go func() { errs <- b.downlink(run) }()
 	remaining := 2
+	if b.bufferedDownlink {
+		q := newDownlinkQueue()
+		go func() {
+			errs <- b.captureDownlink(run, func(frame downlinkFrame) error {
+				if q.push(frame) {
+					b.downDrops.Add(1)
+				}
+				return nil
+			})
+		}()
+		go func() { errs <- b.playDownlink(run, q) }()
+		remaining++
+	} else {
+		go func() {
+			errs <- b.captureDownlink(run, func(frame downlinkFrame) error { return b.sendDownlink(run, frame) })
+		}()
+	}
 	select {
 	case first := <-errs:
 		b.setErr(first)
@@ -136,6 +177,7 @@ func (b *AudioBridge) Run(ctx context.Context) error {
 	return b.failure()
 }
 func (b *AudioBridge) uplink(ctx context.Context) error {
+	muted, consecutive := false, uint64(0)
 	packet := make([]byte, media.RTPBufSize)
 	var pcm [320]byte
 	var samples [160]int16
@@ -164,21 +206,33 @@ func (b *AudioBridge) uplink(ctx context.Context) error {
 		if !b.up.process(inject[:], samples[:]) {
 			return errors.New("invalid uplink conversion")
 		}
-		observePeak(&b.upPeak, &b.upFrames, &b.upSilent, inject[:])
-		if err = b.modem.Inject(ctx, inject[:]); err != nil {
-			if ctx.Err() != nil {
-				return nil
+		if !muted {
+			observePeak(&b.upPeak, &b.upFrames, &b.upSilent, inject[:])
+			if injectErr := b.modem.Inject(ctx, inject[:]); injectErr != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				consecutive++
+				total := b.injectErrors.Add(1)
+				if b.injectFailureHook != nil {
+					b.injectFailureHook(injectErr, total)
+				}
+				if consecutive >= InjectMuteThreshold {
+					muted = true
+				}
+				continue
 			}
-			return fmt.Errorf("modem inject: %w", err)
+			consecutive = 0
 		}
 	}
 }
-func (b *AudioBridge) downlink(ctx context.Context) error {
+
+type downlinkFrame [160]int16
+
+func (b *AudioBridge) captureDownlink(ctx context.Context, emit func(downlinkFrame) error) error {
 	var stereo [640]int16
 	var mono [320]int16
-	var samples [160]int16
-	var pcm [320]byte
-	var packet [160]byte
+	var samples downlinkFrame
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
@@ -200,22 +254,31 @@ func (b *AudioBridge) downlink(ctx context.Context) error {
 		if !b.down.process(samples[:], mono[:]) {
 			return errors.New("invalid downlink conversion")
 		}
-		for i, s := range samples {
-			binary.LittleEndian.PutUint16(pcm[i*2:], uint16(s))
-		}
-		if err = EncodePCMU(packet[:], pcm[:]); err != nil {
+		if err := emit(samples); err != nil {
 			return err
 		}
-		n, err = b.media.Writer.Write(packet[:])
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("RTP write: %w", err)
-		}
-		if n != len(packet) {
-			return io.ErrShortWrite
-		}
-		b.packetsOut.Add(1)
 	}
+}
+
+func (b *AudioBridge) sendDownlink(ctx context.Context, samples downlinkFrame) error {
+	var pcm [320]byte
+	var packet [160]byte
+	for i, s := range samples {
+		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(s))
+	}
+	if err := EncodePCMU(packet[:], pcm[:]); err != nil {
+		return err
+	}
+	n, err := b.media.Writer.Write(packet[:])
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("RTP write: %w", err)
+	}
+	if n != len(packet) {
+		return io.ErrShortWrite
+	}
+	b.packetsOut.Add(1)
+	return nil
 }

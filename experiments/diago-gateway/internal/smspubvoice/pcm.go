@@ -52,7 +52,7 @@ func (d *Decoder) Feed(chunk []byte) []Record {
 		}
 		typ, sub := binary.LittleEndian.Uint16(b[8:]), binary.LittleEndian.Uint16(b[10:])
 		if !d.synced {
-			known := isPCM(typ, sub) && n == 3216 || typ == 65535 && sub == 0 && n == 27
+			known := isPCM(typ, sub) && acceptedPCMLength(n-16) || typ == 65535 && sub == 0 && n == 27
 			known = known || d.NativeReplies && typ == 42 && (sub == 9320 || sub == 9322) && n == 24
 			if !known {
 				if len(b) < n+16 {
@@ -91,8 +91,13 @@ type Extractor struct {
 	Frames, Gaps   uint64
 }
 
+// acceptedPCMLength accepts both full 3200-byte VoLTE wideband voice records
+// and half-length 1600-byte narrowband IVR voice records (e.g. 10010 / 10086),
+// where signal occupies bytes 0..640 at the same 20ms cadence.
+func acceptedPCMLength(n int) bool { return n == 3200 || n == 1600 }
+
 func (e *Extractor) PCM(r Record) []byte {
-	if !isPCM(r.Type, r.Sub) || len(r.Payload) != 3200 {
+	if !isPCM(r.Type, r.Sub) || !acceptedPCMLength(len(r.Payload)) {
 		return nil
 	}
 	if !e.locked {

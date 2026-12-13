@@ -11,7 +11,9 @@ type decimator struct {
 }
 
 func newDecimator(rate int) *decimator {
-	const cutoff = 1700.0
+	// Each direction has a different output rate. A 1.7kHz cutoff is
+	// appropriate for 4kHz modem injection, not 8kHz SIP playback.
+	cutoff := float64(rate) * (0.425 / 2)
 	d := &decimator{}
 	sum := 0.0
 	for i := range d.coeff {

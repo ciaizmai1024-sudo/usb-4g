@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -323,5 +324,61 @@ func TestAudioBridgeEnergyTelemetry(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("cleanup timeout")
+	}
+}
+
+type failingInjectModem struct {
+	*channelModem
+	mu       sync.Mutex
+	attempts uint64
+}
+
+func (m *failingInjectModem) Inject(context.Context, []int16) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.attempts++
+	return errors.New("diagnostic write timed out")
+}
+
+func (m *failingInjectModem) attemptsSeen() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.attempts
+}
+
+func TestAudioBridgeKeepsCallAliveAfterInjectFailures(t *testing.T) {
+	wire := &channelMedia{in: make(chan []byte, 24), out: make(chan []byte, 24), closed: make(chan struct{})}
+	inner := &channelModem{capture: make(chan []int16, 24), inject: make(chan []int16, 1), closed: make(chan struct{})}
+	modem := &failingInjectModem{channelModem: inner}
+	for range 20 {
+		wire.in <- make([]byte, 160)
+		inner.capture <- make([]int16, 640)
+	}
+	b, err := NewAudioBridge(&NegotiatedPCMU{Reader: wire, Writer: wire}, modem, 0, wire.Close)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hooks atomic.Uint64
+	b.SetInjectFailureHook(func(error, uint64) { hooks.Add(1) })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- b.Run(ctx) }()
+	deadline := time.After(3 * time.Second)
+	for i := 0; i < 20; i++ {
+		select {
+		case <-wire.out:
+		case <-deadline:
+			t.Fatalf("only %d packets delivered, inject attempts %d", i, modem.attemptsSeen())
+		}
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("bridge ended with %v", err)
+	}
+	if got := modem.attemptsSeen(); got != InjectMuteThreshold {
+		t.Fatalf("inject attempts = %d, want %d", got, InjectMuteThreshold)
+	}
+	if got := b.Stats().InjectErrors; got != InjectMuteThreshold || hooks.Load() != InjectMuteThreshold {
+		t.Fatalf("stats = %+v hooks = %d", b.Stats(), hooks.Load())
 	}
 }

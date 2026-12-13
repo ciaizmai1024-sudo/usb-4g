@@ -1151,6 +1151,10 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 		return
 	}
 	bridgeStarted = true
+	bridge.SetBufferedDownlink(r.cfg.Mode == modeRealModem || r.hardwareVoiceConfigured())
+	bridge.SetInjectFailureHook(func(err error, total uint64) {
+		r.log.Warn("uplink inject error", "total", total, "err", errDetail(err))
+	})
 	stopProgress := r.startMediaProgressLogger(callCtx, adapted, bridge)
 	began := time.Now()
 	runErr := r.runIncomingBridge(callCtx, cancelCall, bridge)
@@ -1161,15 +1165,17 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	rx, tx := adapted.RTPStats()
 	r.log.Info("incoming media summary", "rtp_rx", rx, "rtp_tx", tx,
 		"bridge_in", stats.PacketsIn, "bridge_out", stats.PacketsOut,
-		"capture_peak", stats.DownPeak, "inject_peak", stats.UpPeak,
+		"rtp_fills", stats.DownFillPackets, "playout_drops", stats.DownDropPackets,
+		"capture_peak", stats.DownPeak, "inject_peak", stats.UpPeak, "inject_errors", stats.InjectErrors,
 		"dialog_ended", dialog.Context().Err() != nil, "ended_cleanly", runErr == nil)
 	r.packetsIn.Add(stats.PacketsIn)
 	r.packetsOut.Add(stats.PacketsOut)
 	r.lastCall.Store(map[string]any{
 		"direction": "incoming", "seconds": time.Since(began).Round(time.Millisecond).String(),
 		"rtp_in": stats.PacketsIn, "rtp_out": stats.PacketsOut, "rtp_rx": rx, "rtp_tx": tx,
-		"capture_peak": stats.DownPeak, "capture_silent": stats.DownSilentFrames,
-		"inject_peak": stats.UpPeak, "inject_silent": stats.UpSilentFrames,
+		"rtp_fills": stats.DownFillPackets, "playout_drops": stats.DownDropPackets,
+		"capture_peak": stats.DownPeak, "capture_silent": stats.DownSilentFrames, "capture_frames": stats.DownFrames,
+		"inject_peak": stats.UpPeak, "inject_silent": stats.UpSilentFrames, "inject_errors": stats.InjectErrors,
 		"ended_cleanly": runErr == nil, "capture_channel": r.cfg.Audio.CaptureChannel,
 	})
 	if runErr != nil && (errors.Is(runErr, gateway.ErrMediaRecovery) || !errors.Is(runErr, context.Canceled)) {
@@ -1192,8 +1198,9 @@ func (r *gatewayRuntime) startMediaProgressLogger(ctx context.Context, adapted *
 				s := bridge.Stats()
 				r.log.Info("call media progress", "rtp_rx", rx, "rtp_tx", tx,
 					"bridge_in", s.PacketsIn, "bridge_out", s.PacketsOut,
+					"rtp_fills", s.DownFillPackets, "playout_drops", s.DownDropPackets,
 					"capture_peak", s.DownPeak, "capture_silent_frames", s.DownSilentFrames,
-					"inject_peak", s.UpPeak, "inject_silent_frames", s.UpSilentFrames)
+					"inject_peak", s.UpPeak, "inject_silent_frames", s.UpSilentFrames, "inject_errors", s.InjectErrors)
 			case <-stop:
 				return
 			case <-ctx.Done():
@@ -1373,6 +1380,10 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 				_ = modem.Close()
 				return fmt.Errorf("audio bridge: %w", err)
 			}
+			bridge.SetBufferedDownlink(r.cfg.Mode == modeRealModem || r.hardwareVoiceConfigured())
+			bridge.SetInjectFailureHook(func(err error, total uint64) {
+				r.log.Warn("uplink inject error", "total", total, "err", errDetail(err))
+			})
 			stopProgress := r.startMediaProgressLogger(run, adapted, bridge)
 			began := time.Now()
 			runErr := r.runOutgoingBridge(run, bridge)
@@ -1386,11 +1397,14 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 				"seconds":         time.Since(began).Round(time.Millisecond).String(),
 				"rtp_in":          stats.PacketsIn,
 				"rtp_out":         stats.PacketsOut,
+				"rtp_fills":       stats.DownFillPackets,
+				"playout_drops":   stats.DownDropPackets,
 				"capture_peak":    stats.DownPeak,
 				"capture_silent":  stats.DownSilentFrames,
 				"capture_frames":  stats.DownFrames,
 				"inject_peak":     stats.UpPeak,
 				"inject_silent":   stats.UpSilentFrames,
+				"inject_errors":   stats.InjectErrors,
 				"ended_cleanly":   runErr == nil,
 				"capture_channel": r.cfg.Audio.CaptureChannel,
 			})

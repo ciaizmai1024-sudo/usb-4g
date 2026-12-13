@@ -8,6 +8,7 @@
 - **修复**：
   - 在 `gateway.go` 呼出 `d.Answer(...)` 与呼入 `r.diagoServer.Invite(...)` 均启用 `RTPNAT: media.RTPNATSymetric`，从首包 RTP 自动锁存真实局域网 NAT 源端口（如 `172.22.22.180:<port>`）回传下行语音。
   - `contactTarget` 在客户端注册 `Contact` 位于非直达网段而 `REGISTER` 实际源 IP（`binding.Received`）属于允许的 `lan_cidrs` 时，回退使用实测可达的 `Received` 地址投递呼入 `INVITE`。
+  - **10010 / 10086 窄带客服 IVR 语音兼容与独立下行播放**：`internal/smspubvoice/pcm.go` 同时接收 3200 字节宽带（VoLTE）与 1600 字节半长窄带（客服 IVR）PCM 记录；`downlink_playout.go` + `audio_bridge.go` 将 USB 诊断口抓取与 Diago 20ms RTP 发送时钟解耦（40ms 预缓冲、8 帧上限、欠载 5ms 淡入淡出静音补偿），并将下行 16kHz->8kHz FIR 低通截止频率提升至 3.4kHz，解决客服电话 `rtp_out=0` 无声及窄带跳帧慢放问题。
 
 ## 2. 短信实时接收与已校验 SIM 槽位自动释放
 
@@ -34,7 +35,7 @@
   - 备份 SHA-256：`c4dc30bfba526219e9bd62d27ef71e28ff736e089eb4500d82b96915e8867548`（`backup_integrity=ok`）
   - 生产库 `/mnt/mmcblk0p19/usb4g/gateway.db` 已通过 `usb4g-db-prepare -confirm-offline-v4` 升至 `schema=4`，`db-check` 为 `ok`。
 - **线上发布目录**：`/mnt/mmcblk0p19/usb4g/releases/phase6-realtime-sms-voice/`
-  - `usb4gd` SHA-256：`31400f7b2332a83c5e8f2cae4d1a481419149c8bb7a9b9a852078d41c080a9e3`（与 `/proc/$(pidof usb4gd)/exe` 一致）
+  - `usb4gd` SHA-256：`fe9cd81438057a08bba9b07e682304862d4148e4cb2c7a960a9fcba321e3398f`（与 `/proc/$(pidof usb4gd)/exe` 一致）
   - `usb4g-db-prepare` SHA-256：`522985d217d8f1a8353484fe20e378d3de65adfc02d13f1d79fb5e6b57423c0f`
   - 配置：`config.json`（`0600`，开启 `voice_service.enabled`、`sms_receive`、`sms_auto_delete_archived`、`sms_send`）
 - **运行态实证**：

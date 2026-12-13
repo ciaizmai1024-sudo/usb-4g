@@ -40,6 +40,38 @@ func TestPCMFragmentsAndMirrors(t *testing.T) {
 		}
 	}
 }
+func TestExtractorAcceptsObservedHalfLengthVoiceRecord(t *testing.T) {
+	half := make([]byte, 1600)
+	for i := 0; i < 320; i++ {
+		binary.LittleEndian.PutUint16(half[2*i:], uint16(int16(i)))
+	}
+	e := Extractor{Channel: "stereo"}
+	audio := e.PCM(Record{Type: 0x19, Sub: 0xa6c, Timestamp: 656, Payload: half})
+	if len(audio) != 1280 || e.Frames != 1 {
+		t.Fatalf("len=%d frames=%d", len(audio), e.Frames)
+	}
+	for i := 0; i < 320; i++ {
+		if int16(binary.LittleEndian.Uint16(audio[4*i:])) != int16(i) || binary.LittleEndian.Uint16(audio[4*i+2:]) != 0 {
+			t.Fatalf("sample %d: %v", i, audio[4*i:4*i+4])
+		}
+	}
+	if e.PCM(Record{Type: 0x19, Sub: 0xa6c, Timestamp: 1310, Payload: make([]byte, 1000)}) != nil || e.Frames != 1 {
+		t.Fatalf("an unknown payload length was accepted: frames=%d", e.Frames)
+	}
+}
+
+func TestDecoderResyncsOnIsolatedHalfLengthRecord(t *testing.T) {
+	var d Decoder
+	d.Feed(wire(1, 0x19, 0xa6c, 656, samples()[:1600]))
+	b := wire(9, 0x19, 0xa6c, 4*656, samples()[:1600])
+	if got := d.Feed(b[:100]); len(got) != 0 {
+		t.Fatal("accepted a truncated voice record")
+	}
+	got := d.Feed(b[100:])
+	if len(got) != 1 || got[0].Timestamp != 4*656 || !bytes.Equal(got[0].Payload, b[16:]) {
+		t.Fatal("lost final voice record waiting for a later header")
+	}
+}
 func TestPCMGapDuplicateAndClockWrap(t *testing.T) {
 	e := Extractor{Channel: "1"}
 	r := Record{0x19, 0xa6c, 0xfffffff0, samples()}

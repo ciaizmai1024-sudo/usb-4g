@@ -23,7 +23,11 @@ DSLN 真机通过统一 Broker 只读查得 SIM ready、PDU 模式、CPMS 与 CN
 
 细节见 [真机只读实测](phase2a-immortalwrt.md) 和 [Phase 2 短信/Web 预览](phase2-sms-web.md)。尚未达到真实短信 V0.1 发布门槛。
 
-## Phase 4B 增量证据
+## Phase 4C 真机证据
+
+同一 USB 枚举与 Broker generation 下，Interface 4 三次 claim/release，九次 Interface 2 `AT` 均返回 `OK`；未向 4 发数据。生产 LAN SIP 已通过 Digest 注册/注销，只注册，真实语音和 Interface 4 媒体仍未启用。详见 [Phase 4C 验收](phase4c-usbfs-sip.md)。
+
+## Phase 4B 增量证据（当时的离线状态）
 
 | 功能 | 已验证 | 未启用 / 未证明 |
 | --- | --- | --- |

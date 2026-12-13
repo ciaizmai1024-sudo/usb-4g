@@ -9,10 +9,12 @@ import (
 	"time"
 	"unicode"
 
+	"example.com/usb4g/diago-gateway/internal/atcore"
 	"example.com/usb4g/diago-gateway/internal/sms"
 )
 
 var historySM = regexp.MustCompile(`^\+CPMS:\s*"SM",\s*\d+,\s*\d+,`)
+var errHistoryStore = errors.New("history persistence failed")
 
 type HistoryImportResult struct {
 	Records         int    `json:"records"`
@@ -33,18 +35,23 @@ type HistoryImportResult struct {
 	Unread          int    `json:"original_unread"`
 	Read            int    `json:"original_read"`
 	ImportStatus    string `json:"import_status"`
+	FailureReason   string `json:"failure_reason,omitempty"`
 	ReportStatus    string `json:"report_status"`
 	BackupStatus    string `json:"backup_status"`
 	BackupPath      string `json:"backup_path,omitempty"`
 	BackupSHA256    string `json:"backup_sha256,omitempty"`
 }
 
-// ImportHistory reads SM only, with explicit authorization for the potential
-// unread-to-read side effect of CMGL. It never selects a storage or SMS mode
-// and never deletes. This internal method is not exposed to HTTP or the CLI.
-// Callers must separately authorize a real-device invocation.
-func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool) (HistoryImportResult, error) {
-	var result HistoryImportResult
+type historyGroup struct {
+	total              int
+	seq                map[int]bool
+	ambiguous, chinese bool
+}
+
+// ImportHistory holds one broker transaction for CMGL. Each complete response
+// record is durably committed before decoding and before the next is handled.
+// Disconnect or timeout never causes an automatic replay.
+func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool) (result HistoryImportResult, retErr error) {
 	if !allowRead {
 		return result, errors.New("history reading requires explicit authorization")
 	}
@@ -61,7 +68,111 @@ func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool)
 		return result, err
 	}
 	result.Job = job
-	var records []sms.HistoryRecord
+	result.BackupStatus = "backup_pending"
+	complete := false
+	defer func() {
+		if !complete {
+			result.FailureReason = "scan_incomplete"
+			if errors.Is(retErr, errHistoryStore) {
+				result.FailureReason = "persistence_failed"
+			}
+			persist, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			if e := s.store.InterruptHistory(persist, job, s.generation); e != nil {
+				result.FailureReason = "persistence_failed"
+				retErr = errors.Join(retErr, errors.New("could not mark history job incomplete"))
+			}
+		}
+	}()
+	groups := map[string]*historyGroup{}
+	seenSlots := map[int]bool{}
+	pendingIndex, pendingStatus := -1, -1
+	stream := func(line string) error {
+		if i, status, ok := sms.ParseHistoryHeader(line); ok {
+			if pendingIndex >= 0 {
+				return errors.New("history record missing PDU")
+			}
+			if seenSlots[i] {
+				return errors.New("duplicate history slot in scan")
+			}
+			seenSlots[i] = true
+			pendingIndex, pendingStatus = i, status
+			return nil
+		}
+		if pendingIndex < 0 || strings.HasPrefix(strings.ToUpper(line), "+CMGL:") {
+			return errors.New("invalid history response framing")
+		}
+		record := sms.HistoryRecord{Index: pendingIndex, Status: pendingStatus, Raw: line}
+		pendingIndex = -1
+		// A transport failure can cancel the broker context while response lines
+		// are queued. Preserve already-complete records using an independent bound.
+		persist, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		exists, err := s.store.HasHistoryRecord(persist, profile, "SM", record.Index, record.Raw)
+		if err != nil {
+			return errors.Join(errHistoryStore, err)
+		}
+		if err = s.store.RecordHistoryRaw(persist, job, s.generation, record); err != nil {
+			return errors.Join(errHistoryStore, err)
+		}
+		result.Records++
+		if exists {
+			result.Duplicates++
+		} else {
+			result.NewRecords++
+		}
+		if record.Status == 0 {
+			result.Unread++
+		} else if record.Status == 1 {
+			result.Read++
+		}
+		p, err := sms.ParsePDU(record.Raw)
+		if err != nil {
+			result.DecodeFailed++
+			return nil
+		}
+		if err = s.store.MarkHistoryDecoded(persist, profile, "SM", record.Index, record.Raw); err != nil {
+			return errors.Join(errHistoryStore, err)
+		}
+		result.Decoded++
+		switch p.Encoding {
+		case sms.EncodingGSM7:
+			result.GSM7++
+		case sms.EncodingUCS2:
+			result.UCS2++
+		case sms.Encoding8Bit:
+			result.Binary++
+		}
+		if p.Type != sms.PDUTypeDeliver {
+			return nil
+		}
+		result.Deliveries++
+		chinese := strings.ContainsFunc(p.Text, func(r rune) bool { return unicode.Is(unicode.Han, r) })
+		if c := p.Concatenation; c != nil && c.Total > 1 {
+			key := fmt.Sprintf("%q/%q/%t/%d/%d/%s/%d", p.Sender, p.SMSC, c.WideReference, c.Reference, c.Total, p.Encoding, p.Timestamp.UnixMilli())
+			g := groups[key]
+			if g == nil {
+				g = &historyGroup{total: int(c.Total), seq: map[int]bool{}}
+				groups[key] = g
+			}
+			seq := int(c.Sequence)
+			if seq < 1 || seq > g.total || g.seq[seq] {
+				g.ambiguous = true
+			}
+			g.seq[seq] = true
+			g.chinese = g.chinese || chinese
+		} else if chinese {
+			result.ChineseMessages++
+		}
+		saved, err := s.store.SaveHistoryDelivery(persist, profile, record.Raw, fmt.Sprintf("SM:%d", record.Index))
+		if err != nil {
+			return errors.Join(errHistoryStore, err)
+		}
+		if saved {
+			result.SavedMessages++
+		}
+		return nil
+	}
 	query, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	err = s.queue.do(query, false, func(ctx context.Context) error {
@@ -88,92 +199,15 @@ func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool)
 		if storage.Final != "OK" || len(storage.Lines) != 1 || !historySM.MatchString(strings.TrimSpace(storage.Lines[0])) {
 			return errors.New("history requires current SM read storage")
 		}
-		response, err := s.engine.Exchange(ctx, "AT+CMGL=4")
+		response, err := s.engine.Execute(ctx, atcore.Request{Command: "AT+CMGL=4", OnResponseLine: stream})
 		if err != nil {
 			return err
 		}
-		if response.Final != "OK" {
-			return errors.New("history scan failed")
+		if response.Final != "OK" || pendingIndex >= 0 {
+			return errors.New("history scan incomplete")
 		}
-		records, err = sms.ParseHistoryRecords(response.Lines)
-		return err
+		return nil
 	})
-	if err != nil {
-		return result, err
-	}
-	type group struct {
-		total     int
-		seq       map[int]bool
-		ambiguous bool
-		chinese   bool
-	}
-	groups := map[string]*group{}
-	result.BackupStatus = "backup_pending"
-	for _, record := range records {
-		if h.ReadyGeneration() != s.generation {
-			return result, ErrOffline
-		}
-		exists, e := s.store.HasHistoryRecord(ctx, profile, "SM", record.Index, record.Raw)
-		if e != nil {
-			return result, e
-		}
-		if err = s.store.RecordHistory(ctx, job, s.generation, record); err != nil {
-			return result, err
-		}
-		result.Records++
-		if exists {
-			result.Duplicates++
-		} else {
-			result.NewRecords++
-		}
-		if record.Status == 0 {
-			result.Unread++
-		} else if record.Status == 1 {
-			result.Read++
-		}
-		if record.DecodeError || record.Parsed == nil {
-			result.DecodeFailed++
-			continue
-		}
-		result.Decoded++
-		switch record.Parsed.Encoding {
-		case sms.EncodingGSM7:
-			result.GSM7++
-		case sms.EncodingUCS2:
-			result.UCS2++
-		case sms.Encoding8Bit:
-			result.Binary++
-		}
-		if record.Parsed.Type != sms.PDUTypeDeliver {
-			continue
-		}
-		result.Deliveries++
-		p := record.Parsed
-		chinese := strings.ContainsFunc(p.Text, func(r rune) bool { return unicode.Is(unicode.Han, r) })
-		if c := p.Concatenation; c != nil && c.Total > 1 {
-			key := fmt.Sprintf("%q/%q/%t/%d/%d/%s/%d", p.Sender, p.SMSC, c.WideReference, c.Reference, c.Total, p.Encoding, p.Timestamp.UnixMilli())
-			g := groups[key]
-			if g == nil {
-				g = &group{total: int(c.Total), seq: map[int]bool{}}
-				groups[key] = g
-			}
-			seq := int(c.Sequence)
-			if seq < 1 || seq > g.total || g.seq[seq] {
-				g.ambiguous = true
-			}
-			g.seq[seq] = true
-			g.chinese = g.chinese || chinese
-		} else if chinese {
-			result.ChineseMessages++
-		}
-		saved, saveErr := s.store.SaveHistoryDelivery(ctx, profile, record.Raw, fmt.Sprintf("SM:%d", record.Index))
-		if saveErr != nil {
-			return result, saveErr
-		}
-		if saved {
-			result.SavedMessages++
-		}
-	}
 	for _, g := range groups {
 		result.LongTotal++
 		if !g.ambiguous && len(g.seq) == g.total {
@@ -185,11 +219,15 @@ func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool)
 			result.LongIncomplete++
 		}
 	}
+	if err != nil {
+		return result, err
+	}
 	if h.ReadyGeneration() != s.generation {
 		return result, ErrOffline
 	}
 	if err = s.store.FinishHistory(ctx, job, s.generation); err != nil {
-		return result, err
+		return result, errors.Join(errHistoryStore, err)
 	}
+	complete = true
 	return result, nil
 }

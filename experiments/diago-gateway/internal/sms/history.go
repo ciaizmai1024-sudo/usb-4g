@@ -16,6 +16,20 @@ type HistoryRecord struct {
 	DecodeError bool         `json:"decode_error"`
 }
 
+// ParseHistoryHeader parses a CMGL header without consuming or decoding PDU data.
+func ParseHistoryHeader(line string) (index, status int, ok bool) {
+	m := cmglHeader.FindStringSubmatch(strings.TrimSpace(line))
+	if m == nil {
+		return 0, 0, false
+	}
+	i, e1 := strconv.Atoi(m[1])
+	s, e2 := strconv.Atoi(m[2])
+	if e1 != nil || e2 != nil || i < 0 || i > 65535 || s < 0 || s > 4 {
+		return 0, 0, false
+	}
+	return i, s, true
+}
+
 // ParseHistoryRecords parses a completed PDU-mode CMGL response without
 // discarding syntactically valid but undecodable records. It performs no AT
 // I/O and cannot establish whether the modem's list was complete. The caller

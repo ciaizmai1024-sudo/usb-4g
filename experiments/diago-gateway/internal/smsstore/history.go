@@ -46,15 +46,40 @@ func (s *Store) FinishHistory(ctx context.Context, job int64, generation string)
 	return nil
 }
 
+// InterruptHistory marks an unfinished job incomplete without replaying it.
+func (s *Store) InterruptHistory(ctx context.Context, job int64, generation string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE history_jobs SET state='incomplete' WHERE id=? AND generation=? AND state='running'`, job, generation)
+	return err
+}
+
+// MarkHistoryDecoded updates the decode state only after raw bytes were committed.
+func (s *Store) MarkHistoryDecoded(ctx context.Context, profile, storage string, slot int, raw string) error {
+	fingerprint, _, err := historyFingerprint(raw)
+	if err != nil {
+		return err
+	}
+	r, err := s.db.ExecContext(ctx, `UPDATE history_records SET decode_state='decoded' WHERE profile=? AND storage=? AND slot=? AND fingerprint=?`, profile, storage, slot, fingerprint)
+	if err != nil {
+		return err
+	}
+	n, err := r.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
 // HasHistoryRecord checks exact position and PDU fingerprint without exposing PDU.
 func (s *Store) HasHistoryRecord(ctx context.Context, profile, storage string, slot int, raw string) (bool, error) {
-	wire, err := hex.DecodeString(raw)
+	fingerprint, _, err := historyFingerprint(raw)
 	if err != nil {
-		return false, errors.New("invalid history PDU")
+		return false, err
 	}
-	sum := sha256.Sum256(wire)
 	var exists int
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM history_records WHERE profile=? AND storage=? AND slot=? AND fingerprint=?)`, profile, storage, slot, hex.EncodeToString(sum[:])).Scan(&exists)
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM history_records WHERE profile=? AND storage=? AND slot=? AND fingerprint=?)`, profile, storage, slot, fingerprint).Scan(&exists)
 	return exists != 0, err
 }
 
@@ -64,19 +89,41 @@ func (s *Store) HasHistoryRecord(ctx context.Context, profile, storage string, s
 // cannot prove it is the same physical message after an unobserved replacement.
 // No result from this API permits deletion.
 func (s *Store) RecordHistory(ctx context.Context, job int64, generation string, record sms.HistoryRecord) error {
+	return s.recordHistory(ctx, job, generation, record, true)
+}
+
+// RecordHistoryRaw commits a complete raw response record before any decoding.
+func (s *Store) RecordHistoryRaw(ctx context.Context, job int64, generation string, record sms.HistoryRecord) error {
+	return s.recordHistory(ctx, job, generation, record, false)
+}
+
+func historyFingerprint(raw string) (string, string, error) {
+	if raw == "" || len(raw) > 1024 {
+		return "", "", errors.New("invalid history PDU size")
+	}
+	wire, err := hex.DecodeString(raw)
+	canonical := strings.ToUpper(raw)
+	if err != nil {
+		wire = append([]byte("invalid-hex\x00"), []byte(raw)...)
+		canonical = raw
+	}
+	sum := sha256.Sum256(wire)
+	return hex.EncodeToString(sum[:]), canonical, nil
+}
+
+func (s *Store) recordHistory(ctx context.Context, job int64, generation string, record sms.HistoryRecord, decode bool) error {
 	if job <= 0 || record.Index < 0 || record.Index > 65535 || record.Status < 0 || record.Status > 4 || len(record.Raw) > 1024 {
 		return errors.New("invalid history record")
 	}
-	wire, err := hex.DecodeString(record.Raw)
-	if err != nil || len(wire) == 0 {
-		return errors.New("invalid history PDU framing")
+	fingerprint, pdu, err := historyFingerprint(record.Raw)
+	if err != nil {
+		return err
 	}
-	pdu := strings.ToUpper(record.Raw)
-	digest := sha256.Sum256(wire)
-	fingerprint := hex.EncodeToString(digest[:])
-	state := "decoded"
-	if _, err = sms.ParsePDU(pdu); err != nil {
-		state = "decode_error"
+	state := "decode_error"
+	if decode {
+		if _, e := sms.ParsePDU(pdu); e == nil {
+			state = "decoded"
+		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

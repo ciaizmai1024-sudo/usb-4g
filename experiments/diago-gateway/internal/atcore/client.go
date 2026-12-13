@@ -48,6 +48,9 @@ type Request struct {
 	// AllowPostConnectOK is restricted to voice ATD callers which have evidence
 	// that this modem may emit one immediate duplicate OK after CONNECT.
 	AllowPostConnectOK bool
+	// OnResponseLine runs in the command goroutine, outside reader locks.
+	// Already received lines are drained before returning a transport error.
+	OnResponseLine func(string) error
 }
 
 type Response struct {
@@ -71,6 +74,7 @@ type transaction struct {
 	allowPostConnectOK bool
 	urcFinals          map[string]struct{}
 	wake               chan struct{}
+	streamAck          chan struct{} // bounded backpressure for streamed lines
 }
 
 type Engine struct {
@@ -141,6 +145,9 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 	if len(request.PromptData) > 4096 {
 		return Response{}, errors.New("prompt payload exceeds limit")
 	}
+	if request.OnResponseLine != nil && request.ExpectPrompt {
+		return Response{}, errors.New("streaming prompt transactions are unsupported")
+	}
 	if request.SendCtrlZ && !request.ExpectPrompt {
 		return Response{}, errors.New("Ctrl-Z requires an explicit prompt command")
 	}
@@ -164,6 +171,9 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 	}
 	tx := &transaction{command: request.Command, expectPrompt: request.ExpectPrompt,
 		allowPostConnectOK: request.AllowPostConnectOK, urcFinals: urcFinals, wake: make(chan struct{}, 1)}
+	if request.OnResponseLine != nil {
+		tx.streamAck = make(chan struct{}, 1)
+	}
 	e.feedMu.Lock()
 	e.mu.Lock()
 	if e.closed || e.failed != nil {
@@ -221,7 +231,7 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 		}
 		promptSent = true
 	}
-	response, err := e.waitFinal(ctx, tx)
+	response, err := e.waitFinal(ctx, tx, request.OnResponseLine)
 	if err != nil {
 		failure := e.abort(tx, err)
 		e.mu.Lock()
@@ -272,13 +282,29 @@ func (e *Engine) waitPromptOrFinal(ctx context.Context, tx *transaction) (bool, 
 	}
 }
 
-func (e *Engine) waitFinal(ctx context.Context, tx *transaction) (Response, error) {
+func (e *Engine) waitFinal(ctx context.Context, tx *transaction, onLine func(string) error) (Response, error) {
+	consumed := 0
+	var stopped error
 	for {
 		e.mu.Lock()
+		if onLine != nil && consumed < len(tx.lines) {
+			line := tx.lines[consumed]
+			consumed++
+			e.mu.Unlock()
+			if err := onLine(line); err != nil {
+				return Response{}, err
+			}
+			tx.streamAck <- struct{}{}
+			continue
+		}
 		if tx.err != nil {
 			err := tx.err
 			e.mu.Unlock()
 			return Response{}, err
+		}
+		if stopped != nil {
+			e.mu.Unlock()
+			return Response{}, stopped
 		}
 		if tx.done {
 			response := e.responseLocked(tx)
@@ -289,9 +315,9 @@ func (e *Engine) waitFinal(ctx context.Context, tx *transaction) (Response, erro
 		select {
 		case <-tx.wake:
 		case <-ctx.Done():
-			return Response{}, ctx.Err()
+			stopped = ctx.Err()
 		case <-e.done:
-			return Response{}, e.unavailable()
+			stopped = e.unavailable()
 		}
 	}
 }
@@ -447,6 +473,7 @@ func (e *Engine) dispatch(line string) {
 	if isCommandResponse(line, tx.command) {
 		e.addResponseLocked(tx, line)
 		e.mu.Unlock()
+		e.waitStreamAck(tx)
 		return
 	}
 	if isFinal(line) {
@@ -468,6 +495,17 @@ func (e *Engine) dispatch(line string) {
 	}
 	e.addResponseLocked(tx, line)
 	e.mu.Unlock()
+	e.waitStreamAck(tx)
+}
+
+func (e *Engine) waitStreamAck(tx *transaction) {
+	if tx.streamAck == nil {
+		return
+	}
+	select {
+	case <-tx.streamAck:
+	case <-e.ctx.Done():
+	}
 }
 
 func (e *Engine) addResponseLocked(tx *transaction, line string) {

@@ -11,11 +11,14 @@ import (
 )
 
 type Options struct {
-	DropSMSFinal  bool
-	DropDialFinal bool
-	PauseSubmit   <-chan struct{}
-	Stored        []string // synthetic PDUs returned by CMGL in PDU mode
-	InitialPDU    bool
+	DropSMSFinal   bool
+	DropDialFinal  bool
+	PauseSubmit    <-chan struct{}
+	Stored         []string // synthetic PDUs returned by CMGL in PDU mode
+	InitialPDU     bool
+	CMGLPauseAfter int
+	CMGLPause      <-chan struct{}
+	CMGLDropFinal  bool
 }
 
 type Modem struct {
@@ -177,11 +180,27 @@ func (m *Modem) respond(ctx context.Context, cmd string) error {
 		m.mu.Unlock()
 		return m.emit(ctx, "\r\n", "> ")
 	case cmd == "AT+CMGL=4" && m.mode == "0":
-		var lines []string
-		for i, pdu := range m.options.Stored {
-			lines = append(lines, fmt.Sprintf("+CMGL: %d,0,,%d", i+1, len(pdu)/2-1), pdu)
-		}
-		body = strings.Join(lines, "\r\n")
+		m.mu.Unlock()
+		go func() {
+			for i, pdu := range m.options.Stored {
+				if m.emit(ctx, fmt.Sprintf("\r\n+CMGL: %d,0,,%d\r\n%s\r\n", i+1, len(pdu)/2-1, pdu)) != nil {
+					return
+				}
+				if m.options.CMGLPauseAfter == i+1 && m.options.CMGLPause != nil {
+					select {
+					case <-ctx.Done():
+						return
+					case <-m.done:
+						return
+					case <-m.options.CMGLPause:
+					}
+				}
+			}
+			if !m.options.CMGLDropFinal {
+				_ = m.emit(ctx, "\r\nOK\r\n")
+			}
+		}()
+		return nil
 	case strings.HasPrefix(cmd, "AT+CMGR=") && m.mode == "0":
 		body = "+CMGR: 0,,28\r\n00400A9121436587090008421020304050230E05000330020163A565366D4B8BD5"
 	case strings.HasPrefix(cmd, "ATD") && m.call == "":

@@ -244,7 +244,17 @@ func (c *Controller) callStatus(ctx context.Context, peer PeerIdentity, token st
 	} else if token != "" {
 		return nil, errors.New("no lease is held")
 	}
-	calls, err := c.readCLCC(ctx)
+	// A SIP CANCEL/BYE can arrive while the modem is returning CLCC. Once
+	// admitted, finish this read-only poll under the controller lifetime,
+	// holding the same gate through the final and preceding URCs. Otherwise
+	// a late OK could cross into hangup, forcing retirement of the AT engine.
+	// Do not detach dial, answer, hangup, SMS or the watchdog above.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	poll, stop := context.WithTimeout(c.ctx, 3*time.Second)
+	defer stop()
+	calls, err := c.readCLCC(poll)
 	if err != nil {
 		return nil, err
 	}
@@ -278,6 +288,13 @@ func (c *Controller) callStatus(ctx context.Context, peer PeerIdentity, token st
 			c.latchFailure()
 			return nil, errors.New("multiple cellular calls are not supported")
 		}
+	}
+	// Never promote a canceled active-state poll into permission to start
+	// media. A confirmed release still needs CommitResponse to retire it.
+	// For pre-dial idle checks, return the verified snapshot; the coordinator
+	// checks its own context again before dialing.
+	if err := ctx.Err(); err != nil && lease != nil && result["lease_released"] != true {
+		return nil, err
 	}
 	return marshalResult(result)
 }

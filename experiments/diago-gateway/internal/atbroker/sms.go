@@ -237,6 +237,9 @@ func (s *session) routeURC(line string) {
 		s.notices++
 		s.eventMu.Unlock()
 		if !s.mock {
+			if s.inboundProfile != "" {
+				s.routeInboundStored(u)
+			}
 			return
 		}
 		m := storedNotice.FindStringSubmatch(u)
@@ -268,6 +271,9 @@ func (s *session) routeURC(line string) {
 	case s.pduHeader != "" && looksLikePDU(line):
 		s.pduHeader = ""
 		if !s.mock {
+			if s.inboundProfile != "" {
+				s.requireResync() // direct delivery is not yet durably handled
+			}
 			return
 		}
 		s.eventJob(func(context.Context) error {

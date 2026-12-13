@@ -27,6 +27,7 @@ type Hub struct {
 	resync         bool
 	sms            smsHistory
 	mockSMSTimeout time.Duration   // zero uses the normal job budget
+	inboundProfile string          // experimental, set only by tests until recovery is complete
 	Store          *smsstore.Store // set before Serve; nil retains the Phase 1C mock API
 	capabilities   *CapabilityReport
 	historyMu      sync.Mutex
@@ -142,6 +143,7 @@ type session struct {
 	queue                   *scheduler
 	history                 *smsHistory
 	store                   *smsstore.Store
+	inboundProfile          string
 	smsTimeout              time.Duration
 	eventMu                 sync.Mutex
 	network, notices, reads uint64
@@ -166,7 +168,7 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 		return errors.Join(err, t.Close())
 	}
 	ctx, cancel := context.WithCancel(parent)
-	s := &session{ctx: ctx, cancel: cancel, generation: hex.EncodeToString(entropy[:]), mock: mock, history: &h.sms, smsTimeout: h.mockSMSTimeout, store: h.Store}
+	s := &session{ctx: ctx, cancel: cancel, generation: hex.EncodeToString(entropy[:]), mock: mock, history: &h.sms, smsTimeout: h.mockSMSTimeout, store: h.Store, inboundProfile: h.inboundProfile}
 	if s.smsTimeout == 0 {
 		s.smsTimeout = 20 * time.Second
 	}

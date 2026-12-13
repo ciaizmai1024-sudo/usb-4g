@@ -8,7 +8,7 @@
 
 ## 阻断项
 
-1. `history.go` 在扫描中使用独立后台 context 执行原始记录保存、解码后消息写入与标记；这些写入没有在各自 SQLite 事务内验证 epoch。测试 `TestAuditEpochChangeCurrentlyPermitsStaleRawWrite` 在第一条后推进 epoch，观察到第二条仍被写入；最终清除缺口失败不等于阻止过期写入。
+1. 审计时 `history.go` 在扫描中使用独立后台 context 执行原始记录保存、解码后消息写入与标记，这些写入没有在各自 SQLite 事务内验证 epoch。后续已局部修复补扫原始记录写入，测试改为 `TestEpochChangeRejectsStaleRawWrite`；解码等其他写入仍未完成约束，详见 [6B.1 进度](phase6b1-atomicity-progress.md)。
 2. `inbound_reconcile.go` 队列屏障先调用 `ReadyGeneration` 再调用 `CompleteInboundScan`，存在检查和 SQLite 提交之间的并发窗口。SQLite 比较 epoch 不能单独证明 generation 仍然有效。需要设计能够串行化 generation 失效和最终提交的协议，并覆盖断开/重连与旧任务恢复。
 3. 逐条持久化、扫描开始和最终完成需要统一的 generation+epoch 约束；数据库恢复、已保存原始 PDU 的安全续处理和同槽复用的去重语义也需在这一模型下重新验收。
 4. 需提供可查询的运行进度、明确的完成/失败结果及 SSE 通知，并证明重复请求和浏览器关闭不造成第二次扫描。

@@ -117,7 +117,12 @@ func (h *Hub) importHistory(ctx context.Context, profile string, allowRead bool,
 		if err != nil {
 			return errors.Join(errHistoryStore, err)
 		}
-		if err = s.store.RecordHistoryRaw(persist, job, s.generation, record); err != nil {
+		if expectedGeneration != "" && s.inboundSync {
+			err = s.store.RecordHistoryRawFenced(persist, job, s.generation, s.inboundEpoch, record)
+		} else {
+			err = s.store.RecordHistoryRaw(persist, job, s.generation, record)
+		}
+		if err != nil {
 			return errors.Join(errHistoryStore, err)
 		}
 		result.Records++

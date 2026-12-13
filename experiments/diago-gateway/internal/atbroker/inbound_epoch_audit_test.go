@@ -13,9 +13,8 @@ import (
 	"example.com/usb4g/diago-gateway/internal/smsstore"
 )
 
-// Documents the existing unsafe window. Production configuration remains
-// disabled until a test can instead assert that slot 2 was never committed.
-func TestAuditEpochChangeCurrentlyPermitsStaleRawWrite(t *testing.T) {
+// A gap committed after the first record must prevent the next raw record.
+func TestEpochChangeRejectsStaleRawWrite(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -48,8 +47,8 @@ func TestAuditEpochChangeCurrentlyPermitsStaleRawWrite(t *testing.T) {
 		t.Fatal("stale epoch unexpectedly completed")
 	}
 	ok, err := db.HasHistoryRecord(context.Background(), profile, "SM", 2, streamingPDU)
-	if err != nil || !ok {
-		t.Fatal("expected audit finding changed; re-evaluate production gate", err)
+	if err != nil || ok {
+		t.Fatal("stale raw record committed after epoch change", err)
 	}
 	if !slices.Contains(m.Commands(), "AT+CMGL=4") {
 		t.Fatal("scan not exercised")

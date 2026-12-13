@@ -89,12 +89,22 @@ func (s *Store) HasHistoryRecord(ctx context.Context, profile, storage string, s
 // cannot prove it is the same physical message after an unobserved replacement.
 // No result from this API permits deletion.
 func (s *Store) RecordHistory(ctx context.Context, job int64, generation string, record sms.HistoryRecord) error {
-	return s.recordHistory(ctx, job, generation, record, true)
+	return s.recordHistory(ctx, job, generation, record, true, 0)
 }
 
 // RecordHistoryRaw commits a complete raw response record before any decoding.
 func (s *Store) RecordHistoryRaw(ctx context.Context, job int64, generation string, record sms.HistoryRecord) error {
-	return s.recordHistory(ctx, job, generation, record, false)
+	return s.recordHistory(ctx, job, generation, record, false, 0)
+}
+
+// RecordHistoryRawFenced serializes the epoch check and raw observation in a
+// single SQLite write transaction. It is not a replacement for generation
+// publication fencing or for fencing subsequent decoded-message writes.
+func (s *Store) RecordHistoryRawFenced(ctx context.Context, job int64, generation string, epoch int64, record sms.HistoryRecord) error {
+	if epoch <= 0 {
+		return ErrConflict
+	}
+	return s.recordHistory(ctx, job, generation, record, false, epoch)
 }
 
 // RecordInboundRaw preserves a single stored-message observation before decode.
@@ -135,7 +145,7 @@ func historyFingerprint(raw string) (string, string, error) {
 	return hex.EncodeToString(sum[:]), canonical, nil
 }
 
-func (s *Store) recordHistory(ctx context.Context, job int64, generation string, record sms.HistoryRecord, decode bool) error {
+func (s *Store) recordHistory(ctx context.Context, job int64, generation string, record sms.HistoryRecord, decode bool, epoch int64) error {
 	if job <= 0 || record.Index < 0 || record.Index > 65535 || record.Status < 0 || record.Status > 4 || len(record.Raw) > 1024 {
 		return errors.New("invalid history record")
 	}
@@ -154,6 +164,21 @@ func (s *Store) recordHistory(ctx context.Context, job int64, generation string,
 		return err
 	}
 	defer tx.Rollback()
+	if epoch != 0 {
+		// This conditional write obtains the SQLite writer lock before any
+		// observation is read or written, serializing against MarkInboundGap.
+		r, e := tx.ExecContext(ctx, `UPDATE inbound_sync SET epoch=epoch WHERE epoch=? AND needs_scan=1 AND profile=(SELECT profile FROM history_jobs WHERE id=? AND generation=? AND state='running')`, epoch, job, generation)
+		if e != nil {
+			return e
+		}
+		n, e := r.RowsAffected()
+		if e != nil {
+			return e
+		}
+		if n != 1 {
+			return ErrConflict
+		}
+	}
 	var profile, storage string
 	if err = tx.QueryRowContext(ctx, `SELECT profile,storage FROM history_jobs WHERE id=? AND generation=? AND state='running'`, job, generation).Scan(&profile, &storage); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

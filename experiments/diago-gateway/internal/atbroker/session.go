@@ -19,18 +19,19 @@ import (
 // Hub publishes only reconciled generations. There is no cross-generation
 // queue and clients may pin all steps of a dialog to its original generation.
 type Hub struct {
-	mu             sync.Mutex
-	serving, ready *session
-	last           string
-	changes        uint64
-	state          string
-	resync         bool
-	sms            smsHistory
-	mockSMSTimeout time.Duration   // zero uses the normal job budget
-	inboundProfile string          // experimental, set only by tests until recovery is complete
-	Store          *smsstore.Store // set before Serve; nil retains the Phase 1C mock API
-	capabilities   *CapabilityReport
-	historyMu      sync.Mutex
+	mu                sync.Mutex
+	serving, ready    *session
+	last              string
+	changes           uint64
+	state             string
+	resync            bool
+	sms               smsHistory
+	mockSMSTimeout    time.Duration   // zero uses the normal job budget
+	inboundProfile    string          // experimental, set only by tests until recovery is complete
+	Store             *smsstore.Store // set before Serve; nil retains the Phase 1C mock API
+	capabilities      *CapabilityReport
+	historyMu         sync.Mutex
+	inboundRecoveryMu sync.Mutex
 }
 
 type Health struct {

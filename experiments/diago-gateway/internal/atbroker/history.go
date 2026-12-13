@@ -51,7 +51,12 @@ type historyGroup struct {
 // ImportHistory holds one broker transaction for CMGL. Each complete response
 // record is durably committed before decoding and before the next is handled.
 // Disconnect or timeout never causes an automatic replay.
-func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool) (result HistoryImportResult, retErr error) {
+func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool) (HistoryImportResult, error) {
+	return h.importHistory(ctx, profile, allowRead, "")
+}
+
+// expectedGeneration pins experimental reconciliation to its original owner.
+func (h *Hub) importHistory(ctx context.Context, profile string, allowRead bool, expectedGeneration string) (result HistoryImportResult, retErr error) {
 	if !allowRead {
 		return result, errors.New("history reading requires explicit authorization")
 	}
@@ -59,7 +64,7 @@ func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool)
 		return result, ErrBusy
 	}
 	defer h.historyMu.Unlock()
-	s := h.session("")
+	s := h.session(expectedGeneration)
 	if s == nil || s.store == nil {
 		return result, ErrOffline
 	}

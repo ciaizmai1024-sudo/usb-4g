@@ -1,11 +1,12 @@
 'use strict';
 const el = id => document.getElementById(id);
 const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
-const state = {csrf:'', session:0, events:null, busy:false, pending:false, messages:[], contacts:[], peer:null, tab:'sms', scroll:0};
+const state = {csrf:'', session:0, events:null, busy:false, pending:false, messages:[], contacts:[], calls:[], voiceEnabled:false, peer:null, tab:'sms', scroll:0};
 const byTime = (a,b) => b.event_ms - a.event_ms || b.id - a.id;
 const day = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'long', day:'numeric'});
 const clock = new Intl.DateTimeFormat('zh-CN', {hour:'2-digit', minute:'2-digit'});
 const brief = new Intl.DateTimeFormat('zh-CN', {month:'short', day:'numeric'});
+const briefClock = new Intl.DateTimeFormat('zh-CN', {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
 const statuses = {login_failed:'管理密码不正确', rate_limited:'操作太频繁，请稍后再试', login_required:'登录已过期，请重新登录', contact_not_saved:'无法保存，请检查姓名和号码'};
 function notice(text='') { el('status').textContent=text; el('status').hidden=!text; }
 function fail(e) { if(e.message==='login_required') reset(); notice(statuses[e.message] || '操作未完成，请稍后再试。'); }
@@ -101,7 +102,8 @@ async function refresh() {
   if(state.busy){state.pending=true;return;}
   const ticket=state.session;state.busy=true;
   try {
-    const contacts=await api('contacts'), messages=[];
+    const [contacts, modemStatus]=await Promise.all([api('contacts'), api('modem/status').catch(()=>null)]);
+    const messages=[], calls=[];
     let before=0;
     for(;;){
       const page=await api('sms/messages'+(before?'?before='+before:''));
@@ -109,10 +111,66 @@ async function refresh() {
       messages.push(...page); if(page.length<30)break;
       const next=page.at(-1).id; if(next<=0 || (before && next>=before)) throw Error('invalid page'); before=next;
     }
+    let callBefore=0;
+    for(;;){
+      const page=await api('calls'+(callBefore?'?before='+callBefore:''));
+      if(ticket!==state.session)return;
+      calls.push(...page); if(page.length<50)break;
+      const next=page.at(-1).id; if(next<=0 || (callBefore && next>=callBefore)) throw Error('invalid call page'); callBefore=next;
+    }
     if(ticket!==state.session)return;
-    state.contacts=contacts;state.messages=messages.sort(byTime);renderList();renderThread();renderContacts();
+    state.contacts=contacts;state.messages=messages.sort(byTime);state.calls=calls;
+    state.voiceEnabled=Boolean(modemStatus && modemStatus.voice_enabled);
+    el('mode-badge').textContent=state.voiceEnabled?'语音已启用 · 短信只读':'只读';
+    el('dial-hint').textContent=state.voiceEnabled?'请使用已注册的 SIP 客户端拨号与接听':'拨号功能尚未启用';
+    renderList();renderThread();renderContacts();renderCalls();
   } catch(e){if(ticket===state.session)fail(e);}
   finally {state.busy=false;if(state.pending){state.pending=false;void refresh();}}
+}
+function formatDuration(ms) {
+  const sec=Math.max(1,Math.round(ms/1000)), h=Math.floor(sec/3600), m=Math.floor((sec%3600)/60), s=sec%60;
+  if(h>0) return h+'小时'+String(m).padStart(2,'0')+'分';
+  if(m>0) return m+'分'+String(s).padStart(2,'0')+'秒';
+  return s+'秒';
+}
+function callSummary(c) {
+  if(c.direction==='in') {
+    if(c.status==='answered') return '呼入 · 通话 '+formatDuration(c.duration_ms);
+    if(c.status==='missed') return '未接来电';
+    if(c.status==='rejected') return '来电已拒接';
+    return '来电未接通';
+  }
+  if(c.status==='answered') return '呼出 · 通话 '+formatDuration(c.duration_ms);
+  return '呼出 · 未接通';
+}
+function renderCalls() {
+  const q=el('call-search').value.trim().toLocaleLowerCase(), filter=el('call-filter').value;
+  const rows=[];
+  for(const c of state.calls) {
+    const label=nameFor(c.peer) || c.label || '';
+    const display=label || c.peer || '未知号码';
+    if(filter==='missed' && !(c.direction==='in' && (c.status==='missed' || c.status==='rejected'))) continue;
+    if((filter==='in' || filter==='out') && c.direction!==filter) continue;
+    const summary=callSummary(c);
+    if(q && !(display+' '+c.peer+' '+summary).toLocaleLowerCase().includes(q)) continue;
+    const missed=c.direction==='in' && c.status!=='answered';
+    rows.push({key:'call-'+c.id,c,label,display,summary,missed,signature:JSON.stringify([c,label,missed])});
+  }
+  reconcile(el('calls-list'),rows,({c,label,display,summary,missed})=>{
+    const li=node('li',missed?'call-missed':''), button=node('button','row-button'); button.type='button';
+    if(c.peer) button.onclick=()=>{selectTab('contacts');contactDetail({peer:c.peer,label});};
+    else button.disabled=true;
+    const content=node('span','row-content'), heading=node('span','row-heading');
+    const timeText=day.format(c.started_ms)===day.format(Date.now())?clock.format(c.started_ms):briefClock.format(c.started_ms);
+    const timeNode=node('time','row-time',timeText); timeNode.dateTime=new Date(c.started_ms).toISOString();
+    heading.append(node('strong','truncate',display),timeNode);
+    const detail=label && c.peer ? summary+' · '+c.peer : summary;
+    content.append(heading,node('span','preview',detail));
+    button.append(avatar(label),content);
+    if(c.peer) { const side=node('span','row-side'); side.append(icon('chevron')); button.append(side); }
+    li.append(button); return li;
+  });
+  el('empty-calls').hidden=rows.length>0;
 }
 function renderContacts() {
   const q=el('contact-search').value.trim().toLocaleLowerCase(), root=el('contact-list');
@@ -135,10 +193,11 @@ function contactDetail(c={label:'',peer:''}) {
 function closeContact(){el('contact-detail').hidden=true;el('contact-list').hidden=false;el('contact-form').reset();el('contact-person').replaceChildren();}
 function selectTab(tab){state.tab=tab;el('readonly-bar').hidden=!(tab==='sms'&&state.peer!==null);el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===tab;el('tab-'+b.dataset.tab).hidden=!active;if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');}window.scrollTo(0,0);}
 function reset(){
-  state.session++;state.events?.close();state.events=null;state.csrf='';state.peer=null;state.messages=[];state.contacts=[];state.pending=false;state.scroll=0;
+  state.session++;state.events?.close();state.events=null;state.csrf='';state.peer=null;state.messages=[];state.contacts=[];state.calls=[];state.voiceEnabled=false;state.pending=false;state.scroll=0;
   el('app').hidden=true;el('login-view').hidden=false;el('conversation-view').hidden=false;el('thread-view').hidden=true;
-  for(const id of ['conversations','thread','thread-person','contact-list'])el(id).replaceChildren();
-  for(const id of ['search','contact-search','dial-number','direction','peer'])el(id).value='';
+  for(const id of ['conversations','thread','thread-person','contact-list','calls-list'])el(id).replaceChildren();
+  for(const id of ['search','contact-search','call-search','call-filter','dial-number','direction','peer'])el(id).value='';
+  el('empty-calls').hidden=false;el('mode-badge').textContent='只读';el('dial-hint').textContent='拨号功能尚未启用';
   el('peer').replaceChildren(new Option('全部会话',''));el('peer').signature=null;el('thread-person').signature=null;
   el('filters').hidden=true;el('filters-toggle').setAttribute('aria-expanded','false');el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');
   closeContact();selectTab('sms');
@@ -159,6 +218,7 @@ el('search').oninput=el('peer').onchange=el('direction').onchange=renderList;
 el('back').onclick=closeThread;
 el('mark-read').onclick=async()=>{const button=el('mark-read'), peer=state.peer, ticket=state.session;button.disabled=true;try{for(const m of state.messages.filter(m=>m.peer===peer && m.unread)){if(ticket!==state.session)return;await api('sms/messages/read',{id:m.id});}}catch(e){fail(e);}finally{button.disabled=false;void refresh();}};
 el('contact-search').oninput=renderContacts;el('add-contact').onclick=()=>contactDetail();el('close-contact').onclick=closeContact;
+el('call-search').oninput=el('call-filter').onchange=renderCalls;
 el('contact-form').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;try{await api('contacts',{label:form.elements.label.value.trim(),peer:form.elements.peer.value.trim()});closeContact();void refresh();}catch(e){fail(e);}};
 for(const button of document.querySelectorAll('[data-tab]'))button.onclick=()=>selectTab(button.dataset.tab);
 for(const digit of '123456789*0#'){const button=node('button','',digit);button.type='button';button.onclick=()=>{el('dial-number').value=(el('dial-number').value+digit).slice(0,16);};el('keypad').append(button);}

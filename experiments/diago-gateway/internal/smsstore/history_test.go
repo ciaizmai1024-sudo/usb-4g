@@ -39,7 +39,7 @@ func TestMigrateV1PreservesExistingData(t *testing.T) {
 	defer s.Close()
 	var version int
 	var label string
-	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 2 {
+	if err = s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 3 {
 		t.Fatal(version, err)
 	}
 	if err = s.db.QueryRow(`SELECT label FROM contacts WHERE peer='10001'`).Scan(&label); err != nil || label != "fixture" {

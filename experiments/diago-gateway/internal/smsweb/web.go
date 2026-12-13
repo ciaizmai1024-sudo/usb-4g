@@ -217,6 +217,21 @@ func (web *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respond(w, 200, items)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/calls":
+		var before int64
+		if raw := r.URL.Query().Get("before"); raw != "" {
+			before, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || before <= 0 {
+				fail(w, 400, "invalid_page")
+				return
+			}
+		}
+		items, err := web.store.Calls(r.Context(), before, 50)
+		if err != nil {
+			fail(w, 503, "storage_unavailable")
+			return
+		}
+		respond(w, 200, items)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/contacts":
 		var c smsstore.Contact
 		if !decode(w, r, &c) {

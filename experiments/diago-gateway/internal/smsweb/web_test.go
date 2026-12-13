@@ -72,6 +72,7 @@ func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
 		}
 	}
 	status(req("GET", "/api/v1/sms/messages", "", "", "", nil), 401)
+	status(req("GET", "/api/v1/calls", "", "", "", nil), 401)
 	status(req("GET", "/api/v1/modem/status", "", "", "", nil), 401)
 	status(req("POST", "/api/v1/sms/send", "{}", "", "", nil), 401)
 	status(req("POST", "/api/v1/sms/history-import", "{}", "", "", nil), 401)
@@ -94,6 +95,19 @@ func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
 		t.Fatal("invalid modem snapshot", err)
 	}
 	status(modem, 200)
+	if err = db.SaveContact(context.Background(), smsstore.Contact{Peer: "10086", Label: "移动客服"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.RecordCall(context.Background(), "in", "answered", "10086", time.UnixMilli(1700000000000), 17*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	callsRes := req("GET", "/api/v1/calls", "", "", "", c)
+	var callRows []smsstore.CallEntry
+	if err = json.NewDecoder(callsRes.Body).Decode(&callRows); err != nil || len(callRows) != 1 || callRows[0].Label != "移动客服" || callRows[0].DurationMS != 17000 {
+		t.Fatalf("invalid /api/v1/calls response: %#v, err=%v", callRows, err)
+	}
+	status(callsRes, 200)
+	status(req("GET", "/api/v1/calls?before=0", "", "", "", c), 400)
 	status(req("POST", "/api/v1/sms/send", "{}", "", "", c), 403)
 	status(req("POST", "/api/v1/sms/history-import", "{}", auth.CSRF, "", c), 403)
 	r := httptest.NewRequest("POST", "http://localhost/api/v1/sms/send", nil)

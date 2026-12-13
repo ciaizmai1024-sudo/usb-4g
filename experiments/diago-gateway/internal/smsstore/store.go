@@ -75,6 +75,19 @@ CREATE TABLE history_observations (
 INSERT INTO schema_migrations VALUES(2);
 PRAGMA user_version=2;`
 
+const schemaV3 = `
+CREATE TABLE call_records (
+ id INTEGER PRIMARY KEY,
+ direction TEXT NOT NULL CHECK(direction IN ('in','out')),
+ status TEXT NOT NULL CHECK(status IN ('answered','missed','rejected','failed')),
+ peer TEXT NOT NULL DEFAULT '',
+ started_ms INTEGER NOT NULL,
+ duration_ms INTEGER NOT NULL DEFAULT 0 CHECK(duration_ms >= 0)
+);
+CREATE INDEX call_records_id ON call_records(id DESC);
+INSERT INTO schema_migrations VALUES(3);
+PRAGMA user_version=3;`
+
 type Store struct {
 	db        *sql.DB
 	lock      *os.File
@@ -183,11 +196,17 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		v = 1
-	} else if app != applicationID || (v != 1 && v != 2) {
+	} else if app != applicationID || (v != 1 && v != 2 && v != 3) {
 		return errors.New("unsupported SMS database schema")
 	}
 	if v == 1 {
 		if _, err = tx.ExecContext(ctx, schemaV2); err != nil {
+			return err
+		}
+		v = 2
+	}
+	if v == 2 {
+		if _, err = tx.ExecContext(ctx, schemaV3); err != nil {
 			return err
 		}
 	}

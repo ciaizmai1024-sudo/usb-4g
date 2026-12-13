@@ -16,6 +16,23 @@ import (
 	"example.com/usb4g/diago-gateway/internal/smsstore"
 )
 
+// Verifier accepts the documented 9-256 byte range and rejects both sides of
+// the boundary.
+func TestVerifierPasswordLengthBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		password string
+		ok       bool
+	}{{strings.Repeat("a", 8), false}, {strings.Repeat("a", 9), true}, {strings.Repeat("a", 256), true}, {strings.Repeat("a", 257), false}} {
+		v, err := Verifier(tc.password)
+		if (err == nil) != tc.ok {
+			t.Fatalf("length %d: ok=%v err=%v", len(tc.password), tc.ok, err)
+		}
+		if tc.ok && len(v) != 113 {
+			t.Fatalf("unexpected verifier shape for length %d", len(tc.password))
+		}
+	}
+}
+
 func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {

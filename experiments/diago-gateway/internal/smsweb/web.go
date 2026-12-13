@@ -56,8 +56,10 @@ func (web *Web) SetModemStatus(f func() any) { web.modemStatus = f }
 func (web *Web) SetHistoryImport(f func(context.Context) (any, error)) { web.historyImport = f }
 
 func Verifier(password string) (string, error) {
-	if len(password) < 16 || len(password) > 256 {
-		return "", errors.New("web password must be 16–256 bytes")
+	// The minimum is a floor against empty/trivial secrets, not a strength
+	// guarantee: a 9-byte password is brute-forceable, so prefer longer.
+	if len(password) < 9 || len(password) > 256 {
+		return "", errors.New("web password must be 9–256 bytes")
 	}
 	salt := make([]byte, 24)
 	if _, err := rand.Read(salt); err != nil {

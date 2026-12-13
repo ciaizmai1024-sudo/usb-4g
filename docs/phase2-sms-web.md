@@ -11,7 +11,7 @@ cd experiments/diago-gateway
 GOWORK=off CGO_ENABLED=0 go build -o /tmp/usb4gd ./cmd/usb4gd
 install -d -m 700 /tmp/usb4gd-mock
 (umask 077; openssl rand -hex 24 > /tmp/usb4gd-mock/password)
-(umask 077; read -rs -p '设置至少 16 字节的 Web 密码: ' webpass; echo >&2
+(umask 077; read -rs -p '设置 9–256 字节的 Web 密码（推荐更长）: ' webpass; echo >&2
  printf '%s\n' "$webpass" | /tmp/usb4gd web-verifier > /tmp/usb4gd-mock/web-verifier)
 install -m 600 cmd/usb4gd/mock-persistent.example.json /tmp/usb4gd-mock/config.json
 /tmp/usb4gd -config /tmp/usb4gd-mock/config.json
@@ -19,7 +19,7 @@ install -m 600 cmd/usb4gd/mock-persistent.example.json /tmp/usb4gd-mock/config.j
 
 浏览器访问 `http://127.0.0.1:8898/`。界面内嵌中文 HTML/CSS/JS，含会话筛选、收/发件箱、分页、文本搜索、已读、回复和模拟发送；联系人备注 API 和旧库联系人导入可用。仅 JSON API 才读取数据，不把短信正文、PDU 或验证码放进 SSE；SSE 只在数据库 revision 变化时提示刷新，重连先刷新列表。四条并发流，单次写超时两秒，不占用 AT reader。Manifest/SVG 已打包；没有 Service Worker 或离线敏感数据缓存。未在 iOS/Android 浏览器验收主屏幕、HTTPS 或触屏操作。
 
-Web 和状态接口仅绑定 loopback。Web 口令使用独立 0600 验证文件，随机盐 PBKDF2-SHA256（310000 轮）；会话 30 分钟，HttpOnly、SameSite=Strict，写请求必须有 CSRF token，登录/发送全局各限每秒一次。当前仅允许 HTTP loopback，**没有 `Secure` Cookie 的远程 HTTPS 模式**；不得用改 Host 的代理转发到公网/LAN/Tailscale。开发机访问路由器 loopback 可用受控 SSH 转发；当前路由器测试实例均已退出，无在运行的管理站点。`/status` 是 loopback 仅元数据兼容接口；有 DB 的 mock 禁用旧的未认证 `/mock/sms`，用认证 API 替代。生产 LAN/Tailscale 访问需独立做可信 HTTPS、Secure Cookie 与 ACL 验收。
+Web 和状态接口仅绑定 loopback。Web 口令使用独立 0600 验证文件，随机盐 PBKDF2-SHA256（310000 轮）；口令长度限 9–256 字节（下限只防空/极短秘密，不是强度保证）。会话 30 分钟，HttpOnly、SameSite=Strict，写请求必须有 CSRF token，登录/发送全局各限每秒一次。当前仅允许 HTTP loopback，**没有 `Secure` Cookie 的远程 HTTPS 模式**；不得用改 Host 的代理转发到公网/LAN/Tailscale。开发机访问路由器 loopback 可用受控 SSH 转发；当前路由器测试实例均已退出，无在运行的管理站点。`/status` 是 loopback 仅元数据兼容接口；有 DB 的 mock 禁用旧的未认证 `/mock/sms`，用认证 API 替代。生产 LAN/Tailscale 访问需独立做可信 HTTPS、Secure Cookie 与 ACL 验收。
 
 ## SQLite 与备份
 

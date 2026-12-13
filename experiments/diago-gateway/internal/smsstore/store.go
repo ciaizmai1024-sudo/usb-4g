@@ -196,7 +196,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		v = 1
-	} else if app != applicationID || (v != 1 && v != 2 && v != 3) {
+	} else if app != applicationID || (v != 1 && v != 2 && v != 3 && v != 4) {
 		return errors.New("unsupported SMS database schema")
 	}
 	if v == 1 {

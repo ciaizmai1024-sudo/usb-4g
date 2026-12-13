@@ -49,6 +49,19 @@ async function renderModem() {
   }else lines.push('能力快照不可用或正在查询');
   el('modem').textContent=lines.join('\n');
 }
+async function renderContacts() {
+  const contacts=await request('contacts'); el('contacts').replaceChildren();
+  for(const c of contacts){const li=document.createElement('li'), name=document.createElement('strong'), number=document.createElement('p');name.textContent=c.label;number.textContent=c.peer;li.append(name,number);el('contacts').append(li);}
+}
+const titles={calls:'电话',sms:'信息',contacts:'联系人',dial:'拨号键盘'};
+for(const button of document.querySelectorAll('[data-tab]')) button.onclick=()=>{
+  for(const tab of Object.keys(titles)) el('tab-'+tab).hidden=tab!==button.dataset.tab;
+  for(const b of document.querySelectorAll('[data-tab]')) b.removeAttribute('aria-current');
+  button.setAttribute('aria-current','page');el('title').textContent=titles[button.dataset.tab];
+  if(button.dataset.tab==='contacts') renderContacts().catch(setError);
+};
+for(const digit of ['1','2','3','4','5','6','7','8','9','*','0','#']){const button=document.createElement('button');button.type='button';button.textContent=digit;button.onclick=()=>{el('dial-number').value+=digit;};el('keypad').append(button);}
+el('contact-form').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;try{await post('contacts',{label:form.label.value,peer:form.peer.value});form.reset();await renderContacts();}catch(e){setError(e);}};
 function signed(info) {
   csrf=info.csrf; el('login').hidden=true; el('inbox').hidden=false; el('send').hidden=!info.send_enabled;
   el('status').textContent=info.send_enabled?'模拟模式':'只读';

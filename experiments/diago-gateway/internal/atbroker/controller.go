@@ -55,6 +55,7 @@ type incomingSnapshot struct {
 // explicit AllowIncomingActions opt-in. Watchdog behavior is covered by fake
 // transports only; hardware and full Python parity remain unverified.
 type Controller struct {
+	setup           setupTrace
 	engine          *atcore.Engine
 	book            *LeaseBook
 	generation      string
@@ -258,6 +259,9 @@ func (c *Controller) callStatus(ctx context.Context, peer PeerIdentity, token st
 	if err != nil {
 		return nil, err
 	}
+	if lease != nil && lease.Record.Direction == 0 && ctx.Err() != nil {
+		c.setup.add("poll_canceled")
+	}
 	result := map[string]any{"final": "OK", "calls": formatCalls(calls), "generation": c.generation}
 	if lease != nil {
 		result["lease"] = lease.Token
@@ -288,6 +292,9 @@ func (c *Controller) callStatus(ctx context.Context, peer PeerIdentity, token st
 			c.latchFailure()
 			return nil, errors.New("multiple cellular calls are not supported")
 		}
+	}
+	if lease != nil && lease.Record.Direction == 0 && len(calls) == 1 && calls[0].State == 0 && ctx.Err() == nil {
+		c.setup.add("active_confirmed")
 	}
 	// Never promote a canceled active-state poll into permission to start
 	// media. A confirmed release still needs CommitResponse to retire it.
@@ -327,14 +334,17 @@ func (c *Controller) dial(ctx context.Context, peer PeerIdentity, number string)
 		c.dialUsed = true
 	}
 	c.mu.Unlock()
+	c.setup.begin()
 	response, err := c.execute(ctx, atcore.Request{Command: "ATD" + number + ";", AllowPostConnectOK: true})
 	if err != nil {
 		c.latchFailure()
 		return nil, err
 	}
 	if response.Final != "OK" && response.Final != "CONNECT" {
+		c.setup.add("dial_failed")
 		return nil, errors.New("dial command was not accepted")
 	}
+	c.setup.add("dial_accepted")
 	calls, err := c.readCLCC(ctx)
 	if err != nil {
 		c.latchFailure()
@@ -372,6 +382,9 @@ func (c *Controller) hangup(ctx context.Context, peer PeerIdentity, token string
 	c.mu.Unlock()
 	if lease == nil {
 		return nil, errors.New("no call lease is held")
+	}
+	if lease.Record.Direction == 0 {
+		c.setup.add("cleanup")
 	}
 	if c.policy.verifyBeforeHangup {
 		if err := c.book.VerifyCall(peer, c.generation, token, lease.Record); err != nil {
@@ -478,6 +491,23 @@ func (c *Controller) readCLCC(ctx context.Context) ([]CallRecord, error) {
 		seen[call.Index] = len(calls)
 		calls = append(calls, call)
 	}
+	switch len(calls) {
+	case 0:
+		c.setup.add("clcc_empty")
+	case 1:
+		switch calls[0].State {
+		case 0:
+			c.setup.add("clcc_active")
+		case 2:
+			c.setup.add("clcc_dialing")
+		case 3:
+			c.setup.add("clcc_alerting")
+		default:
+			c.setup.add("clcc_other")
+		}
+	default:
+		c.setup.add("clcc_multiple")
+	}
 	return calls, nil
 }
 
@@ -543,6 +573,7 @@ func (c *Controller) readURCs() {
 }
 
 func (c *Controller) handleURC(line string) {
+	c.setup.urc(line)
 	upper := strings.ToUpper(strings.TrimSpace(line))
 	if upper == "RING" || strings.HasPrefix(upper, "+CRING:") {
 		var event [16]byte

@@ -1578,6 +1578,7 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	if r.hub != nil {
 		body["broker"] = r.hub.Health()
+		body["outgoing_setup"] = r.hub.OutgoingSetup()
 		body["capabilities"] = r.hub.Capabilities()
 		body["modem_ready"] = r.hub.ReadyGeneration() != ""
 	}

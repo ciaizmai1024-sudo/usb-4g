@@ -44,8 +44,8 @@ func (c *Controller) answerIncoming(ctx context.Context, peer PeerIdentity, even
 	if c.policy.verifyBeforeHangup {
 		command = "ATA"
 	}
-	answer, err := c.execute(ctx, atcore.Request{Command: command})
-	if err != nil || answer.Final != "OK" {
+	answer, err := c.execute(ctx, atcore.Request{Command: command, URCFinals: []string{"CONNECT", "NO CARRIER", "BUSY", "NO ANSWER"}})
+	if err != nil || (answer.Final != "OK" && answer.Final != "CONNECT") {
 		c.latchFailure()
 		return nil, errors.New("incoming answer outcome is uncertain")
 	}

@@ -296,7 +296,7 @@ func (b *brokerCell) AnswerIncoming(ctx context.Context, event IncomingCall) err
 
 	lease, err := b.client.AnswerIncoming(ctx, event.EventID)
 	if err != nil {
-		return b.fail("incoming answer outcome uncertain")
+		return b.fail("incoming answer outcome uncertain: %v", err)
 	}
 	if lease.Generation != event.Generation || lease.Token == "" {
 		return b.fail("incoming answer lease generation mismatch")

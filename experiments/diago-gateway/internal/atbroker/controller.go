@@ -428,7 +428,7 @@ func (c *Controller) readCLCC(ctx context.Context) ([]CallRecord, error) {
 		return nil, c.clccFailure("too many CLCC records")
 	}
 	calls := make([]CallRecord, 0, len(response.Lines))
-	seen := make(map[int]struct{}, len(response.Lines))
+	seen := make(map[int]int, len(response.Lines))
 	for _, line := range response.Lines {
 		match := controllerCLCC.FindStringSubmatch(line)
 		if match == nil {
@@ -438,14 +438,16 @@ func (c *Controller) readCLCC(ctx context.Context) ([]CallRecord, error) {
 		if _, err := fmt.Sscanf(strings.Join(match[1:6], ","), "%d,%d,%d,%d,%d", &call.Index, &call.Direction, &call.State, &call.Mode, &call.Multiparty); err != nil {
 			return nil, c.clccFailure("malformed CLCC fields")
 		}
-		if _, duplicate := seen[call.Index]; duplicate {
-			return nil, c.clccFailure("duplicate CLCC index")
-		}
-		seen[call.Index] = struct{}{}
 		if strings.Count(match[6], `"`)%2 != 0 {
 			return nil, c.clccFailure("unbalanced CLCC address field")
 		}
 		call.Tag = CallTag([]byte(match[6]))
+		if prev, duplicate := seen[call.Index]; duplicate {
+			// Some modems emit a URC +CLCC alongside AT+CLCC; keep the latest state.
+			calls[prev] = call
+			continue
+		}
+		seen[call.Index] = len(calls)
 		calls = append(calls, call)
 	}
 	return calls, nil

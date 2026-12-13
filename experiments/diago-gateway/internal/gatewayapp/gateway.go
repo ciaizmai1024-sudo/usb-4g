@@ -990,8 +990,10 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 		return
 	}
 	bridgeStarted = true
+	stopProgress := r.startMediaProgressLogger(callCtx, adapted, bridge)
 	began := time.Now()
 	runErr := r.runIncomingBridge(callCtx, cancelCall, bridge)
+	stopProgress()
 	stats := bridge.Stats()
 	r.packetsIn.Add(stats.PacketsIn)
 	r.packetsOut.Add(stats.PacketsOut)
@@ -1005,6 +1007,33 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		r.record(runErr)
 	}
+}
+
+// startMediaProgressLogger periodically emits RTP and bridge counters during
+// both incoming and outgoing calls so one-way audio can be diagnosed from logs.
+func (r *gatewayRuntime) startMediaProgressLogger(ctx context.Context, adapted *gateway.NegotiatedPCMU, bridge *gateway.AudioBridge) func() {
+	stop := make(chan struct{})
+	var once sync.Once
+	go func() {
+		tick := time.NewTicker(5 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				rx, tx := adapted.RTPStats()
+				s := bridge.Stats()
+				r.log.Info("call media progress", "rtp_rx", rx, "rtp_tx", tx,
+					"bridge_in", s.PacketsIn, "bridge_out", s.PacketsOut,
+					"capture_peak", s.DownPeak, "capture_silent_frames", s.DownSilentFrames,
+					"inject_peak", s.UpPeak, "inject_silent_frames", s.UpSilentFrames)
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return func() { once.Do(func() { close(stop) }) }
 }
 
 func (r *gatewayRuntime) runOutgoingBridge(ctx context.Context, bridge *gateway.AudioBridge) error {
@@ -1151,29 +1180,10 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 				_ = modem.Close()
 				return fmt.Errorf("audio bridge: %w", err)
 			}
-			progressStop := make(chan struct{})
-			defer close(progressStop)
-			go func() {
-				tick := time.NewTicker(5 * time.Second)
-				defer tick.Stop()
-				for {
-					select {
-					case <-tick.C:
-						rx, tx := adapted.RTPStats()
-						s := bridge.Stats()
-						r.log.Info("call media progress", "rtp_rx", rx, "rtp_tx", tx,
-							"bridge_in", s.PacketsIn, "bridge_out", s.PacketsOut,
-							"capture_peak", s.DownPeak, "capture_silent_frames", s.DownSilentFrames,
-							"inject_peak", s.UpPeak, "inject_silent_frames", s.UpSilentFrames)
-					case <-progressStop:
-						return
-					case <-run.Done():
-						return
-					}
-				}
-			}()
+			stopProgress := r.startMediaProgressLogger(run, adapted, bridge)
 			began := time.Now()
 			runErr := r.runOutgoingBridge(run, bridge)
+			stopProgress()
 			stats := bridge.Stats()
 			r.packetsIn.Add(stats.PacketsIn)
 			r.packetsOut.Add(stats.PacketsOut)

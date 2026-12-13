@@ -2,7 +2,7 @@
 
 ## Phase 3B 增量证据（未完成）
 
-DSLN 真机通过统一 Broker 只读查得 SIM ready、PDU 模式、CPMS 与 CNMI 参数；当前 SM 50/50 已满，未读取或删除短信。静态代次快照与认证 Web 基础显示已接线；动态补查、完整身份信息、设备故障模拟及手机截图尚未验收，详见 [Phase 3B](phase3b-modem-capabilities.md)。
+DSLN 真机通过统一 Broker 只读查得 SIM ready、PDU 模式、CPMS 与 CNMI 参数；当前 SM 50/50 已满，未读取或删除短信。静态代次快照与认证 Web 基础显示已接线；低频动态补查及型号/固件/运营商已在最终候选上短时真机验证；设备故障模拟、完整状态及浏览器截图尚未验收，详见 [Phase 3B](phase3b-modem-capabilities.md)。
 
 ## Phase 3A 增量证据
 

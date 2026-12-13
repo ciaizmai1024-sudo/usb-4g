@@ -68,18 +68,30 @@ func (r *gatewayRuntime) runCapabilityProbe(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var attempted string
+	var nextRefresh time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			generation := r.hub.ReadyGeneration()
-			if generation == "" || generation == attempted {
+			if generation == "" {
 				continue
 			}
-			attempted = generation
-			if _, err := r.hub.ProbeCapabilities(ctx); err != nil && ctx.Err() == nil {
-				r.log.Warn("capability probe incomplete")
+			if generation != attempted {
+				attempted = generation
+				if _, err := r.hub.ProbeCapabilities(ctx); err != nil && ctx.Err() == nil {
+					r.log.Warn("capability probe incomplete")
+				}
+				nextRefresh = time.Now().Add(time.Minute)
+				continue
+			}
+			if time.Now().Before(nextRefresh) || r.hub.Capabilities() == nil {
+				continue
+			}
+			nextRefresh = time.Now().Add(time.Minute)
+			if _, err := r.hub.RefreshModemStatus(ctx); err != nil && ctx.Err() == nil {
+				r.log.Warn("modem status refresh incomplete")
 			}
 		}
 	}

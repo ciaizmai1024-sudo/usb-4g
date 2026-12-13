@@ -41,11 +41,11 @@ async function renderModem() {
   const lines=[`连接：${b.state||'未知'} (${s.transport||'未知'})`];
   if(report){
     lines.push(`代次：${report.generation}`,`更新时间：${new Date(report.updated).toLocaleString()}`);
-    const fields={'AT+CPIN?':'SIM','AT+CSQ':'信号','AT+CEREG?':'LTE 注册','AT+CPMS?':'短信存储','AT+CNMI?':'短信通知','AT+CMGF?':'短信模式'};
+    const fields={'AT+CGMI':'厂商','AT+CGMM':'型号','AT+CGMR':'固件','AT+COPS?':'运营商','AT+CPIN?':'SIM','AT+CSQ':'信号','AT+CEREG?':'LTE 注册','AT+CPMS?':'短信存储','AT+CNMI?':'短信通知','AT+CMGF?':'短信模式'};
     for(const r of report.results){if(fields[r.command])lines.push(`${fields[r.command]}：${r.lines?.join(' ')||r.outcome}`);}
     const cpms=report.results.find(r=>r.command==='AT+CPMS?')?.lines?.[0];
-    const m=cpms?.match(/^\+CPMS:\s*"[^"]+",(\d+),(\d+)/);
-    if(m){const used=Number(m[1]),total=Number(m[2]);if(total>=used&&total>0){lines.push(`可用：${total-used} / ${total}`);if(used/total>=0.9)lines.push('警告：短信存储接近满载');}}
+    const m=cpms?.match(/^\+CPMS:\s*"([^"]+)",(\d+),(\d+),"([^"]+)",(\d+),(\d+),"([^"]+)",(\d+),(\d+)$/);
+    if(m){for(let i=0;i<3;i++){const name=m[1+i*3],used=Number(m[2+i*3]),total=Number(m[3+i*3]);lines.push(`${['读取','写入','接收'][i]}存储：${name} ${used}/${total}`);if(total>0&&used<=total){lines.push(`剩余：${total-used}`);if(used/total>=0.9)lines.push(used===total?'警告：短信存储已满':'警告：短信存储接近满载');}}lines.push('各存储角色可能重叠，容量不可相加');}
   }else lines.push('能力快照不可用或正在查询');
   el('modem').textContent=lines.join('\n');
 }

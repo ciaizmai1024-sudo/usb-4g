@@ -11,7 +11,7 @@ import (
 // capabilityQueries is deliberately fixed in code, not supplied by an API
 // client or a configuration file. None of these commands changes modem state.
 var capabilityQueries = []string{
-	"AT+CPIN?", "AT+CSQ", "AT+CESQ", "AT+CREG?", "AT+CGREG?", "AT+CEREG?",
+	"AT+CGMI", "AT+CGMM", "AT+CGMR", "AT+COPS?", "AT+CPIN?", "AT+CSQ", "AT+CESQ", "AT+CREG?", "AT+CGREG?", "AT+CEREG?",
 	"AT+CMGF=?", "AT+CMGF?", "AT+CPMS=?", "AT+CPMS?", "AT+CNMI=?", "AT+CNMI?", "AT+CSCS=?", "AT+CSCS?",
 }
 
@@ -43,19 +43,33 @@ func (h *Hub) Capabilities() *CapabilityReport {
 	return &copyReport
 }
 
-var capabilityLine = regexp.MustCompile(`^\+[A-Z]+: [A-Z0-9()," ?-]{1,160}$`)
+var capabilityLine = regexp.MustCompile(`^\+[A-Z]+:\s*[A-Za-z0-9()," ?._+-]{1,160}$`)
+var identityLine = regexp.MustCompile(`^[A-Za-z0-9 ._+/-]{1,80}$`)
+var longDigits = regexp.MustCompile(`[0-9]{10,}`)
+
+var dynamicQueries = []string{"AT+CPIN?", "AT+CSQ", "AT+CEREG?", "AT+CPMS?"}
 
 // ProbeCapabilities serializes each read-only query through the generation's
 // normal-priority scheduler and transaction gate. It never retries a timed-out
 // command: an uncertain AT boundary invalidates the generation. Results are
 // only returned if the original generation is still ready at completion.
 func (h *Hub) ProbeCapabilities(ctx context.Context) (CapabilityReport, error) {
+	return h.probeCapabilities(ctx, capabilityQueries, false)
+}
+
+// RefreshModemStatus runs the bounded dynamic subset; it never repeats static
+// capability tests or alters the modem's SMS configuration.
+func (h *Hub) RefreshModemStatus(ctx context.Context) (CapabilityReport, error) {
+	return h.probeCapabilities(ctx, dynamicQueries, true)
+}
+
+func (h *Hub) probeCapabilities(ctx context.Context, queries []string, merge bool) (CapabilityReport, error) {
 	s := h.session("")
 	if s == nil {
 		return CapabilityReport{}, ErrOffline
 	}
-	report := CapabilityReport{Generation: s.generation, Results: make([]CapabilityResult, 0, len(capabilityQueries))}
-	for _, command := range capabilityQueries {
+	report := CapabilityReport{Generation: s.generation, Results: make([]CapabilityResult, 0, len(queries))}
+	for _, command := range queries {
 		if h.ReadyGeneration() != s.generation {
 			return CapabilityReport{}, ErrOffline
 		}
@@ -80,7 +94,8 @@ func (h *Hub) ProbeCapabilities(ctx context.Context) (CapabilityReport, error) {
 				result.Outcome = "ok"
 				for _, line := range response.Lines {
 					line = strings.TrimSpace(line)
-					if !capabilityLine.MatchString(line) {
+					identity := command == "AT+CGMI" || command == "AT+CGMM" || command == "AT+CGMR"
+					if longDigits.MatchString(line) || (!identity && !capabilityLine.MatchString(line)) || (identity && !identityLine.MatchString(line)) {
 						result.Outcome = "malformed"
 						result.Lines = nil
 						return nil
@@ -114,7 +129,23 @@ func (h *Hub) ProbeCapabilities(ctx context.Context) (CapabilityReport, error) {
 		return CapabilityReport{}, ErrOffline
 	}
 	stored := report
-	stored.Results = append([]CapabilityResult(nil), report.Results...)
+	if merge {
+		if h.capabilities == nil || h.capabilities.Generation != s.generation {
+			h.mu.Unlock()
+			return CapabilityReport{}, ErrOffline
+		}
+		stored.Results = append([]CapabilityResult(nil), h.capabilities.Results...)
+		for _, updated := range report.Results {
+			for i := range stored.Results {
+				if stored.Results[i].Command == updated.Command {
+					stored.Results[i] = updated
+					break
+				}
+			}
+		}
+	} else {
+		stored.Results = append([]CapabilityResult(nil), report.Results...)
+	}
 	for i := range stored.Results {
 		stored.Results[i].Lines = append([]string(nil), stored.Results[i].Lines...)
 	}

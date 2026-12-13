@@ -379,6 +379,10 @@ func TestCapabilityProbeUsesFixedReadOnlyCommands(t *testing.T) {
 		t.Fatal("snapshot alias")
 	}
 	expected := append([]string{"AT", "AT+CLCC"}, capabilityQueries...)
+	if _, err = h.RefreshModemStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	expected = append(expected, dynamicQueries...)
 	if !slices.Equal(m.Commands(), expected) {
 		t.Fatal("unexpected command sequence")
 	}

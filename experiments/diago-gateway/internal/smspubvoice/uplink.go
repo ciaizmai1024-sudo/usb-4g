@@ -55,13 +55,23 @@ func VerifyUplink(query ATQuery) error {
 
 // diagnosticTransport carries bytes only. Opening a device, protocol startup,
 // and permission to change firmware runtime state are separate concerns.
-type diagnosticTransport interface {
+type DiagnosticTransport interface {
 	ReadContext(context.Context, []byte) (int, error)
 	WriteContext(context.Context, []byte) (int, error)
 	Close() error
 }
 
-var _ diagnosticTransport = (*Stream)(nil)
+var _ DiagnosticTransport = (*Stream)(nil)
+
+var ErrScopedAuthority = errors.New("scoped diagnostic session lost authority")
+
+type uncertainProtocol struct{ cause error }
+
+func (e uncertainProtocol) Error() string {
+	return "diagnostic command outcome unknown: " + e.cause.Error()
+}
+func (e uncertainProtocol) Unwrap() error               { return e.cause }
+func (e uncertainProtocol) UncertainMediaOutcome() bool { return true }
 
 type nativeReply struct {
 	typ, sub uint16
@@ -73,7 +83,8 @@ type nativeReply struct {
 // Duplex shares a single diagnostic owner between PCM reception and bounded
 // writes to the inactive audio buffer. It never writes flash or program code.
 type Duplex struct {
-	transport        diagnosticTransport
+	transport        DiagnosticTransport
+	authority        func() bool // scoped path only; immutable after constructor
 	pumpCancel       context.CancelFunc
 	pumpDone         chan struct{}
 	raw              chan []byte
@@ -118,14 +129,35 @@ func OpenDuplex(ctx context.Context, atDevice string, query ATQuery) (*Duplex, e
 		cleanup := d.Close()
 		return nil, errors.Join(err, cleanup)
 	}
+	d.startWriter(ctx)
+	return d, nil
+}
+
+// StartScopedDuplex does not discover devices, perform AT or confer authority.
+// The caller must have verified firmware, armed a durable fence and supplied a
+// transport bound to the same live lease. If startup partially succeeds, the
+// returned handle must be aborted; the constructor never attempts restoration.
+func StartScopedDuplex(ctx context.Context, transport DiagnosticTransport, valid func() bool) (*Duplex, error) {
+	if ctx == nil || transport == nil || valid == nil {
+		return nil, ErrScopedAuthority
+	}
+	d := newDuplex(transport)
+	d.authority = valid
+	if err := d.start(ctx); err != nil {
+		return d, err
+	}
+	d.startWriter(ctx)
+	return d, nil
+}
+
+func (d *Duplex) startWriter(ctx context.Context) {
 	writerCtx, cancel := context.WithCancel(ctx)
 	d.stopWriter = cancel
 	d.writerDone = make(chan struct{})
 	go d.writeFrames(writerCtx)
-	return d, nil
 }
 
-func newDuplex(t diagnosticTransport) *Duplex {
+func newDuplex(t DiagnosticTransport) *Duplex {
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Duplex{transport: t, pumpCancel: cancel, pumpDone: make(chan struct{}), raw: make(chan []byte, 16)}
 	go d.pump(ctx)
@@ -177,12 +209,33 @@ func (d *Duplex) pump(ctx context.Context) {
 		}
 	}
 }
-func (d *Duplex) native(ctx context.Context, id uint32, params []byte, sub uint16, address uint32) (Record, error) {
+func (d *Duplex) native(ctx context.Context, id uint32, params []byte, sub uint16, address uint32) (result Record, err error) {
 	d.commandMu.Lock()
 	defer d.commandMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return Record{}, err
 	}
+	if d.authority != nil {
+		if !d.authority() {
+			return Record{}, ErrScopedAuthority
+		}
+		if err := d.Err(); err != nil {
+			return Record{}, err
+		}
+	}
+	dispatched := false
+	defer func() {
+		if d.authority == nil || !dispatched {
+			return
+		}
+		if err == nil && !d.authority() {
+			err = ErrScopedAuthority
+		}
+		if err != nil {
+			err = uncertainProtocol{err}
+			d.setError(err)
+		}
+	}()
 	p := &nativeReply{typ: 42, sub: sub, address: address, result: make(chan Record, 1)}
 	if id == 668 && len(params) == 8 {
 		v := binary.LittleEndian.Uint32(params[4:])
@@ -207,13 +260,14 @@ func (d *Duplex) native(ctx context.Context, id uint32, params []byte, sub uint1
 	// (530/532). Keep the same waiter across retries, matching both address and
 	// value so a delayed acknowledgement of an earlier frame cannot complete it.
 	attempts, wait := 1, 600*time.Millisecond
-	if id == 668 {
+	if id == 668 && d.authority == nil {
 		attempts, wait = 3, 200*time.Millisecond
 	}
 	for attempt := 0; attempt < attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return Record{}, err
 		}
+		dispatched = true
 		n, err := d.transport.WriteContext(ctx, packet)
 		if err != nil {
 			return Record{}, err
@@ -286,6 +340,11 @@ func (d *Duplex) toggle(ctx context.Context, id uint32) error {
 	// receiver time to consume this short packet before the completion read.
 	select {
 	case <-ctx.Done():
+		if d.authority != nil {
+			err := uncertainProtocol{ctx.Err()}
+			d.setError(err)
+			return err
+		}
 		return ctx.Err()
 	case <-time.After(5 * time.Millisecond):
 		return nil
@@ -483,7 +542,111 @@ func (d *Duplex) Read(ctx context.Context, b []byte) (int, error) {
 	d.tail = d.tail[n:]
 	return n, nil
 }
-func (d *Duplex) Close() error { return d.finish(true) }
+func (d *Duplex) Close() error {
+	if d.authority != nil {
+		return d.Abort()
+	}
+	return d.finish(true)
+}
+
+// RestoreScoped verifies the modeled idle state and zeroed media buffers by
+// readback before releasing the transport. It stops at the first uncertainty.
+// Success is not an independent hardware attestation or permission to clear a
+// persistent marker. The caller still owns that decision.
+func (d *Duplex) RestoreScoped(ctx context.Context) error {
+	if d.authority == nil || ctx == nil {
+		return ErrScopedAuthority
+	}
+	d.closed.Do(func() {
+		d.stopFrames()
+		err := d.restoreChecked(ctx)
+		d.closeError = errors.Join(err, d.closeTransport())
+	})
+	return d.closeError
+}
+
+func (d *Duplex) restoreChecked(ctx context.Context) error {
+	if !d.authority() {
+		return ErrScopedAuthority
+	}
+	if err := d.Err(); err != nil {
+		return err
+	}
+	if !d.touched || !d.started || d.base == 0 {
+		return errors.New("diagnostic startup was not confirmed")
+	}
+	for _, task := range []struct{ counter, toggle, barrier uint32 }{
+		{halTest + 0x38, 532, hal}, {halTest + 0x34, 530, hal + 0x4c},
+	} {
+		v, err := d.readWord(ctx, task.counter)
+		if err != nil {
+			return err
+		}
+		if v%2 == 0 {
+			if err = d.toggle(ctx, task.toggle); err != nil {
+				return err
+			}
+			if _, err = d.readWord(ctx, task.barrier); err != nil {
+				return err
+			}
+		}
+	}
+	for i := uint32(0); i < 2*UplinkFrameBytes; i += 4 {
+		if err := d.writeWord(ctx, d.base+i, 0); err != nil {
+			return err
+		}
+	}
+	for _, field := range []struct{ address, value uint32 }{{halBridge, d.base}, {hal + 0x50, 0}, {halRate, d.originalRate}} {
+		if err := d.writeWord(ctx, field.address, field.value); err != nil {
+			return err
+		}
+	}
+	for _, field := range []struct{ address, value uint32 }{{hal, 0}, {hal + 0x4c, 0}, {hal + 0x50, 0}, {halRate, d.originalRate}, {halBridge, d.base}} {
+		v, err := d.readWord(ctx, field.address)
+		if err != nil {
+			return err
+		}
+		if v != field.value {
+			return errors.New("diagnostic restoration readback mismatch")
+		}
+	}
+	for _, a := range []uint32{halTest + 0x34, halTest + 0x38} {
+		v, err := d.readWord(ctx, a)
+		if err != nil {
+			return err
+		}
+		if v%2 != 1 {
+			return errors.New("diagnostic task still active after restoration")
+		}
+	}
+	for i := uint32(0); i < 2*UplinkFrameBytes; i += 4 {
+		v, err := d.readWord(ctx, d.base+i)
+		if err != nil {
+			return err
+		}
+		if v != 0 {
+			return errors.New("diagnostic buffer was not cleared")
+		}
+	}
+	return ctx.Err()
+}
+
+func (d *Duplex) stopFrames() {
+	d.queueMu.Lock()
+	d.ending = true
+	d.queue = nil
+	d.queueMu.Unlock()
+	if d.stopWriter != nil {
+		d.stopWriter()
+		<-d.writerDone
+	}
+}
+
+func (d *Duplex) closeTransport() error {
+	d.pumpCancel()
+	<-d.pumpDone
+	return d.transport.Close()
+}
 
 // Abort stops media and releases the host transport without sending restore
 // commands. It is not evidence that the modem's runtime state was restored.
@@ -491,18 +654,9 @@ func (d *Duplex) Abort() error { return d.finish(false) }
 
 func (d *Duplex) finish(restore bool) error {
 	d.closed.Do(func() {
-		d.queueMu.Lock()
-		d.ending = true
-		d.queue = nil
-		d.queueMu.Unlock()
-		if d.stopWriter != nil {
-			d.stopWriter()
-			<-d.writerDone
-		}
+		d.stopFrames()
 		if !restore {
-			d.pumpCancel()
-			<-d.pumpDone
-			d.closeError = d.transport.Close()
+			d.closeError = d.closeTransport()
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -535,9 +689,7 @@ func (d *Duplex) finish(restore bool) error {
 		if d.touched {
 			errs = append(errs, d.writeWord(ctx, hal+0x50, 0), d.writeWord(ctx, halRate, d.originalRate))
 		}
-		d.pumpCancel()
-		<-d.pumpDone
-		errs = append(errs, d.transport.Close())
+		errs = append(errs, d.closeTransport())
 		d.closeError = errors.Join(errs...)
 	})
 	return d.closeError

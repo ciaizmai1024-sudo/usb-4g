@@ -343,6 +343,48 @@ func TestUnifiedHardwareModeRefusesSideEffects(t *testing.T) {
 	}
 }
 
+// Hardware mode must not consume a persisted queue or read a notified SMS
+// until separate real-device authorization is implemented and enabled.
+func TestHardwareDurableSMSRemainsDisabled(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := smsstore.Open(context.Background(), filepath.Join(dir, "sms.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	h := &Hub{Store: store}
+	m := fakemodem.New(fakemodem.Options{})
+	ctx, done := startHub(t, h, m, false)
+	eventually(t, func() bool { return h.ReadyGeneration() != "" })
+	id, err := store.Enqueue(ctx, "hardware-gate-test", "10001", "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = h.DispatchOutbox(ctx); !errors.Is(err, ErrOffline) {
+		t.Fatalf("dispatch: %v", err)
+	}
+	if err = m.Inject(ctx, "\r\n+CMTI: \"SM\",7\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return h.Health().SMSNotices == 1 })
+	page, err := store.Messages(ctx, 0, 10)
+	if err != nil || len(page) != 1 || page[0].ID != id || page[0].State != "queued" {
+		t.Fatalf("queue changed: %v", err)
+	}
+	if !slices.Equal(m.Commands(), []string{"AT", "AT+CLCC"}) {
+		t.Fatal("hardware SMS command issued")
+	}
+	_ = m.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("generation stayed active")
+	}
+}
+
 func TestDurableMockDispatchAndReceiver(t *testing.T) {
 	path := t.TempDir()
 	if err := os.Chmod(path, 0700); err != nil {

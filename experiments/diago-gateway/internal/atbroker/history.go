@@ -131,9 +131,6 @@ func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool)
 			result.DecodeFailed++
 			return nil
 		}
-		if err = s.store.MarkHistoryDecoded(persist, profile, "SM", record.Index, record.Raw); err != nil {
-			return errors.Join(errHistoryStore, err)
-		}
 		result.Decoded++
 		switch p.Encoding {
 		case sms.EncodingGSM7:
@@ -144,6 +141,9 @@ func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool)
 			result.Binary++
 		}
 		if p.Type != sms.PDUTypeDeliver {
+			if err = s.store.MarkHistoryDecoded(persist, profile, "SM", record.Index, record.Raw); err != nil {
+				return errors.Join(errHistoryStore, err)
+			}
 			return nil
 		}
 		result.Deliveries++
@@ -170,6 +170,9 @@ func (h *Hub) ImportHistory(ctx context.Context, profile string, allowRead bool)
 		}
 		if saved {
 			result.SavedMessages++
+		}
+		if err = s.store.MarkHistoryDecoded(persist, profile, "SM", record.Index, record.Raw); err != nil {
+			return errors.Join(errHistoryStore, err)
 		}
 		return nil
 	}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -46,6 +47,21 @@ type Config struct {
 	DatabaseDevice   string       `json:"database_device,omitempty"`
 	DatabaseUUID     string       `json:"database_uuid,omitempty"`
 	DatabaseWAL      bool         `json:"database_wal,omitempty"`
+	// VoiceWindow is the only way to let a usbfs gateway place or answer a
+	// cellular call. It is time-boxed, single-dial and fenced; see the type.
+	VoiceWindow VoiceWindowConfig `json:"voice_window,omitempty"`
+}
+
+// VoiceWindowConfig authorizes one short hardware voice acceptance window.
+// Calls are refused at NotAfter (Unix seconds). The dial target is the pinned
+// call.authorized_number, dialed at most once per USB generation. FenceDir is
+// a pre-created private directory on the same device as the verified database.
+type VoiceWindowConfig struct {
+	Enabled  bool   `json:"enabled"`
+	NotAfter int64  `json:"not_after"`
+	FenceDir string `json:"fence_dir"`
+	// IncomingAnswers bounds how many ringing calls may be answered per process.
+	IncomingAnswers int `json:"incoming_answers"`
 }
 
 type SIPConfig struct {
@@ -220,8 +236,11 @@ func (c *Config) Validate() error {
 		return errors.New("capability_probe requires unified mode")
 	}
 	if c.Unified() {
-		if c.Audio.PermitRuntimeRAMWrites || c.Audio.ATDevice != "" || c.Broker.Socket != "" {
-			return errors.New("unified mode cannot configure diagnostic audio or an external broker")
+		if c.Audio.ATDevice != "" || c.Broker.Socket != "" || c.Audio.PermitRuntimeRAMWrites != c.VoiceWindow.Enabled {
+			return errors.New("unified mode cannot configure diagnostic audio or an external broker outside a voice window")
+		}
+		if err := c.validateVoiceWindow(); err != nil {
+			return err
 		}
 		if c.Mode == ModeSerial && (!strings.HasPrefix(c.Device.SerialPath, "/dev/") || c.Device.USBTopology != "") {
 			return errors.New("serial mode requires exactly one explicit /dev path")
@@ -329,4 +348,33 @@ func ReadSecret(path string) (string, error) {
 
 func privateIP(ip net.IP) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+func (c *Config) validateVoiceWindow() error {
+	w := &c.VoiceWindow
+	if !w.Enabled {
+		if *w != (VoiceWindowConfig{}) {
+			return errors.New("voice_window settings require enabled")
+		}
+		return nil
+	}
+	if c.Mode != ModeUSBFS || c.SIP.RegistrationOnly || !c.Audio.PermitRuntimeRAMWrites {
+		return errors.New("voice window needs usbfs mode, calls enabled and audio.permit_runtime_ram_writes")
+	}
+	if w.NotAfter <= 0 || !strings.HasPrefix(w.FenceDir, "/") || filepath.Clean(w.FenceDir) != w.FenceDir || c.DatabasePath == "" {
+		return errors.New("voice window needs not_after, a clean absolute fence_dir and a private database")
+	}
+	if c.DatabaseMount == "" || c.DatabaseDevice == "" || c.DatabaseUUID == "" {
+		return errors.New("voice window needs a UUID-verified database mount for the fence")
+	}
+	if c.Call.AuthorizedNumber == "" || c.Call.MaxDurationSeconds == 0 || c.Call.MaxAttempts > 1 {
+		return errors.New("voice window needs a pinned number, a bounded call and one attempt")
+	}
+	if w.IncomingAnswers == 0 {
+		w.IncomingAnswers = 1
+	}
+	if w.IncomingAnswers < 1 || w.IncomingAnswers > 2 {
+		return errors.New("voice_window.incoming_answers must be 1 or 2")
+	}
+	return nil
 }

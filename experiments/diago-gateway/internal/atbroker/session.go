@@ -105,13 +105,13 @@ func (h *Hub) Handle(ctx context.Context, generation string, r Request) (json.Ra
 		}
 		return nil, ErrOffline
 	}
-	if !s.mock && r.Method != "modem.status" && r.Method != "call.incoming" && r.Method != "call.status" {
+	if !s.mock && !s.hwCalls && r.Method != "modem.status" && r.Method != "call.incoming" && r.Method != "call.status" {
 		return nil, errors.New("hardware mode is monitor-only")
 	}
 	if r.Method == "modem.status" || r.Method == "call.incoming" {
 		return s.controller.Handle(ctx, s.owner, r)
 	}
-	if r.Method == "at.query" && strings.HasPrefix(r.Command, "AT*") {
+	if r.Method == "at.query" && strings.HasPrefix(r.Command, "AT*") && !s.hwCalls {
 		return nil, errors.New("diagnostic queries disabled")
 	}
 	var result json.RawMessage
@@ -135,6 +135,7 @@ type session struct {
 	cancel                  context.CancelFunc
 	generation              string
 	mock                    bool
+	hwCalls                 bool
 	engine                  *atcore.Engine
 	controller              *Controller
 	owner                   PeerIdentity
@@ -211,7 +212,8 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 	}
 	s.owner = PeerIdentity{PID: int32(os.Getpid()), UID: uint32(os.Getuid()), StartToken: startToken}
 	policy.verifyBeforeHangup = true
-	policy.AllowIncomingActions = mock && policy.AllowIncomingActions
+	s.hwCalls = !mock && policy.HardwareCalls
+	policy.AllowIncomingActions = (mock || s.hwCalls) && policy.AllowIncomingActions
 	s.controller, err = newController(s.engine, s.generation, policy, s.routeURC)
 	if err != nil {
 		return err

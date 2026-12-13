@@ -29,6 +29,17 @@ type DialPolicy struct {
 	// process start identity for owner-death cleanup.
 	MaxCallSeconds     int
 	verifyBeforeHangup bool // enabled for unified sessions
+	// HardwareCalls lifts the unified hardware monitor-only gate for dial,
+	// answer, reject and hangup, and allows the fixed read-only AT*REGRW
+	// verifier queries. It is only set by an explicit, time-boxed voice window.
+	HardwareCalls bool
+	// NotAfter, when set, refuses new dials and answers after that instant.
+	// Hangup, status and reject are never refused so a call can always end.
+	NotAfter time.Time
+}
+
+func (p DialPolicy) windowClosed() bool {
+	return !p.NotAfter.IsZero() && !time.Now().Before(p.NotAfter)
 }
 
 type incomingSnapshot struct {
@@ -124,12 +135,18 @@ func (c *Controller) Handle(ctx context.Context, peer PeerIdentity, request Requ
 	case "call.status":
 		return c.callStatus(ctx, peer, request.Lease)
 	case "call.dial":
+		if c.policy.windowClosed() {
+			return nil, errors.New("voice window closed")
+		}
 		return c.dial(ctx, peer, request.Number)
 	case "call.hangup":
 		return c.hangup(ctx, peer, request.Lease, false)
 	case "call.answer":
 		if !c.policy.AllowIncomingActions {
 			return nil, errors.New("incoming cellular actions are disabled")
+		}
+		if c.policy.windowClosed() {
+			return nil, errors.New("voice window closed")
 		}
 		return c.answerIncoming(ctx, peer, request.EventID)
 	case "call.reject":

@@ -698,3 +698,22 @@ func (d *Duplex) finish(restore bool) error {
 	})
 	return d.closeError
 }
+
+// VerifyIdle reads the fixed audio words through an independent AT owner. It
+// is evidence that no audio task is bound and the sample rate is the original
+// 8 kHz; it cannot prove buffer contents. Read-only.
+func VerifyIdle(query ATQuery) error {
+	for _, w := range []struct {
+		address, want uint32
+	}{{hal, 0}, {hal + 0x4c, 0}, {hal + 0x50, 0}, {halRate, 8000}} {
+		reply, err := query(fmt.Sprintf("AT*REGRW=r,%08X", w.address))
+		if err != nil {
+			return err
+		}
+		var a, v uint32
+		if n, _ := fmt.Sscanf(strings.TrimSpace(reply), "*REGRW: %x, %x", &a, &v); n != 2 || a != w.address || v != w.want {
+			return fmt.Errorf("audio idle state not confirmed: %08x", w.address)
+		}
+	}
+	return nil
+}

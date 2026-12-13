@@ -3,8 +3,10 @@
 package usbfsprobe
 
 import (
+	"context"
 	"errors"
 	"os"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -126,4 +128,37 @@ func (h *USBFSTransport) claimDiagnosticScoped(verify selectionVerifier, valid f
 		_ = child.Close()
 	}()
 	return child, nil
+}
+
+// ScopedDiagnostic is the only exported diagnostic I/O entry. It reuses this
+// Interface 2 owner's enumeration, requires a non-blocking authority predicate
+// bound to one call lease, and allows at most one successful claim per
+// enumeration unless released cleanly. Release and Close are the same action.
+func (h *USBFSTransport) ScopedDiagnostic(valid func() bool) (*ScopedStream, error) {
+	if valid == nil {
+		return nil, ErrDiagnosticAuthority
+	}
+	child, err := h.claimDiagnosticScoped(verifySelection, valid)
+	if err != nil {
+		return nil, err
+	}
+	return &ScopedStream{parent: h, child: child}, nil
+}
+
+// ScopedStream is a byte stream on Interface 4. It carries no protocol.
+type ScopedStream struct {
+	parent, child *USBFSTransport
+	once          sync.Once
+	err           error
+}
+
+func (s *ScopedStream) ReadContext(ctx context.Context, p []byte) (int, error) {
+	return s.child.ReadContext(ctx, p)
+}
+func (s *ScopedStream) WriteContext(ctx context.Context, p []byte) (int, error) {
+	return s.child.WriteContext(ctx, p)
+}
+func (s *ScopedStream) Close() error {
+	s.once.Do(func() { s.err = s.parent.releaseDiagnostic(s.child) })
+	return s.err
 }

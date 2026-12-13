@@ -370,6 +370,7 @@ type gatewayRuntime struct {
 	hub            *atbroker.Hub
 	cell           gateway.BrokerCellController
 	mockMedia      gateway.MediaGuard
+	voice          voiceWindow
 	coord          *gateway.OutboundCoordinator
 	diagoServer    *diago.Diago
 	started        time.Time
@@ -691,6 +692,9 @@ func (r *gatewayRuntime) dialAllowed() bool {
 		// explicit -allow-real-dial opt-in plus the broker's own dial gate applies.
 		return r.allowRealDial && (r.cfg.OpenDestinations() || r.oneShotConfirmed)
 	}
+	if r.cfg.Mode == config.ModeUSBFS {
+		return r.windowOpen()
+	}
 	return r.cfg.Mode == modeMockModem || r.cfg.Mode == modeEcho || r.cfg.Mode == config.ModeMock
 }
 
@@ -699,7 +703,7 @@ func (r *gatewayRuntime) incomingActionsAllowed() bool {
 		return false
 	}
 	if r.cfg.Unified() {
-		return r.cfg.Mode == config.ModeMock
+		return r.cfg.Mode == config.ModeMock || (r.cfg.Mode == config.ModeUSBFS && r.windowOpen())
 	}
 	return r.cfg.Mode != modeRealModem || r.allowRealIncoming
 }
@@ -950,6 +954,10 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 
 	if dialog.Context().Err() != nil {
 		r.rejectIncoming(ctx, event, "SIP caller left before cellular answer")
+		return
+	}
+	if !r.takeIncomingAnswer() {
+		r.rejectIncoming(ctx, event, "voice window answer budget used")
 		return
 	}
 	if err = r.cell.AnswerIncoming(ctx, event); err != nil {
@@ -1240,6 +1248,9 @@ func (r *gatewayRuntime) openModemAudio(ctx context.Context) (gateway.ModemAudio
 	if r.cfg.Mode == modeMockModem {
 		return newPacingModem(ctx), nil
 	}
+	if r.cfg.Mode == config.ModeUSBFS && r.cfg.VoiceWindow.Enabled {
+		return r.openWindowAudio(ctx)
+	}
 	if r.cfg.Unified() {
 		return nil, errors.New("hardware audio is disabled")
 	}
@@ -1361,6 +1372,7 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 		"rss_kb":            rss,
 		"cpu_ms":            cpu,
 		"dial_allowed":      r.dialAllowed(),
+		"voice_window_open": r.windowOpen(),
 		"open_destinations": r.cfg.OpenDestinations(),
 		"goroutines":        goruntime.NumGoroutine(),
 	}

@@ -109,7 +109,7 @@ func queryAllowed(command string) bool {
 		return false
 	}
 	address := strings.ToUpper(command[len(prefix):])
-	for _, allowed := range []string{"802B06A8", "802EE5B4", "802EE5B8", "802EE5BC", "802B06AC", "802B06B0", "8030F2B8", "8030EA0C", "8030F2D4", "802B0EFC", "802B0F04", "802B111C", "802B1124"} {
+	for _, allowed := range []string{"802B06A8", "802EE5B4", "802EE5B8", "802EE5BC", "802B06AC", "802B06B0", "8030F2B8", "8030EA0C", "8030F2D4", "802B0EFC", "802B0F04", "802B111C", "802B1124", "7E40645C", "7E4064A8", "7E4064AC", "7E4064F8"} {
 		if address == allowed {
 			return true
 		}

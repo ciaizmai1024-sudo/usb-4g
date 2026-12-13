@@ -23,6 +23,16 @@ DSLN 真机通过统一 Broker 只读查得 SIM ready、PDU 模式、CPMS 与 CN
 
 细节见 [真机只读实测](phase2a-immortalwrt.md) 和 [Phase 2 短信/Web 预览](phase2-sms-web.md)。尚未达到真实短信 V0.1 发布门槛。
 
+## Phase 4B 增量证据
+
+| 功能 | 已验证 | 未启用 / 未证明 |
+| --- | --- | --- |
+| 独立 USBFS Mobile Diag | 复用 Interface 2 已验证枚举及传输框架；假 ioctl 验证 4 的 claim、Bulk、断线、释放、假媒体分包 | 真机从未 claim Interface 4；未接生产媒体，不发送诊断命令 |
+| 私有媒体与 tty 解耦 | 上下文读写接口、现有 PCM 解析、合成队列与超时；历史固件版本与当前缓存一致 | 固件二进制/符号等同性、窄帧解释、真机稳定和双向可懂度 |
+| SIP/PCMU | 已有多账号 Digest、本地模拟 INVITE/CANCEL/BYE、双向 RTP、通话中 mock SMS 的测试回归 | 真机入呼/呼出继续禁用；Linphone/Tailnet、DTMF 与真实媒体未验收 |
+
+详见 [USBFS 诊断传输](phase4b-diag-transport.md) 和 [媒体协议](phase4b-media-protocol.md)。
+
 ## Phase 1C 增量证据
 
 | 功能 | 本阶段结果 | 未证明 |

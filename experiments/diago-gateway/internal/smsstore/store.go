@@ -207,6 +207,18 @@ func (s *Store) Close() error {
 
 func (s *Store) Revision() uint64 { return s.revision.Load() }
 
+// EnableWAL changes the SQLite journal mode and confirms it was accepted.
+func (s *Store) EnableWAL(ctx context.Context) error {
+	var mode string
+	if err := s.db.QueryRowContext(ctx, `PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
+		return err
+	}
+	if mode != "wal" {
+		return errors.New("SQLite WAL mode unavailable")
+	}
+	return nil
+}
+
 func (s *Store) Check(ctx context.Context) error {
 	rows, err := s.db.QueryContext(ctx, `PRAGMA integrity_check`)
 	if err != nil {

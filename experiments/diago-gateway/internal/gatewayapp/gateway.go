@@ -187,12 +187,22 @@ func runContext(parent context.Context, o options) error {
 	var web http.Handler
 	if cfg.Unified() {
 		app.hub = new(atbroker.Hub)
+		if cfg.DatabasePath != "" && cfg.DatabaseMount != "" {
+			if err := verifyDatabaseMount(cfg.DatabaseMount, cfg.DatabaseDevice, cfg.DatabasePath); err != nil {
+				return fmt.Errorf("database mount guard: %w", err)
+			}
+		}
 		if !o.dryRun && cfg.DatabasePath != "" {
 			db, err := smsstore.Open(ctx, cfg.DatabasePath)
 			if err != nil {
 				return err
 			}
 			defer db.Close()
+			if cfg.DatabaseWAL {
+				if err := db.EnableWAL(ctx); err != nil {
+					return fmt.Errorf("database WAL: %w", err)
+				}
+			}
 			app.hub.Store = db
 			if cfg.WebVerifierFile != "" {
 				ui, err := smsweb.New(db, cfg.WebVerifierFile, cfg.Mode == config.ModeMock)

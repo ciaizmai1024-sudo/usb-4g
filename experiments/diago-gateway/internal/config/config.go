@@ -42,6 +42,9 @@ type Config struct {
 	WebVerifierFile  string       `json:"web_verifier_file,omitempty"`
 	CapabilityProbe  bool         `json:"capability_probe,omitempty"`
 	HistoryProfile   string       `json:"history_profile,omitempty"`
+	DatabaseMount    string       `json:"database_mount,omitempty"`
+	DatabaseDevice   string       `json:"database_device,omitempty"`
+	DatabaseWAL      bool         `json:"database_wal,omitempty"`
 }
 
 type SIPConfig struct {
@@ -187,6 +190,15 @@ func (c *Config) Validate() error {
 		if !c.Unified() || !strings.HasPrefix(c.DatabasePath, "/") || (c.WebVerifierFile != "" && !strings.HasPrefix(c.WebVerifierFile, "/")) {
 			return errors.New("SMS storage requires unified mode and absolute private paths")
 		}
+	}
+	if (c.DatabaseMount == "") != (c.DatabaseDevice == "") {
+		return errors.New("database_mount and database_device must be configured together")
+	}
+	if c.DatabaseMount != "" && (!strings.HasPrefix(c.DatabaseMount, "/") || !strings.HasPrefix(c.DatabaseDevice, "/dev/") || !strings.HasPrefix(c.DatabasePath, strings.TrimRight(c.DatabaseMount, "/")+"/")) {
+		return errors.New("invalid database mount guard")
+	}
+	if c.DatabaseWAL && c.DatabasePath == "" {
+		return errors.New("database_wal requires database_path")
 	}
 	if c.HistoryProfile != "" && (!c.Unified() || c.DatabasePath == "" || c.WebVerifierFile == "" || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(c.HistoryProfile)) {
 		return errors.New("history_profile requires unified mode, private database, verifier and 64 lowercase hex characters")

@@ -1,5 +1,9 @@
 # 架构审计与整合决策
 
+## Phase 3B：只读能力探测（进行中）
+
+统一 Hub 固定查询列表经过 generation 的普通优先级 scheduler 与 transaction gate；明确启用 `capability_probe` 后每代一次，不向 Web 暴露任意 AT。快照仅属于当前已就绪代次，断开即失效。Web 读取缓存并通过既有 SSE 提示刷新，任何页面访问不触发 AT；当前尚无低频动态补查。结果与未完成项见 [Phase 3B](phase3b-modem-capabilities.md)。硬件短信读写、删除和通话动作仍然关闭。
+
 ## Phase 1C：实际接线
 
 `experiments/diago-gateway/cmd/usb4gd` 是新的统一入口，旧 SIP 实验命令及独立 USB Probe 保留。`gatewayapp` 复用 Diago、Digest、Registrar、呼叫协调和 PCMU；以进程内 BrokerClient 适配到 `internal/atbroker.Hub`，保留原 Unix socket 适配。`Hub` 接收 `atcore.Transport`，使用既有 `atcore.Engine` 和通话 Controller。`internal/sms.ATModem` 复用 PDU 与交互发送，通过同一 Controller gate 执行整笔短信事务；不会自行打开设备。

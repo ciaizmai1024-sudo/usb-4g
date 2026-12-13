@@ -1,5 +1,9 @@
 # 功能映射与证据等级
 
+## Phase 3B 增量证据（未完成）
+
+DSLN 真机通过统一 Broker 只读查得 SIM ready、PDU 模式、CPMS 与 CNMI 参数；当前 SM 50/50 已满，未读取或删除短信。静态代次快照与认证 Web 基础显示已接线；动态补查、完整身份信息、设备故障模拟及手机截图尚未验收，详见 [Phase 3B](phase3b-modem-capabilities.md)。
+
 ## Phase 3A 增量证据
 
 统一 `usb4gd` 已由操作方配合完成真实无模组启动及同一进程三轮物理拔插，逐轮进入新 generation，Web 保持运行；详见 [Phase 3A 热插拔](phase3a-hotplug.md)。真实 SMS 能力查询、接收发送、手机访问及正式部署仍待完成，不能标记 V0.1 正式版。

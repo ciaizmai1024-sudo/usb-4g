@@ -195,10 +195,14 @@ func runContext(parent context.Context, o options) error {
 			defer db.Close()
 			app.hub.Store = db
 			if cfg.WebVerifierFile != "" {
-				web, err = smsweb.New(db, cfg.WebVerifierFile, cfg.Mode == config.ModeMock)
+				ui, err := smsweb.New(db, cfg.WebVerifierFile, cfg.Mode == config.ModeMock)
 				if err != nil {
 					return err
 				}
+				ui.SetModemStatus(func() any {
+					return map[string]any{"transport": cfg.Mode, "broker": app.hub.Health(), "capabilities": app.hub.Capabilities()}
+				})
+				web = ui
 			}
 		}
 		app.broker = app.localClient("")
@@ -212,6 +216,11 @@ func runContext(parent context.Context, o options) error {
 				}
 			}()
 			defer func() { cancelBroker(); <-done }()
+			if cfg.CapabilityProbe {
+				probeDone := make(chan struct{})
+				go func() { defer close(probeDone); app.runCapabilityProbe(brokerCtx) }()
+				defer func() { cancelBroker(); <-probeDone }()
+			}
 			if cfg.Mode == config.ModeMock && app.hub.Store != nil {
 				outboxDone := make(chan struct{})
 				go func() { defer close(outboxDone); app.runOutbox(brokerCtx) }()
@@ -1318,6 +1327,7 @@ func (r *gatewayRuntime) handleStatus(w http.ResponseWriter, req *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	if r.hub != nil {
 		body["broker"] = r.hub.Health()
+		body["capabilities"] = r.hub.Capabilities()
 		body["modem_ready"] = r.hub.ReadyGeneration() != ""
 	}
 	if err := jsonEncode(w, body); err != nil {

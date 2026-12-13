@@ -28,6 +28,7 @@ type Hub struct {
 	sms            smsHistory
 	mockSMSTimeout time.Duration   // zero uses the normal job budget
 	Store          *smsstore.Store // set before Serve; nil retains the Phase 1C mock API
+	capabilities   *CapabilityReport
 }
 
 type Health struct {
@@ -173,6 +174,7 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 		cancel()
 		h.mu.Lock()
 		h.ready = nil
+		h.capabilities = nil
 		h.state = "disconnected"
 		h.mu.Unlock()
 		if s.queue != nil {

@@ -34,10 +34,26 @@ async function render(more=false) {
   }
   cursor = rows.at(-1)?.id ?? 0; el('more').hidden = rows.length < 30;
 }
+async function renderModem() {
+  const s=await request('modem/status');
+  if (!s) {el('modem').textContent='状态不可用';return;}
+  const b=s.broker||{}, report=s.capabilities;
+  const lines=[`连接：${b.state||'未知'} (${s.transport||'未知'})`];
+  if(report){
+    lines.push(`代次：${report.generation}`,`更新时间：${new Date(report.updated).toLocaleString()}`);
+    const fields={'AT+CPIN?':'SIM','AT+CSQ':'信号','AT+CEREG?':'LTE 注册','AT+CPMS?':'短信存储','AT+CNMI?':'短信通知','AT+CMGF?':'短信模式'};
+    for(const r of report.results){if(fields[r.command])lines.push(`${fields[r.command]}：${r.lines?.join(' ')||r.outcome}`);}
+    const cpms=report.results.find(r=>r.command==='AT+CPMS?')?.lines?.[0];
+    const m=cpms?.match(/^\+CPMS:\s*"[^"]+",(\d+),(\d+)/);
+    if(m){const used=Number(m[1]),total=Number(m[2]);if(total>=used&&total>0){lines.push(`可用：${total-used} / ${total}`);if(used/total>=0.9)lines.push('警告：短信存储接近满载');}}
+  }else lines.push('能力快照不可用或正在查询');
+  el('modem').textContent=lines.join('\n');
+}
 function signed(info) {
   csrf=info.csrf; el('login').hidden=true; el('inbox').hidden=false; el('send').hidden=!info.send_enabled;
   el('status').textContent=info.send_enabled?'模拟模式':'只读';
-  events?.close(); events=new EventSource('/api/v1/events'); events.addEventListener('refresh', () => render().catch(() => {}));
+  events?.close(); events=new EventSource('/api/v1/events'); events.addEventListener('refresh', () => {render().catch(() => {});renderModem().catch(()=>{});});
+  renderModem().catch(()=>{});
   return render();
 }
 function setError(e) { el('status').textContent = '操作未完成：' + e.message; }

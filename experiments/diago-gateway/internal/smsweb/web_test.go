@@ -39,6 +39,7 @@ func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	web.SetModemStatus(func() any { return map[string]string{"generation": "synthetic-generation"} })
 	srv := httptest.NewServer(web)
 	defer srv.Close()
 	client := srv.Client()
@@ -71,6 +72,7 @@ func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
 		}
 	}
 	status(req("GET", "/api/v1/sms/messages", "", "", "", nil), 401)
+	status(req("GET", "/api/v1/modem/status", "", "", "", nil), 401)
 	status(req("POST", "/api/v1/sms/send", "{}", "", "", nil), 401)
 	login := req("POST", "/api/v1/login", `{"password":"`+pass+`"}`, "", "", nil)
 	var auth struct {
@@ -85,6 +87,12 @@ func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
 		t.Fatal("bad session cookie")
 	}
 	c := cookies[0]
+	modem := req("GET", "/api/v1/modem/status", "", "", "", c)
+	var snapshot map[string]string
+	if err = json.NewDecoder(modem.Body).Decode(&snapshot); err != nil || snapshot["generation"] != "synthetic-generation" {
+		t.Fatal("invalid modem snapshot", err)
+	}
+	status(modem, 200)
 	status(req("POST", "/api/v1/sms/send", "{}", "", "", c), 403)
 	r := httptest.NewRequest("POST", "http://localhost/api/v1/sms/send", nil)
 	r.AddCookie(c)

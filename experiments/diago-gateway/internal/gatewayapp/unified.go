@@ -62,6 +62,29 @@ func (r *gatewayRuntime) runUnified(ctx context.Context) error {
 	return r.serveHardware(ctx, policy)
 }
 
+// One bounded probe per generation. A failed or uncertain query is never
+// repeated in that generation; transport reconciliation owns recovery.
+func (r *gatewayRuntime) runCapabilityProbe(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var attempted string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			generation := r.hub.ReadyGeneration()
+			if generation == "" || generation == attempted {
+				continue
+			}
+			attempted = generation
+			if _, err := r.hub.ProbeCapabilities(ctx); err != nil && ctx.Err() == nil {
+				r.log.Warn("capability probe incomplete")
+			}
+		}
+	}
+}
+
 func (r *gatewayRuntime) runOutbox(ctx context.Context) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()

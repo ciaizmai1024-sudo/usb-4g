@@ -345,6 +345,57 @@ func TestUnifiedHardwareModeRefusesSideEffects(t *testing.T) {
 
 // Hardware mode must not consume a persisted queue or read a notified SMS
 // until separate real-device authorization is implemented and enabled.
+func TestCapabilityProbeUsesFixedReadOnlyCommands(t *testing.T) {
+	h := new(Hub)
+	m := fakemodem.New(fakemodem.Options{})
+	ctx, done := startHub(t, h, m, false)
+	eventually(t, func() bool { return h.ReadyGeneration() != "" })
+	report, err := h.ProbeCapabilities(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Generation != h.ReadyGeneration() || len(report.Results) != len(capabilityQueries) {
+		t.Fatal("invalid report")
+	}
+	sawSignal, sawUnsupported := false, false
+	for _, r := range report.Results {
+		if r.Command == "AT+CSQ" && r.Outcome == "ok" && slices.Equal(r.Lines, []string{"+CSQ: 18,99"}) {
+			sawSignal = true
+		}
+		if r.Outcome == "error" {
+			sawUnsupported = true
+		}
+	}
+	if !sawSignal || !sawUnsupported {
+		t.Fatal("expected supported and optional unsupported results")
+	}
+	snapshot := h.Capabilities()
+	if snapshot == nil || snapshot.Generation != report.Generation {
+		t.Fatal("missing snapshot")
+	}
+	report.Results[0].Outcome = "modified"
+	snapshot.Results[0].Outcome = "modified"
+	if h.Capabilities().Results[0].Outcome == "modified" {
+		t.Fatal("snapshot alias")
+	}
+	expected := append([]string{"AT", "AT+CLCC"}, capabilityQueries...)
+	if !slices.Equal(m.Commands(), expected) {
+		t.Fatal("unexpected command sequence")
+	}
+	_ = m.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("generation stayed active")
+	}
+	if h.Capabilities() != nil {
+		t.Fatal("stale disconnected snapshot")
+	}
+	if _, err = h.ProbeCapabilities(ctx); !errors.Is(err, ErrOffline) {
+		t.Fatal("disconnected probe succeeded")
+	}
+}
+
 func TestHardwareDurableSMSRemainsDisabled(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {

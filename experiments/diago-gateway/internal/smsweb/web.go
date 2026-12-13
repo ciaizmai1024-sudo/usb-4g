@@ -44,7 +44,11 @@ type Web struct {
 	sessions            map[string]access
 	nextLogin, nextSend time.Time
 	listeners           chan struct{}
+	modemStatus         func() any // assigned before the HTTP server starts
 }
+
+// SetModemStatus attaches an in-memory snapshot provider, never an AT command.
+func (web *Web) SetModemStatus(f func() any) { web.modemStatus = f }
 
 func Verifier(password string) (string, error) {
 	if len(password) < 16 || len(password) > 256 {
@@ -132,6 +136,12 @@ func (web *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/modem/status":
+		if web.modemStatus == nil {
+			respond(w, 200, nil)
+		} else {
+			respond(w, 200, web.modemStatus())
+		}
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/session":
 		respond(w, 200, map[string]any{"csrf": a.token, "send_enabled": web.allowSend})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sms/messages":
@@ -358,6 +368,11 @@ func (web *Web) events(w http.ResponseWriter, r *http.Request, expiry time.Time)
 		return err == nil && ctl.Flush() == nil
 	}
 	last := web.store.Revision()
+	var lastModem string
+	if web.modemStatus != nil {
+		data, _ := json.Marshal(web.modemStatus())
+		lastModem = string(data)
+	}
 	if !write("event: refresh\ndata: {}\n\n") {
 		return
 	}
@@ -374,8 +389,15 @@ func (web *Web) events(w http.ResponseWriter, r *http.Request, expiry time.Time)
 				return
 			}
 			n := web.store.Revision()
+			modemChanged := false
+			if web.modemStatus != nil {
+				data, _ := json.Marshal(web.modemStatus())
+				next := string(data)
+				modemChanged = next != lastModem
+				lastModem = next
+			}
 			beats++
-			if n != last {
+			if n != last || modemChanged {
 				if !write("event: refresh\ndata: {}\n\n") {
 					return
 				}

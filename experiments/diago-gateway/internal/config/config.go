@@ -40,6 +40,7 @@ type Config struct {
 	Device           DeviceConfig `json:"device,omitempty"`
 	DatabasePath     string       `json:"database_path,omitempty"`
 	WebVerifierFile  string       `json:"web_verifier_file,omitempty"`
+	CapabilityProbe  bool         `json:"capability_probe,omitempty"`
 }
 
 type SIPConfig struct {
@@ -185,6 +186,9 @@ func (c *Config) Validate() error {
 		if !c.Unified() || !strings.HasPrefix(c.DatabasePath, "/") || (c.WebVerifierFile != "" && !strings.HasPrefix(c.WebVerifierFile, "/")) {
 			return errors.New("SMS storage requires unified mode and absolute private paths")
 		}
+	}
+	if c.CapabilityProbe && !c.Unified() {
+		return errors.New("capability_probe requires unified mode")
 	}
 	if c.Unified() {
 		if c.Audio.PermitRuntimeRAMWrites || c.Audio.ATDevice != "" || c.Broker.Socket != "" {

@@ -238,7 +238,11 @@ func (s *session) routeURC(line string) {
 		s.eventMu.Unlock()
 		if !s.mock {
 			if s.inboundProfile != "" {
-				s.routeInboundStored(u)
+				if s.inboundSync && !s.inboundReady.Load() {
+					s.requireResync()
+				} else {
+					s.routeInboundStored(u)
+				}
 			}
 			return
 		}

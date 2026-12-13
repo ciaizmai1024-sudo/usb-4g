@@ -43,6 +43,7 @@ type Config struct {
 	WebVerifierFile  string       `json:"web_verifier_file,omitempty"`
 	CapabilityProbe  bool         `json:"capability_probe,omitempty"`
 	HistoryProfile   string       `json:"history_profile,omitempty"`
+	SMSReceive       bool         `json:"sms_receive,omitempty"`
 	DatabaseMount    string       `json:"database_mount,omitempty"`
 	DatabaseDevice   string       `json:"database_device,omitempty"`
 	DatabaseUUID     string       `json:"database_uuid,omitempty"`
@@ -246,6 +247,9 @@ func (c *Config) Validate() error {
 	}
 	if c.HistoryProfile != "" && (!c.Unified() || c.DatabasePath == "" || c.WebVerifierFile == "" || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(c.HistoryProfile)) {
 		return errors.New("history_profile requires unified mode, private database, verifier and 64 lowercase hex characters")
+	}
+	if c.SMSReceive && (c.Mode != ModeUSBFS || c.HistoryProfile == "" || c.DatabaseMount == "" || c.DatabaseDevice == "" || c.DatabaseUUID == "") {
+		return errors.New("sms_receive requires USBFS, a history profile and a UUID-guarded database mount")
 	}
 	if c.CapabilityProbe && !c.Unified() {
 		return errors.New("capability_probe requires unified mode")

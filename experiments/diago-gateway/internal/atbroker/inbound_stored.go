@@ -11,8 +11,8 @@ import (
 	"example.com/usb4g/diago-gateway/internal/sms"
 )
 
-// Experimental only: this is not enabled by production configuration. The
-// recovery scan, direct delivery and report handling are not yet integrated.
+// Experimental opt-in path: direct delivery and report handling are not yet
+// integrated, and no production recovery scan entry point exists.
 func (s *session) routeInboundStored(notice string) {
 	match := storedNotice.FindStringSubmatch(notice)
 	if match == nil || s.store == nil {

@@ -210,6 +210,11 @@ func runContext(parent context.Context, o options) error {
 				}
 			}
 			app.hub.Store = db
+			if cfg.SMSReceive {
+				if err := app.hub.ConfigureStoredInbound(ctx, cfg.HistoryProfile); err != nil {
+					return fmt.Errorf("SMS receive: %w", err)
+				}
+			}
 			if cfg.WebVerifierFile != "" {
 				ui, err := smsweb.New(db, cfg.WebVerifierFile, cfg.Mode == config.ModeMock)
 				if err != nil {

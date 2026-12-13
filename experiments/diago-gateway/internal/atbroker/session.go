@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"example.com/usb4g/diago-gateway/internal/atcore"
@@ -27,8 +28,8 @@ type Hub struct {
 	resync            bool
 	sms               smsHistory
 	mockSMSTimeout    time.Duration   // zero uses the normal job budget
-	inboundProfile    string          // experimental, set only by tests until recovery is complete
-	inboundSync       bool            // experimental; schema preparation remains explicit
+	inboundProfile    string          // experimental; immutable once Serve begins
+	inboundSync       bool            // experimental opt-in; schema preparation remains explicit
 	Store             *smsstore.Store // set before Serve; nil retains the Phase 1C mock API
 	capabilities      *CapabilityReport
 	historyMu         sync.Mutex
@@ -148,6 +149,7 @@ type session struct {
 	inboundProfile          string
 	inboundSync             bool
 	inboundEpoch            int64
+	inboundReady            atomic.Bool
 	smsTimeout              time.Duration
 	eventMu                 sync.Mutex
 	network, notices, reads uint64
@@ -273,6 +275,15 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 	s.eventMu.Lock()
 	s.queue = newScheduler(ctx)
 	s.eventMu.Unlock()
+	if s.inboundSync {
+		probe, stop := context.WithTimeout(ctx, 5*time.Second)
+		_, err = s.checkInboundPreflight(probe)
+		stop()
+		if err != nil {
+			return errors.New("inbound receive preflight failed")
+		}
+		s.inboundReady.Store(true)
+	}
 	if s.mock && s.store != nil {
 		scan, stop := context.WithTimeout(ctx, 5*time.Second)
 		err := s.queue.do(scan, false, s.scanStoredMock)

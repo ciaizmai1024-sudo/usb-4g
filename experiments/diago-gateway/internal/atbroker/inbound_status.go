@@ -7,7 +7,7 @@ import (
 
 // InboundReceiveStatus reports only coarse state, never profile or SMS data.
 // Monitoring does not imply network delivery, SIM free space or complete SMS.
-// The experimental path is not configured by production code.
+// The experimental path is explicitly opt-in and has not passed hardware acceptance.
 func (h *Hub) InboundReceiveStatus() string {
 	if !h.inboundSync {
 		return "disabled"

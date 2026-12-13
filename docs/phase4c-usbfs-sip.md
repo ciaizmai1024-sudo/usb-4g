@@ -14,13 +14,13 @@
 | Linphone 手动添加 SIP 账户 | 值 |
 | --- | --- |
 | Transport | UDP（不是 TCP/TLS） |
-| SIP server / proxy | `sip:172.22.22.1:5064;transport=udp` |
+| SIP server / proxy | `sip:172.22.22.1:5060;transport=udp` |
 | Identity | `sip:probe@172.22.22.1` |
 | Username / Realm | `probe` / `usb4gd`（realm 通常自动学习） |
 | Password | 路由器私有 `/mnt/mmcblk0p19/usb4g/sip-secret`，不要贴到聊天或报告 |
 | 注册有效期 | 客户端可设 300 秒，服务器上限 300 秒 |
 
-初次验收使用 UDP 15064，后按用户要求改为 UDP 5064；在新端口复验 Digest 注册/注销均返回 `200`。旧配置保存在 `phase4c-290188c/config-sip-before-5064.json`。5064 不是 SIP 标准默认端口，客户端仍须显式填写。
+初次验收使用 UDP 15064，随后改为 UDP 5064，现为标准 SIP UDP 5060；在现端口复验 Digest 注册/注销均返回 `200`。上一份配置保存在 `phase4c-290188c/config-sip-before-5060.json`。仍为只注册模式，未启用真实通话或诊断音频。
 
 只接受 `172.22.22.0/24`。通过 LAN 测试客户端完成未认证 `401`、Digest `200`、请求 600 秒被限制至 300 秒、只注销测试客户端自己的 Contact `200`。初次测试的一个 Contact 随 300 秒自然过期，未使用全账号清除。未操作手机 Linphone；当前允许注册/注销，禁止拨出和接听。没有开 WAN、端口转发或改防火墙。TLS Web 独立于 SIP；Digest 不加密 SIP/RTP。
 

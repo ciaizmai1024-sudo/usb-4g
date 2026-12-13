@@ -516,7 +516,7 @@ func TestHistoryImportFakeModemExplicitAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Records != 5 || first.DecodeFailed != 1 || first.SavedMessages != 3 {
+	if first.Records != 5 || first.DecodeFailed != 1 || first.SavedMessages != 3 || first.NewRecords != 5 || first.Duplicates != 0 || first.UCS2 != 4 || first.ChineseMessages != 3 || first.LongTotal != 1 || first.LongComplete != 1 || first.LongIncomplete != 0 || first.Unread != 5 {
 		t.Fatalf("unexpected import counts: %+v", first)
 	}
 	rows, err := store.Messages(ctx, 0, 10)
@@ -524,7 +524,7 @@ func TestHistoryImportFakeModemExplicitAndIdempotent(t *testing.T) {
 		t.Fatal("inbox not imported", len(rows), err)
 	}
 	again, err := h.ImportHistory(ctx, profile, true)
-	if err != nil || again.Records != 5 || again.SavedMessages != 0 {
+	if err != nil || again.Records != 5 || again.SavedMessages != 0 || again.NewRecords != 0 || again.Duplicates != 5 {
 		t.Fatal("repeat not idempotent", again, err)
 	}
 	for _, cmd := range m.Commands() {

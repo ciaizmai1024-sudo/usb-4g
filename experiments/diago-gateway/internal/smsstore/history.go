@@ -46,6 +46,18 @@ func (s *Store) FinishHistory(ctx context.Context, job int64, generation string)
 	return nil
 }
 
+// HasHistoryRecord checks exact position and PDU fingerprint without exposing PDU.
+func (s *Store) HasHistoryRecord(ctx context.Context, profile, storage string, slot int, raw string) (bool, error) {
+	wire, err := hex.DecodeString(raw)
+	if err != nil {
+		return false, errors.New("invalid history PDU")
+	}
+	sum := sha256.Sum256(wire)
+	var exists int
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM history_records WHERE profile=? AND storage=? AND slot=? AND fingerprint=?)`, profile, storage, slot, hex.EncodeToString(sum[:])).Scan(&exists)
+	return exists != 0, err
+}
+
 // RecordHistory atomically stores raw PDU, position observation, and checkpoint.
 // Repeated bytes at different positions are separate records. An identical PDU
 // observed again at the same position is treated as the same observation but

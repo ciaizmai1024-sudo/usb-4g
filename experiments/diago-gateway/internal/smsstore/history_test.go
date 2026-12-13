@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,14 +67,18 @@ func TestHistoryWALBackupRestoresRawRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	dest := filepath.Join(filepath.Dir(path), "wal-backup.db")
-	if err = s.Backup(ctx, dest); err != nil {
-		t.Fatal(err)
+	sum, err := s.OnlineBackup(ctx, dest)
+	if err != nil || len(sum) != 64 {
+		t.Fatal("online backup", err)
 	}
 	raw, err := os.ReadFile(dest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256(raw)
+	if fmt.Sprintf("%x", hash) != sum {
+		t.Fatal("incorrect backup SHA-256")
+	}
 	again, err := os.ReadFile(dest)
 	if err != nil || sha256.Sum256(again) != hash {
 		t.Fatal("backup checksum mismatch", err)

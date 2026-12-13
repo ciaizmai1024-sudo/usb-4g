@@ -29,6 +29,7 @@ type Hub struct {
 	mockSMSTimeout time.Duration   // zero uses the normal job budget
 	Store          *smsstore.Store // set before Serve; nil retains the Phase 1C mock API
 	capabilities   *CapabilityReport
+	historyMu      sync.Mutex
 }
 
 type Health struct {

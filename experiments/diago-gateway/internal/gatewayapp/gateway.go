@@ -191,6 +191,9 @@ func runContext(parent context.Context, o options) error {
 			if err := verifyDatabaseMount(cfg.DatabaseMount, cfg.DatabaseDevice, cfg.DatabasePath); err != nil {
 				return fmt.Errorf("database mount guard: %w", err)
 			}
+			if err := verifyDatabaseUUID(cfg.DatabaseDevice, cfg.DatabaseUUID); err != nil {
+				return fmt.Errorf("database UUID guard: %w", err)
+			}
 		}
 		if !o.dryRun && cfg.DatabasePath != "" {
 			db, err := smsstore.Open(ctx, cfg.DatabasePath)
@@ -210,7 +213,7 @@ func runContext(parent context.Context, o options) error {
 					return err
 				}
 				if cfg.HistoryProfile != "" {
-					ui.SetHistoryImport(func(ctx context.Context) (any, error) { return app.hub.ImportHistory(ctx, cfg.HistoryProfile, true) })
+					ui.SetHistoryImport(func(ctx context.Context) (any, error) { return importAndBackup(ctx, app.hub, db, cfg) })
 				}
 				ui.SetModemStatus(func() any {
 					return map[string]any{"transport": cfg.Mode, "broker": app.hub.Health(), "capabilities": app.hub.Capabilities()}

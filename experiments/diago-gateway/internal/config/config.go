@@ -44,6 +44,7 @@ type Config struct {
 	HistoryProfile   string       `json:"history_profile,omitempty"`
 	DatabaseMount    string       `json:"database_mount,omitempty"`
 	DatabaseDevice   string       `json:"database_device,omitempty"`
+	DatabaseUUID     string       `json:"database_uuid,omitempty"`
 	DatabaseWAL      bool         `json:"database_wal,omitempty"`
 }
 
@@ -196,6 +197,9 @@ func (c *Config) Validate() error {
 	}
 	if c.DatabaseMount != "" && (!strings.HasPrefix(c.DatabaseMount, "/") || !strings.HasPrefix(c.DatabaseDevice, "/dev/") || !strings.HasPrefix(c.DatabasePath, strings.TrimRight(c.DatabaseMount, "/")+"/")) {
 		return errors.New("invalid database mount guard")
+	}
+	if c.DatabaseUUID != "" && (c.DatabaseMount == "" || !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`).MatchString(c.DatabaseUUID)) {
+		return errors.New("database_uuid requires mount guard and canonical lowercase UUID")
 	}
 	if c.DatabaseWAL && c.DatabasePath == "" {
 		return errors.New("database_wal requires database_path")

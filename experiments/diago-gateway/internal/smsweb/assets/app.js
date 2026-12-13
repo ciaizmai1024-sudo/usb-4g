@@ -1,84 +1,165 @@
 'use strict';
 const el = id => document.getElementById(id);
-let csrf = '', cursor = 0, events, retryKey, draft;
-const label = {queued:'排队',sending:'发送中',submitted:'已提交（未确认送达）',delivered:'已送达',failed:'失败',unknown:'结果未知，请勿重复发送'};
-async function request(path, opt = {}) {
-  const res = await fetch('/api/v1/' + path, {...opt, cache:'no-store'});
-  if (!res.ok) throw Error((await res.json()).error);
-  return res.json();
+const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+const state = {csrf:'', session:0, events:null, busy:false, pending:false, messages:[], contacts:[], peer:null, tab:'sms', scroll:0};
+const byTime = (a,b) => b.event_ms - a.event_ms || b.id - a.id;
+const day = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'long', day:'numeric'});
+const clock = new Intl.DateTimeFormat('zh-CN', {hour:'2-digit', minute:'2-digit'});
+const brief = new Intl.DateTimeFormat('zh-CN', {month:'short', day:'numeric'});
+const statuses = {login_failed:'管理密码不正确', rate_limited:'操作太频繁，请稍后再试', login_required:'登录已过期，请重新登录', contact_not_saved:'无法保存，请检查姓名和号码'};
+function notice(text='') { el('status').textContent=text; el('status').hidden=!text; }
+function fail(e) { if(e.message==='login_required') reset(); notice(statuses[e.message] || '操作未完成，请稍后再试。'); }
+async function api(path, body) {
+  const init={cache:'no-store'};
+  if(body!==undefined) Object.assign(init,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':state.csrf},body:JSON.stringify(body)});
+  const response=await fetch('/api/v1/'+path,init);
+  const value=await response.json();
+  if(!response.ok) throw Error(value.error);
+  return value;
 }
-function post(path, value, more = {}) { return request(path, {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf,...more}, body:JSON.stringify(value)}); }
-async function render(more=false) {
-  const peer=el('peer').value;
-  const query=new URLSearchParams({peer,direction:el('direction').value,q:el('search').value});
-  if(more && cursor) query.set('before', cursor);
-  const rows = await request('sms/messages?' + query);
-  if (!more) {
-    const conversations=await request('sms/conversations');
-    const select=el('peer'), all=new Option('全部会话','');
-    select.replaceChildren(all);
-    for(const c of conversations) select.add(new Option((c.label || c.peer)+(c.unread?' · 未读 '+c.unread:''),c.peer));
-    if(peer && !Array.from(select.options).some(o=>o.value===peer)) select.add(new Option(peer,peer));
-    select.value=peer;
+function icon(id) { const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'); const use=document.createElementNS(svg.namespaceURI,'use'); use.setAttribute('href','#'+id); svg.append(use); svg.setAttribute('aria-hidden','true'); return svg; }
+function avatar(name) { const a=node('span','avatar'); a.setAttribute('aria-hidden','true'); if(name) a.textContent=Array.from(name.trim())[0] || ''; if(!a.textContent) a.append(icon('person')); return a; }
+function nameFor(peer) { return state.contacts.find(c=>c.peer===peer)?.label || ''; }
+function reconcile(root, models, build) {
+  const previous=new Map([...root.children].map(child=>[child.dataset.key,child]));
+  models.forEach((model,index)=>{
+    const {key, signature}=model;
+    let current=previous.get(key); previous.delete(key);
+    if(!current || current.signature!==signature){
+      const replacement=build(model); replacement.dataset.key=key; replacement.signature=signature;
+      if(current) current.replaceWith(replacement); current=replacement;
+    }
+    const slot=root.children[index]; if(slot!==current) root.insertBefore(current,slot || null);
+  });
+  for(const stale of previous.values()) stale.remove();
+}
+function conversations() {
+  const groups=new Map();
+  for(const m of state.messages) {
+    if(!groups.has(m.peer)) groups.set(m.peer,{peer:m.peer,label:nameFor(m.peer),messages:[]});
+    groups.get(m.peer).messages.push(m);
   }
-  if (!more) el('list').replaceChildren();
-  for (const m of rows) {
-    const item = document.createElement('li');
-    const head = document.createElement('strong'); head.textContent = `${m.direction === 'in' ? '收件' : '发件'} · ${m.peer}`;
-    const body = document.createElement('p'); body.textContent = m.body;
-    const meta = document.createElement('small'); meta.textContent = [m.unread?'未读':'',label[m.state],new Date(m.event_ms).toLocaleString()].filter(Boolean).join(' · ');
-    item.append(head,body,meta);
-    if(m.unread){const read=document.createElement('button');read.textContent='标为已读';read.onclick=()=>post('sms/messages/read',{id:m.id}).then(()=>render()).catch(setError);item.append(' ',read);}
-    if(!el('send').hidden){const reply=document.createElement('button');reply.textContent='回复';reply.onclick=()=>{el('send').number.value=m.peer;el('send').text.focus();};item.append(' ',reply);}
-    el('list').append(item);
+  return [...groups.values()];
+}
+function renderList() {
+  const groups=conversations(), select=el('peer'), selected=select.value;
+  const choices=JSON.stringify(groups.map(g=>[g.peer,g.label]));
+  if(select.signature!==choices){select.replaceChildren(new Option('全部会话','')); for(const g of groups) select.add(new Option(g.label || g.peer,g.peer)); select.value=groups.some(g=>g.peer===selected)?selected:''; select.signature=choices;}
+  const peer=select.value, direction=el('direction').value, q=el('search').value.trim().toLocaleLowerCase();
+  const rows=[];
+  for(const group of groups) {
+    if(peer && group.peer!==peer) continue;
+    const identityMatches=(group.peer+' '+group.label).toLocaleLowerCase().includes(q);
+    const matched=group.messages.filter(m=>(!direction || (direction==='unread'?m.unread:m.direction===direction)) && (identityMatches || m.body.toLocaleLowerCase().includes(q)));
+    if(!matched.length) continue;
+    const m=matched[0], unread=group.messages.some(m=>m.unread);
+    rows.push({key:group.peer,group,m,unread,signature:JSON.stringify([group.label,m,unread])});
   }
-  cursor = rows.at(-1)?.id ?? 0; el('more').hidden = rows.length < 30;
+  rows.sort((a,b)=>byTime(a.m,b.m));
+  reconcile(el('conversations'),rows,({group,m,unread})=>{
+    const li=node('li'), button=node('button','row-button'); button.type='button'; button.onclick=()=>openThread(group.peer);
+    const content=node('span','row-content'), heading=node('span','row-heading');
+    heading.append(node('strong','truncate',group.label || group.peer),node('time','row-time',day.format(m.event_ms)===day.format(Date.now())?clock.format(m.event_ms):brief.format(m.event_ms)));
+    heading.lastChild.dateTime=new Date(m.event_ms).toISOString();
+    const preview=node('span','preview',(m.direction==='out'?'你：':'')+m.body);
+    content.append(heading,preview); button.append(avatar(group.label),content);
+    const side=node('span','row-side'); if(unread){const dot=node('span','dot'); dot.setAttribute('aria-label','有未读短信'); side.append(dot);} side.append(icon('chevron'));
+    button.append(side); li.append(button); return li;
+  });
+  el('empty-messages').hidden=rows.length>0;
 }
-async function renderModem() {
-  const s=await request('modem/status');
-  if (!s) {el('modem').textContent='状态不可用';return;}
-  const b=s.broker||{}, report=s.capabilities;
-  const lines=[`连接：${b.state||'未知'} (${s.transport||'未知'})`];
-  if(report){
-    lines.push(`代次：${report.generation}`,`更新时间：${new Date(report.updated).toLocaleString()}`);
-    const fields={'AT+CGMI':'厂商','AT+CGMM':'型号','AT+CGMR':'固件','AT+COPS?':'运营商','AT+CPIN?':'SIM','AT+CSQ':'信号','AT+CEREG?':'LTE 注册','AT+CPMS?':'短信存储','AT+CNMI?':'短信通知','AT+CMGF?':'短信模式'};
-    for(const r of report.results){if(fields[r.command])lines.push(`${fields[r.command]}：${r.lines?.join(' ')||r.outcome}`);}
-    const cpms=report.results.find(r=>r.command==='AT+CPMS?')?.lines?.[0];
-    const m=cpms?.match(/^\+CPMS:\s*"([^"]+)",(\d+),(\d+),"([^"]+)",(\d+),(\d+),"([^"]+)",(\d+),(\d+)$/);
-    if(m){for(let i=0;i<3;i++){const name=m[1+i*3],used=Number(m[2+i*3]),total=Number(m[3+i*3]);lines.push(`${['读取','写入','接收'][i]}存储：${name} ${used}/${total}`);if(total>0&&used<=total){lines.push(`剩余：${total-used}`);if(used/total>=0.9)lines.push(used===total?'警告：短信存储已满':'警告：短信存储接近满载');}}lines.push('各存储角色可能重叠，容量不可相加');}
-  }else lines.push('能力快照不可用或正在查询');
-  el('modem').textContent=lines.join('\n');
+function openThread(peer) {
+  state.scroll=window.scrollY; state.peer=peer; el('conversation-view').hidden=true; el('thread-view').hidden=false;
+  renderThread(); window.scrollTo(0,document.documentElement.scrollHeight); el('back').focus({preventScroll:true});
 }
-async function renderContacts() {
-  const contacts=await request('contacts'); el('contacts').replaceChildren();
-  for(const c of contacts){const li=document.createElement('li'), name=document.createElement('strong'), number=document.createElement('p');name.textContent=c.label;number.textContent=c.peer;li.append(name,number);el('contacts').append(li);}
+function closeThread() { state.peer=null; el('thread-view').hidden=true; el('thread').replaceChildren(); el('conversation-view').hidden=false; window.scrollTo(0,state.scroll); }
+function renderThread() {
+  if(state.peer===null)return;
+  const thread=el('thread'), label=nameFor(state.peer);
+  const messages=state.messages.filter(m=>m.peer===state.peer).reverse();
+  const person=el('thread-person');
+  const identity=JSON.stringify([state.peer,label]); if(person.signature!==identity){person.replaceChildren(avatar(label),node('strong','truncate',label||state.peer)); person.signature=identity;}
+  el('mark-read').hidden=!messages.some(m=>m.unread);
+  const atBottom=window.scrollY+window.innerHeight>=document.documentElement.scrollHeight-90;
+  const rows=[]; let previous;
+  for(const m of messages){
+    const date=day.format(m.event_ms), sameDay=previous && day.format(previous.event_ms)===date;
+    if(!sameDay) rows.push({key:'date-'+date,signature:date,date});
+    const compact=sameDay && previous.direction===m.direction && m.event_ms-previous.event_ms<180000;
+    rows.push({key:'m-'+m.id,signature:JSON.stringify([m,compact]),m,compact}); previous=m;
+  }
+  reconcile(thread,rows,({date,m,compact})=>{
+    if(date) return node('li','date',date);
+    const li=node('li','bubble-row '+(m.direction==='out'?'out':'in')+(compact?' compact':''));
+    const bubble=node('div','bubble',m.body); const time=node('time','bubble-time',clock.format(m.event_ms)); time.dateTime=new Date(m.event_ms).toISOString();
+    li.append(bubble,time); return li;
+  });
+  if(atBottom && state.tab==='sms') window.scrollTo(0,document.documentElement.scrollHeight);
 }
-const titles={calls:'电话',sms:'信息',contacts:'联系人',dial:'拨号键盘'};
-for(const button of document.querySelectorAll('[data-tab]')) button.onclick=()=>{
-  for(const tab of Object.keys(titles)) el('tab-'+tab).hidden=tab!==button.dataset.tab;
-  for(const b of document.querySelectorAll('[data-tab]')) b.removeAttribute('aria-current');
-  button.setAttribute('aria-current','page');el('title').textContent=titles[button.dataset.tab];
-  if(button.dataset.tab==='contacts') renderContacts().catch(setError);
-};
-for(const digit of ['1','2','3','4','5','6','7','8','9','*','0','#']){const button=document.createElement('button');button.type='button';button.textContent=digit;button.onclick=()=>{el('dial-number').value+=digit;};el('keypad').append(button);}
-el('contact-form').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;try{await post('contacts',{label:form.label.value,peer:form.peer.value});form.reset();await renderContacts();}catch(e){setError(e);}};
-function signed(info) {
-  csrf=info.csrf; el('login').hidden=true; el('inbox').hidden=false; el('send').hidden=!info.send_enabled;
-  el('status').textContent=info.send_enabled?'模拟模式':'只读';
-  events?.close(); events=new EventSource('/api/v1/events'); events.addEventListener('refresh', () => {render().catch(() => {});renderModem().catch(()=>{});});
-  renderModem().catch(()=>{});
-  return render();
+async function refresh() {
+  if(!state.csrf)return;
+  if(state.busy){state.pending=true;return;}
+  const ticket=state.session;state.busy=true;
+  try {
+    const contacts=await api('contacts'), messages=[];
+    let before=0;
+    for(;;){
+      const page=await api('sms/messages'+(before?'?before='+before:''));
+      if(ticket!==state.session)return;
+      messages.push(...page); if(page.length<30)break;
+      const next=page.at(-1).id; if(next<=0 || (before && next>=before)) throw Error('invalid page'); before=next;
+    }
+    if(ticket!==state.session)return;
+    state.contacts=contacts;state.messages=messages.sort(byTime);renderList();renderThread();renderContacts();
+  } catch(e){if(ticket===state.session)fail(e);}
+  finally {state.busy=false;if(state.pending){state.pending=false;void refresh();}}
 }
-function setError(e) { el('status').textContent = '操作未完成：' + e.message; }
-el('login').onsubmit=async e=>{e.preventDefault(); const form=e.currentTarget; try { await signed(await post('login',{password:form.password.value})); } catch(e) { setError(e); } finally {form.reset();}};
-el('send').onsubmit=async e=>{
-  e.preventDefault();const form=e.currentTarget, send=form.querySelector('button');
-  const value={number:form.number.value,text:form.text.value}, raw=JSON.stringify(value);
-  if (draft!==raw) { const key=new Uint8Array(16);crypto.getRandomValues(key); retryKey=Array.from(key,x=>x.toString(16).padStart(2,'0')).join(''); draft=raw; }
-  send.disabled=true;
-  try { await post('sms/send',value,{'Idempotency-Key':retryKey}); form.reset(); draft=null; await render(); } catch(e) {setError(e);} finally{send.disabled=false;}
-};
-el('more').onclick=()=>render(true).catch(setError);
-el('filter').onsubmit=e=>{e.preventDefault();render().catch(setError);};
-el('logout').onclick=async()=>{try{await post('logout',{});events?.close();el('list').replaceChildren();el('inbox').hidden=true;el('login').hidden=false;el('status').textContent='已退出';csrf='';draft=null;el('send').reset();}catch(e){setError(e);}};
-request('session').then(signed).catch(()=>{});
+function renderContacts() {
+  const q=el('contact-search').value.trim().toLocaleLowerCase(), root=el('contact-list');
+  const filtered=state.contacts.filter(c=>(c.label+' '+c.peer).toLocaleLowerCase().includes(q));
+  if(!filtered.length){root.replaceChildren(node('p','empty','没有符合条件的联系人'));return;}
+  const sections=new Map();
+  for(const c of filtered){const ch=Array.from(c.label.trim())[0]?.toUpperCase(), group=ch && /\p{L}/u.test(ch)?ch:'#';if(!sections.has(group))sections.set(group,[]);sections.get(group).push(c);}
+  const models=[...sections].sort(([a],[b])=>a.localeCompare(b,'zh-CN')).map(([group,items])=>({key:group,signature:JSON.stringify(items),items}));
+  reconcile(root,models,({key,items})=>{
+    const section=node('section','contact-group'), list=node('ul','rows');section.append(node('h2','group-title',key),list);
+    for(const c of items){const li=node('li'), b=node('button','row-button'); b.type='button'; b.onclick=()=>contactDetail(c);const content=node('span','row-content'); content.append(node('strong','truncate',c.label),node('span','preview',c.peer));b.append(avatar(c.label),content,icon('chevron'));li.append(b);list.append(li);}
+    return section;
+  });
+}
+function contactDetail(c={label:'',peer:''}) {
+  el('contact-list').hidden=true;el('contact-detail').hidden=false;
+  const form=el('contact-form');form.elements.label.value=c.label;form.elements.peer.value=c.peer;form.elements.peer.readOnly=Boolean(c.peer);
+  el('contact-person').replaceChildren(avatar(c.label),node('h2','',c.label||'新增联系人'));form.elements.label.focus();
+}
+function closeContact(){el('contact-detail').hidden=true;el('contact-list').hidden=false;el('contact-form').reset();el('contact-person').replaceChildren();}
+function selectTab(tab){state.tab=tab;for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===tab;el('tab-'+b.dataset.tab).hidden=!active;if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');}window.scrollTo(0,0);}
+function reset(){
+  state.session++;state.events?.close();state.events=null;state.csrf='';state.peer=null;state.messages=[];state.contacts=[];state.pending=false;state.scroll=0;
+  el('app').hidden=true;el('login-view').hidden=false;el('conversation-view').hidden=false;el('thread-view').hidden=true;
+  for(const id of ['conversations','thread','thread-person','contact-list'])el(id).replaceChildren();
+  for(const id of ['search','contact-search','dial-number','direction','peer'])el(id).value='';
+  el('peer').replaceChildren(new Option('全部会话',''));el('peer').signature=null;el('thread-person').signature=null;
+  el('filters').hidden=true;el('filters-toggle').setAttribute('aria-expanded','false');
+  closeContact();selectTab('sms');
+}
+function signed(info){
+  state.session++;state.csrf=info.csrf;el('login-view').hidden=true;el('app').hidden=false;notice();
+  state.events?.close();state.events=new EventSource('/api/v1/events');state.events.addEventListener('refresh',()=>void refresh());
+  const ticket=state.session;
+  state.events.onerror=()=>{if(ticket===state.session && state.events.readyState===EventSource.CLOSED) void refresh();};
+  void refresh();
+}
+el('login').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;try{signed(await api('login',{password:form.elements.password.value}));}catch(e){fail(e);}finally{form.reset();}};
+el('logout').onclick=async()=>{try{await api('logout',{});reset();notice();}catch(e){fail(e);}};
+el('focus-search').onclick=()=>el('search').focus();
+el('filters-toggle').onclick=()=>{const open=el('filters').hidden;el('filters').hidden=!open;el('filters-toggle').setAttribute('aria-expanded',String(open));};
+el('search').oninput=el('peer').onchange=el('direction').onchange=renderList;
+el('back').onclick=closeThread;
+el('mark-read').onclick=async()=>{const button=el('mark-read'), peer=state.peer, ticket=state.session;button.disabled=true;try{for(const m of state.messages.filter(m=>m.peer===peer && m.unread)){if(ticket!==state.session)return;await api('sms/messages/read',{id:m.id});}}catch(e){fail(e);}finally{button.disabled=false;void refresh();}};
+el('contact-search').oninput=renderContacts;el('add-contact').onclick=()=>contactDetail();el('close-contact').onclick=closeContact;
+el('contact-form').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;try{await api('contacts',{label:form.elements.label.value.trim(),peer:form.elements.peer.value.trim()});closeContact();void refresh();}catch(e){fail(e);}};
+for(const button of document.querySelectorAll('[data-tab]'))button.onclick=()=>selectTab(button.dataset.tab);
+for(const digit of '123456789*0#'){const button=node('button','',digit);button.type='button';button.onclick=()=>{el('dial-number').value=(el('dial-number').value+digit).slice(0,16);};el('keypad').append(button);}
+el('erase').onclick=()=>{el('dial-number').value=el('dial-number').value.slice(0,-1);};
+api('session').then(signed).catch(()=>{});

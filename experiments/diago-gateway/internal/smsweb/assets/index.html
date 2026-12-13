@@ -1,6 +1,53 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#fff"><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><title>USB‑4G 通讯</title><main><header><h1 id="title">信息</h1><span id="status" role="status"></span></header><form id="login"><label>管理密码<input name="password" type="password" autocomplete="current-password" required></label><button>登录</button></form><section id="inbox" hidden>
-<section id="tab-sms"><form id="filter"><label>会话<select id="peer"><option value="">全部会话</option></select></label><label>方向<select id="direction"><option value="">全部消息</option><option value="in">收件箱</option><option value="out">发件箱</option></select></label><label>搜索<input id="search" type="search" maxlength="128" placeholder="搜索短信"></label><button>筛选</button></form><ul id="list" aria-label="消息列表"></ul><button id="more">较早消息</button><form id="send" hidden><label>收件号码<input name="number" type="tel" autocomplete="tel" pattern="\+?[0-9]{3,15}" required></label><label>内容<textarea name="text" maxlength="512" required></textarea></label><button>发送模拟短信</button></form></section>
-<section id="tab-calls" hidden><h2>电话</h2><p class="notice">真实通话尚未接入，当前不会发起或接听电话。</p><section aria-label="模组状态"><h3>模组状态</h3><pre id="modem">等待状态</pre></section></section>
-<section id="tab-contacts" hidden><h2>联系人</h2><form id="contact-form"><label>姓名<input name="label" maxlength="128" required></label><label>号码<input name="peer" type="tel" maxlength="128" required></label><button>保存联系人</button></form><ul id="contacts"></ul></section>
-<section id="tab-dial" hidden><h2>拨号键盘</h2><label>号码<input id="dial-number" type="tel" inputmode="tel" maxlength="16" autocomplete="off"></label><div class="keypad" id="keypad"></div><p class="notice">通话功能尚未接入，不会拨号。</p><button disabled>拨打（未启用）</button></section>
-<button id="logout" class="logout">退出登录</button><nav aria-label="主导航" class="tabs"><button type="button" data-tab="calls">电话</button><button type="button" data-tab="sms" aria-current="page">短信</button><button type="button" data-tab="contacts">联系人</button><button type="button" data-tab="dial">拨号键盘</button></nav></section></main></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+<title>信息 · USB‑4G</title>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+<symbol id="phone" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2c0 9 7 16 16 16a2 2 0 0 0 2-2v-3l-5-2-2 2a14 14 0 0 1-6-6l2-2z"/></symbol>
+<symbol id="message" viewBox="0 0 24 24"><path d="M21 11.5a9 8 0 0 1-9 8c-1.3 0-2.5-.2-3.6-.7L4 21l1-4a7.6 7.6 0 0 1-2-5.5 9 8 0 0 1 18 0Z"/></symbol>
+<symbol id="person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M4 21v-2a8 6 0 0 1 16 0v2"/></symbol>
+<symbol id="keys" viewBox="0 0 24 24"><path d="M6 5h.01M12 5h.01M18 5h.01M6 12h.01M12 12h.01M18 12h.01M6 19h.01M12 19h.01M18 19h.01" stroke-width="3.5"/></symbol>
+<symbol id="search-icon" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></symbol>
+<symbol id="filter-icon" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10m-7 6h4"/></symbol>
+<symbol id="chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+</svg>
+<main>
+<section id="login-view" class="login"><span class="identity"><svg><use href="#message"/></svg></span><h1>信息</h1><p>登录家庭通信网关</p><form id="login"><label for="password">管理密码</label><input id="password" name="password" type="password" autocomplete="current-password" required><button class="primary">登录</button></form></section>
+<p id="status" role="status" class="status" hidden></p>
+<div id="app" hidden>
+  <section id="tab-sms">
+    <div id="conversation-view">
+      <div class="utility"><span class="badge">只读</span><button class="icon-button" id="focus-search" aria-label="搜索信息"><svg><use href="#search-icon"/></svg></button></div>
+      <h1>信息</h1>
+      <div class="search-row"><label class="search-box"><svg aria-hidden="true"><use href="#search-icon"/></svg><input id="search" type="search" placeholder="搜索短信、号码或联系人" aria-label="搜索短信、号码或联系人"></label><button class="icon-button" id="filters-toggle" aria-label="筛选" aria-expanded="false" aria-controls="filters"><svg><use href="#filter-icon"/></svg></button></div>
+      <div id="filters" hidden><label>会话<select id="peer"><option value="">全部会话</option></select></label><label>消息<select id="direction"><option value="">全部消息</option><option value="in">收件</option><option value="out">发件</option><option value="unread">未读</option></select></label></div>
+      <ul id="conversations" class="rows" aria-label="会话列表"></ul><p id="empty-messages" class="empty" hidden>没有符合条件的会话</p>
+    </div>
+    <section id="thread-view" hidden>
+      <header class="thread-head"><button id="back" class="text-button back">‹ <span>信息</span></button><div id="thread-person"></div><button id="mark-read" class="text-button" hidden>标为已读</button></header>
+      <ol id="thread" class="thread" aria-label="短信内容"></ol><p class="hint">当前为只读模式</p>
+    </section>
+  </section>
+  <section id="tab-contacts" hidden><div class="utility"><button id="add-contact" class="text-button">新增联系人</button></div><h1>联系人</h1><label class="search-box"><svg aria-hidden="true"><use href="#search-icon"/></svg><input id="contact-search" type="search" placeholder="搜索联系人" aria-label="搜索联系人"></label><div id="contact-list"></div><section id="contact-detail" class="contact-detail" hidden><div id="contact-person"></div><form id="contact-form"><label>姓名<input name="label" maxlength="128" required></label><label>号码<input name="peer" type="tel" maxlength="128" required></label><div class="actions"><button type="button" id="close-contact" class="text-button">返回列表</button><button class="primary">保存联系人</button></div></form></section></section>
+  <section id="tab-calls" hidden><h1>电话</h1><h2>最近通话</h2><p class="empty">通话功能尚未启用，没有可显示的通话记录。</p></section>
+  <section id="tab-dial" hidden><h1>拨号键盘</h1><div class="dial"><input id="dial-number" type="tel" inputmode="tel" maxlength="16" autocomplete="off" aria-label="号码"><div id="keypad" class="keypad"></div><button id="erase" class="text-button" aria-label="删除最后一位">删除</button><p class="hint">拨号功能尚未启用</p></div></section>
+  <footer class="footer"><button id="logout" class="text-button">退出登录</button></footer>
+  <nav class="tabs" aria-label="主导航">
+    <button type="button" data-tab="calls"><svg aria-hidden="true"><use href="#phone"/></svg>电话</button>
+    <button type="button" data-tab="sms" aria-current="page"><svg aria-hidden="true"><use href="#message"/></svg>信息</button>
+    <button type="button" data-tab="contacts"><svg aria-hidden="true"><use href="#person"/></svg>联系人</button>
+    <button type="button" data-tab="dial"><svg aria-hidden="true"><use href="#keys"/></svg>拨号键盘</button>
+  </nav>
+</div>
+</main>
+</body>
+</html>

@@ -19,6 +19,10 @@ type Manager struct {
 	scan     func() ([]Device, error)
 	open     func(Device) (*USBFSTransport, error)
 	running  atomic.Bool
+	// RecoverParked is optional and must be set before Run. Only called after
+	// successful Close and a fresh scan of the exact same enumeration. It must
+	// consume a single explicit operator request, never a standing permission.
+	RecoverParked func() bool
 }
 
 func NewManager(topology string) *Manager {
@@ -57,8 +61,12 @@ func (m *Manager) Run(ctx context.Context, serve func(context.Context, Device, *
 		if err != nil && !errors.Is(err, ErrDisconnected) {
 			return err
 		}
-		if err := m.waitRemoval(ctx, d); err != nil {
-			return err
+		if waitErr := m.waitRemoval(ctx, d, err == nil); waitErr != nil {
+			if errors.Is(waitErr, errOperatorRecovery) {
+				previous = nil
+				continue
+			}
+			return waitErr
 		}
 		if removed != nil {
 			removed(d)
@@ -99,7 +107,9 @@ func (m *Manager) waitOpen(ctx context.Context, topology string, previous *Devic
 	return Device{}, nil, ctx.Err()
 }
 
-func (m *Manager) waitRemoval(ctx context.Context, old Device) error {
+var errOperatorRecovery = errors.New("operator requested AT reconciliation")
+
+func (m *Manager) waitRemoval(ctx context.Context, old Device, parked bool) error {
 	for ctx.Err() == nil {
 		list, err := m.scan()
 		if err != nil {
@@ -114,6 +124,9 @@ func (m *Manager) waitRemoval(ctx context.Context, old Device) error {
 		}
 		if !sameEnumeration(d, old) {
 			return nil
+		}
+		if parked && m.RecoverParked != nil && m.RecoverParked() {
+			return errOperatorRecovery
 		}
 		if err := m.pause(ctx); err != nil {
 			return err

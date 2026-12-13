@@ -46,11 +46,13 @@ type Web struct {
 	nextLogin, nextSend time.Time
 	listeners           chan struct{}
 	modemStatus         func() any // assigned before the HTTP server starts
+	recoverLine         func(string) bool
 	historyImport       func(context.Context) (any, error)
 }
 
 // SetModemStatus attaches an in-memory snapshot provider, never an AT command.
-func (web *Web) SetModemStatus(f func() any) { web.modemStatus = f }
+func (web *Web) SetModemStatus(f func() any)         { web.modemStatus = f }
+func (web *Web) SetLineRecovery(f func(string) bool) { web.recoverLine = f }
 
 // SetHistoryImport is enabled only by explicit local configuration.
 func (web *Web) SetHistoryImport(f func(context.Context) (any, error)) { web.historyImport = f }
@@ -168,6 +170,27 @@ func (web *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respond(w, 200, result)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/calls/recover":
+		if web.recoverLine == nil {
+			fail(w, 403, "recovery_disabled")
+			return
+		}
+		var in struct {
+			Generation string `json:"generation"`
+			BothEnded  bool   `json:"both_ended"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		if !in.BothEnded || in.Generation == "" {
+			fail(w, 400, "confirmation_required")
+			return
+		}
+		if !web.recoverLine(in.Generation) {
+			fail(w, 409, "recovery_unavailable")
+			return
+		}
+		respond(w, 202, map[string]bool{"pending": true})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/modem/status":
 		if web.modemStatus == nil {
 			respond(w, 200, nil)

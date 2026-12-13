@@ -16,7 +16,13 @@ import (
 
 func (r *gatewayRuntime) serveHardware(ctx context.Context, policy atbroker.DialPolicy) error {
 	if r.cfg.Mode == config.ModeUSBFS {
-		return usbfsprobe.NewManager(r.cfg.Device.USBTopology).Run(ctx, func(ctx context.Context, _ usbfsprobe.Device, t *usbfsprobe.USBFSTransport) error {
+		manager := usbfsprobe.NewManager(r.cfg.Device.USBTopology)
+		if r.cfg.VoiceService.Enabled {
+			manager.RecoverParked = r.pollRecovery
+			defer r.recovery.reset()
+		}
+		return manager.Run(ctx, func(ctx context.Context, _ usbfsprobe.Device, t *usbfsprobe.USBFSTransport) error {
+			r.recovery.reset()
 			if r.hardwareVoiceConfigured() {
 				r.setDiagnosticOpener(usbOpener(t))
 				defer r.setDiagnosticOpener(nil)
@@ -25,9 +31,9 @@ func (r *gatewayRuntime) serveHardware(ctx context.Context, policy atbroker.Dial
 			if ctx.Err() != nil || errors.Is(err, usbfsprobe.ErrDisconnected) {
 				return err
 			}
-			// No software reset/resync on the same enumeration after a framing
-			// fault. Park after closing and wait for physical re-enumeration.
-			r.log.Warn("USBFS generation stopped; waiting for re-enumeration")
+			// Never auto-reopen this enumeration. A standing service can accept
+			// one operator-confirmed reconciliation after Close.
+			r.log.Warn("USBFS generation stopped; waiting for recovery or re-enumeration")
 			return nil
 		}, nil)
 	}

@@ -121,12 +121,32 @@ async function refresh() {
     if(ticket!==state.session)return;
     state.contacts=contacts;state.messages=messages.sort(byTime);state.calls=calls;
     state.voiceEnabled=Boolean(modemStatus && modemStatus.voice_enabled);
+    updateLine(modemStatus);
     el('mode-badge').textContent=state.voiceEnabled?'语音已启用 · 短信只读':'只读';
     el('dial-hint').textContent=state.voiceEnabled?'请使用已注册的 SIP 客户端拨号与接听':'拨号功能尚未启用';
     renderList();renderThread();renderContacts();renderCalls();
   } catch(e){if(ticket===state.session)fail(e);}
   finally {state.busy=false;if(state.pending){state.pending=false;void refresh();}}
 }
+let recoveryPending=false;
+function updateLine(status){
+  const b=status?.broker, button=el('recover-line');
+  el('line-panel').hidden=!status?.voice_enabled;
+  button.dataset.generation=status?.recovery_available && b?.generation || '';
+  button.disabled=recoveryPending || !button.dataset.generation;
+  const online=['connected','reconnected'].includes(b?.state);
+  el('line-state').textContent=recoveryPending?'正在请求恢复…':b?.lease_present?'通话中':online?'线路就绪':b?.state==='reconciling'?'正在核对线路…':status?.recovery_available?'线路已停用，可恢复':'线路未就绪，暂不可恢复';
+}
+el('recover-line').onclick=async()=>{
+  const button=el('recover-line'), generation=button.dataset.generation, ticket=state.session;
+  if(!generation || recoveryPending || !confirm('确认手机与 SIP 两端均已挂断？将重新连接模组并核对空闲状态，不会重拨或清除媒体锁。'))return;
+  recoveryPending=true;button.disabled=true;
+  try{
+    await api('calls/recover',{generation,both_ended:true});
+    if(ticket===state.session)notice('恢复请求已提交，请等待线路就绪后再拨号。');
+  }catch(e){if(ticket===state.session)fail(e);}
+  finally{recoveryPending=false;if(ticket===state.session)void refresh();}
+};
 function formatDuration(ms) {
   const sec=Math.max(1,Math.round(ms/1000)), h=Math.floor(sec/3600), m=Math.floor((sec%3600)/60), s=sec%60;
   if(h>0) return h+'小时'+String(m).padStart(2,'0')+'分';
@@ -197,6 +217,7 @@ function reset(){
   el('app').hidden=true;el('login-view').hidden=false;el('conversation-view').hidden=false;el('thread-view').hidden=true;
   for(const id of ['conversations','thread','thread-person','contact-list','calls-list'])el(id).replaceChildren();
   for(const id of ['search','contact-search','call-search','call-filter','dial-number','direction','peer'])el(id).value='';
+  updateLine(null);
   el('empty-calls').hidden=false;el('mode-badge').textContent='只读';el('dial-hint').textContent='拨号功能尚未启用';
   el('peer').replaceChildren(new Option('全部会话',''));el('peer').signature=null;el('thread-person').signature=null;
   el('filters').hidden=true;el('filters-toggle').setAttribute('aria-expanded','false');el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');

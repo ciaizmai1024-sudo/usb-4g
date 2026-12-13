@@ -57,6 +57,7 @@ func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
 		t.Fatal(err)
 	}
 	web.SetModemStatus(func() any { return map[string]string{"generation": "synthetic-generation"} })
+	web.SetLineRecovery(func(g string) bool { return g == "synthetic-generation" })
 	srv := httptest.NewServer(web)
 	defer srv.Close()
 	client := srv.Client()
@@ -106,6 +107,13 @@ func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
 		t.Fatal("bad session cookie")
 	}
 	c := cookies[0]
+	const recovery = "/api/v1/calls/recover"
+	const confirm = `{"generation":"synthetic-generation","both_ended":true}`
+	status(req("POST", recovery, confirm, "", "", nil), 401)
+	status(req("POST", recovery, confirm, "", "", c), 403)
+	status(req("POST", recovery, `{"generation":"synthetic-generation"}`, auth.CSRF, "", c), 400)
+	status(req("POST", recovery, `{"generation":"stale","both_ended":true}`, auth.CSRF, "", c), 409)
+	status(req("POST", recovery, confirm, auth.CSRF, "", c), 202)
 	modem := req("GET", "/api/v1/modem/status", "", "", "", c)
 	var snapshot map[string]string
 	if err = json.NewDecoder(modem.Body).Decode(&snapshot); err != nil || snapshot["generation"] != "synthetic-generation" {

@@ -358,6 +358,8 @@ func isTransientQueryInvalidation(err error) bool {
 	return false
 }
 
+var ErrRemoteBeforeAnswer = errors.New("cellular call ended before answer")
+
 func (b *brokerCell) WaitActive(ctx context.Context) error {
 	timer := time.NewTicker(b.poll)
 	defer timer.Stop()
@@ -366,7 +368,7 @@ func (b *brokerCell) WaitActive(ctx context.Context) error {
 		b.mu.Lock()
 		lease := b.lease
 		b.mu.Unlock()
-		calls, pending, e := b.calls(ctx, lease)
+		status, e := b.status(ctx, lease)
 		if e != nil {
 			if isTransientQueryInvalidation(e) && transient < 3 {
 				transient++
@@ -379,17 +381,33 @@ func (b *brokerCell) WaitActive(ctx context.Context) error {
 			}
 			return e
 		}
+		calls, e := parseCalls(status.Calls)
+		if e != nil {
+			return b.join("malformed call list")
+		}
 		if len(calls) > 1 {
 			return errors.New("multiple calls unsupported")
 		}
+		if status.CallEnded {
+			if lease == "" || status.Lease != lease || len(calls) != 0 {
+				return b.join("inconsistent remote end before answer")
+			}
+			return ErrRemoteBeforeAnswer
+		}
 		if len(calls) == 0 {
-			if pending {
+			if status.DialPending {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-timer.C:
 				}
 				continue
+			}
+			// Unified dial only grants a lease after the call has appeared
+			// in CLCC. An empty same-lease snapshot ends ringback even when
+			// the network omitted the terminal URC. Cleanup rechecks idle.
+			if lease != "" && status.Lease == lease && b.client.local != nil {
+				return ErrRemoteBeforeAnswer
 			}
 			return errors.New("call not present; state unconfirmed")
 		}

@@ -218,12 +218,17 @@ func runContext(parent context.Context, o options) error {
 				if cfg.HistoryProfile != "" {
 					ui.SetHistoryImport(func(ctx context.Context) (any, error) { return importAndBackup(ctx, app.hub, db, cfg) })
 				}
+				if cfg.VoiceService.Enabled {
+					ui.SetLineRecovery(app.requestRecovery)
+				}
 				ui.SetModemStatus(func() any {
+					health := app.hub.Health()
 					return map[string]any{
-						"transport":     cfg.Mode,
-						"broker":        app.hub.Health(),
-						"capabilities":  app.hub.Capabilities(),
-						"voice_enabled": app.dialAllowed() || app.incomingActionsAllowed(),
+						"transport":          cfg.Mode,
+						"broker":             health,
+						"recovery_available": app.recoveryAvailable(health),
+						"capabilities":       app.hub.Capabilities(),
+						"voice_enabled":      app.dialAllowed() || app.incomingActionsAllowed(),
 					}
 				})
 				web = ui
@@ -376,6 +381,7 @@ type gatewayRuntime struct {
 	cell           gateway.BrokerCellController
 	mockMedia      gateway.MediaGuard
 	voice          voiceWindow
+	recovery       lineRecovery
 	coord          *gateway.OutboundCoordinator
 	diagoServer    *diago.Diago
 	started        time.Time
@@ -1284,6 +1290,17 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 	// One 180 Ringing per cellular attempt: it keeps a softphone waiting while the
 	// coordinator retries an unanswered call, and it is the only ringing signal.
 	r.coord.OnAttempt = func(int) { _ = d.Ringing() }
+	// Respond waits for a SIP ACK. Do not let that delay cellular cleanup,
+	// and never issue a second final from the generic error branch.
+	var earlyFinal chan error
+	r.coord.OnRemoteEnd = func() {
+		if r.hub == nil || d.Context().Err() != nil || d.LoadState() >= sip.DialogStateEstablished {
+			return
+		}
+		earlyFinal = make(chan error, 1)
+		go func() { earlyFinal <- d.Respond(480, "Temporarily Unavailable", nil) }()
+	}
+	defer func() { r.coord.OnRemoteEnd = nil }()
 	budget := r.retryBudget()
 	runCtx := d.Context()
 	if budget > 0 {
@@ -1353,8 +1370,22 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 			return runErr
 		})
 	if err != nil {
-		if r.hub != nil && d.Context().Err() == nil && d.LoadState() < sip.DialogStateEstablished {
-			_ = d.Respond(503, "Modem Unavailable", nil)
+		if earlyFinal != nil {
+			if e := <-earlyFinal; e != nil {
+				r.log.Warn("outgoing SIP final failed", "code", 480)
+			} else {
+				r.log.Info("outgoing SIP final sent", "code", 480)
+			}
+		} else if r.hub != nil && d.Context().Err() == nil && d.LoadState() < sip.DialogStateEstablished {
+			code, reason := 503, "Modem Unavailable"
+			if errors.Is(err, gateway.ErrRemoteBeforeAnswer) && !errors.Is(err, gateway.ErrBrokerOutcomeUncertain) {
+				code, reason = 480, "Temporarily Unavailable"
+			}
+			if e := d.Respond(code, reason, nil); e != nil {
+				r.log.Warn("outgoing SIP final failed", "code", code)
+			} else {
+				r.log.Info("outgoing SIP final sent", "code", code)
+			}
 		}
 		r.log.Info("call attempt finished", "attempts_in_call", r.coord.Attempts(),
 			"attempts_total", r.coord.TotalAttempts())

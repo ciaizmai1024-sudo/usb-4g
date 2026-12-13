@@ -105,6 +105,11 @@ type OutboundCoordinator struct {
 	// line lock is held. The gateway uses it to refresh SIP 180 Ringing so a
 	// softphone keeps waiting across retries. It must not block.
 	OnAttempt func(attempt int)
+	// AnswerTimeout bounds only outgoing alerting, not connected media.
+	AnswerTimeout time.Duration
+	// OnRemoteEnd stops SIP ringback before potentially slow lease cleanup.
+	// It is only invoked for a broker-confirmed release before answer.
+	OnRemoteEnd func()
 
 	// Per-attempt evidence, valid only while runMu is held. RunRetry uses it to
 	// decide whether another attempt is safe.
@@ -200,7 +205,16 @@ func (c *OutboundCoordinator) Run(ctx context.Context, number string, media func
 	if err = c.cell.Dial(run, number); err != nil {
 		return fmt.Errorf("dial unconfirmed: %w", err)
 	}
-	if err = c.cell.WaitActive(run); err != nil {
+	wait := run
+	if c.AnswerTimeout > 0 {
+		var endWait context.CancelFunc
+		wait, endWait = context.WithTimeout(run, c.AnswerTimeout)
+		defer endWait()
+	}
+	if err = c.cell.WaitActive(wait); err != nil {
+		if errors.Is(err, ErrRemoteBeforeAnswer) && c.OnRemoteEnd != nil {
+			c.OnRemoteEnd()
+		}
 		return fmt.Errorf("active state unconfirmed: %w", err)
 	}
 	if err = run.Err(); err != nil {

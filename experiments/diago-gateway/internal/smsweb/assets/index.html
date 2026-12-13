@@ -40,6 +40,7 @@
   <section id="tab-contacts" hidden><div class="utility"><button id="add-contact" class="text-button">新增联系人</button></div><h1>联系人</h1><label class="search-box"><svg aria-hidden="true"><use href="#search-icon"/></svg><input id="contact-search" type="search" placeholder="搜索联系人" aria-label="搜索联系人"></label><div id="contact-list"></div><section id="contact-detail" class="contact-detail" hidden><div id="contact-person"></div><form id="contact-form"><label>姓名<input name="label" maxlength="128" required></label><label>号码<input name="peer" type="tel" maxlength="128" required></label><div class="actions"><button type="button" id="close-contact" class="text-button">返回列表</button><button class="primary">保存联系人</button></div></form></section></section>
   <section id="tab-calls" hidden>
     <h1>电话</h1>
+    <div class="actions" id="line-panel" hidden><span id="line-state" role="status"></span><button type="button" class="text-button" id="recover-line" disabled>远程恢复</button></div>
     <div class="search-row"><label class="search-box"><svg aria-hidden="true"><use href="#search-icon"/></svg><input id="call-search" type="search" placeholder="搜索通话记录、号码或联系人" aria-label="搜索通话记录、号码或联系人"></label><select id="call-filter" class="call-filter" aria-label="筛选通话"><option value="">全部</option><option value="missed">未接</option><option value="in">呼入</option><option value="out">呼出</option></select></div>
     <ul id="calls-list" class="rows" aria-label="最近通话"></ul>
     <p id="empty-calls" class="empty">暂无通话记录</p>

@@ -48,6 +48,9 @@ func (r *gatewayRuntime) prepareLocalCall(generation string) error {
 	if err != nil {
 		return err
 	}
+	if r.cfg.VoiceService.Enabled {
+		coord.AnswerTimeout = 45 * time.Second
+	}
 	r.cell, r.coord, r.brokerGeneration = cell, coord, generation
 	return nil
 }

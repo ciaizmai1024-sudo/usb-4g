@@ -41,6 +41,16 @@ func (f *simulatedDiagnostic) record(typ, sub uint16, p []byte) []byte {
 	copy(b[16:], p)
 	return b
 }
+func (f *simulatedDiagnostic) WriteContext(ctx context.Context, b []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := f.write(b); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
 func (f *simulatedDiagnostic) write(b []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -116,7 +126,7 @@ func (f *simulatedDiagnostic) write(b []byte) error {
 	}
 	return nil
 }
-func (f *simulatedDiagnostic) Read(ctx context.Context, b []byte) (int, error) {
+func (f *simulatedDiagnostic) ReadContext(ctx context.Context, b []byte) (int, error) {
 	select {
 	case <-ctx.Done():
 		return 0, ctx.Err()

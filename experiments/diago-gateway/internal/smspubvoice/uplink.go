@@ -53,11 +53,15 @@ func VerifyUplink(query ATQuery) error {
 	return nil
 }
 
+// diagnosticTransport carries bytes only. Opening a device, protocol startup,
+// and permission to change firmware runtime state are separate concerns.
 type diagnosticTransport interface {
-	Read(context.Context, []byte) (int, error)
-	write([]byte) error
+	ReadContext(context.Context, []byte) (int, error)
+	WriteContext(context.Context, []byte) (int, error)
 	Close() error
 }
+
+var _ diagnosticTransport = (*Stream)(nil)
 
 type nativeReply struct {
 	typ, sub uint16
@@ -141,7 +145,7 @@ func (d *Duplex) pump(ctx context.Context) {
 	buf := make([]byte, 65536)
 	decoder := Decoder{NativeReplies: true}
 	for ctx.Err() == nil {
-		n, err := d.transport.Read(ctx, buf)
+		n, err := d.transport.ReadContext(ctx, buf)
 		if err != nil {
 			if ctx.Err() == nil {
 				d.setError(err)
@@ -210,8 +214,12 @@ func (d *Duplex) native(ctx context.Context, id uint32, params []byte, sub uint1
 		if err := ctx.Err(); err != nil {
 			return Record{}, err
 		}
-		if err := d.transport.write(packet); err != nil {
+		n, err := d.transport.WriteContext(ctx, packet)
+		if err != nil {
 			return Record{}, err
+		}
+		if n != len(packet) {
+			return Record{}, io.ErrShortWrite
 		}
 		if sub == 0 {
 			return Record{}, nil

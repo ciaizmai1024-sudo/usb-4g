@@ -28,14 +28,16 @@ const (
 )
 
 // USBFSTransport owns exactly one claimed USB interface and its fd. It is an
-// AT byte stream, not a command parser. Use one instance per enumeration.
-// Construct it with OpenAT; it must not be copied or used as a zero value.
+// byte stream, not a command parser. It must not be copied or used as a zero value.
 type USBFSTransport struct {
-	file    *os.File
-	fd      uintptr
-	ioctl   ioctlFunc
-	iface   uint32
-	in, out byte
+	file       *os.File
+	fd         uintptr
+	ioctl      ioctlFunc
+	iface      uint32
+	in, out    byte
+	device     Device // verified enumeration assigned by OpenAT
+	childMu    sync.Mutex
+	diagnostic *USBFSTransport // only an Interface 2 owner can have this child
 
 	readGate, writeGate chan struct{}
 	packet              []byte // one max-size IN packet; guarded by readGate
@@ -107,13 +109,19 @@ func (h *USBFSTransport) Close() error {
 	h.closeOnce.Do(func() {
 		h.stop(ErrClosed)
 		h.active.Wait()
+		h.childMu.Lock()
+		var diagErr error
+		if h.diagnostic != nil {
+			diagErr = h.diagnostic.Close()
+		}
+		h.childMu.Unlock()
 		iface := h.iface
 		_, err := h.ioctl(h.fd, releaseRequest, unsafe.Pointer(&iface))
 		err = classify(err)
 		if errors.Is(err, ErrDisconnected) {
 			err = nil
 		}
-		h.closeErr = errors.Join(err, h.file.Close())
+		h.closeErr = errors.Join(diagErr, err, h.file.Close())
 	})
 	return h.closeErr
 }

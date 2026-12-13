@@ -115,7 +115,7 @@ func Open(atDevice string) (*Stream, error) {
 		{16, 0, 0, 0, 0, 4, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0},
 		{16, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0},
 	} {
-		if err = s.write(command); err != nil {
+		if _, err = s.WriteContext(context.Background(), command); err != nil {
 			return nil, err
 		}
 		// The modem discards concatenated diagnostic commands. Keep the
@@ -126,35 +126,47 @@ func Open(atDevice string) (*Stream, error) {
 	return s, nil
 }
 
-func (s *Stream) write(b []byte) error {
-	deadline := time.Now().Add(2 * time.Second)
-	for len(b) > 0 {
-		if time.Now().After(deadline) {
-			return errors.New("诊断握手超时")
+func (s *Stream) WriteContext(ctx context.Context, b []byte) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	written := 0
+	for written < len(b) {
+		if err := ctx.Err(); err != nil {
+			return written, err
 		}
 		poll := []unix.PollFd{{Fd: int32(s.fd), Events: unix.POLLOUT}}
-		if _, err := unix.Poll(poll, 100); err != nil && !errors.Is(err, unix.EINTR) {
-			return err
+		_, err := unix.Poll(poll, 50)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return written, err
+		}
+		if poll[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+			return written, errors.New("USB 音频设备已断开")
 		}
 		if poll[0].Revents&unix.POLLOUT == 0 {
 			continue
 		}
-		n, err := unix.Write(s.fd, b)
+		if err := ctx.Err(); err != nil {
+			return written, err
+		}
+		n, err := unix.Write(s.fd, b[written:])
 		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
 			continue
 		}
 		if err != nil {
-			return err
+			return written, err
 		}
 		if n == 0 {
-			return errors.New("诊断写入中断")
+			return written, errors.New("诊断写入中断")
 		}
-		b = b[n:]
+		written += n
 	}
-	return nil
+	return written, nil
 }
 
-func (s *Stream) Read(ctx context.Context, buf []byte) (int, error) {
+func (s *Stream) ReadContext(ctx context.Context, buf []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}

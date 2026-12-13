@@ -221,8 +221,10 @@ func endpoints(d Device, number int, configuration byte) (inEP, outEP byte, maxI
 		wantIn, wantOut = 0x81, 0x0a
 	case 3:
 		wantIn, wantOut = 0x86, 0x0f
+	case 4:
+		wantIn, wantOut = 0x82, 0x0b
 	default:
-		return 0, 0, 0, errors.New("only AT interfaces 2 and 3 are permitted")
+		return 0, 0, 0, errors.New("unsupported USB interface")
 	}
 	matched := false
 	for _, it := range d.Interfaces {
@@ -230,33 +232,34 @@ func endpoints(d Device, number int, configuration byte) (inEP, outEP byte, maxI
 			continue
 		}
 		if matched {
-			return 0, 0, 0, fmt.Errorf("duplicate AT interface: %w", ErrProtocol)
+			return 0, 0, 0, fmt.Errorf("duplicate USB interface: %w", ErrProtocol)
 		}
 		matched = true
 		var in, out bool
+		validPacket := func(n uint16) bool { return n > 0 && n <= 1024 && (number != 4 || n == 512) }
 		for _, e := range it.Endpoints {
 			if e.Attributes&3 != 2 {
 				continue
 			}
 			if e.Address == wantIn {
-				if in || e.MaxPacket == 0 || e.MaxPacket > 1024 {
+				if in || !validPacket(e.MaxPacket) {
 					return 0, 0, 0, ErrProtocol
 				}
 				in, maxIN = true, int(e.MaxPacket)
 			}
 			if e.Address == wantOut {
-				if out || e.MaxPacket == 0 || e.MaxPacket > 1024 {
+				if out || !validPacket(e.MaxPacket) {
 					return 0, 0, 0, ErrProtocol
 				}
 				out = true
 			}
 		}
 		if !in || !out {
-			return 0, 0, 0, fmt.Errorf("AT endpoints not present: %w", ErrProtocol)
+			return 0, 0, 0, fmt.Errorf("USB endpoints not present: %w", ErrProtocol)
 		}
 	}
 	if !matched {
-		return 0, 0, 0, fmt.Errorf("AT interface not present: %w", ErrProtocol)
+		return 0, 0, 0, fmt.Errorf("USB interface not present: %w", ErrProtocol)
 	}
 	return wantIn, wantOut, maxIN, nil
 }
@@ -290,7 +293,11 @@ func OpenAT(d Device, number int) (*USBFSTransport, error) {
 	if err != nil {
 		return fail(err)
 	}
-	return claimAT(f, realIOCTL, number, in, out, maxIN)
+	h, err := claimAT(f, realIOCTL, number, in, out, maxIN)
+	if err == nil {
+		h.device = d
+	}
+	return h, err
 }
 
 // claimAT takes ownership of f even when the kernel refuses the claim.
@@ -373,6 +380,9 @@ func verifySelection(d Device, f *os.File, number int) (byte, byte, int, error) 
 // Probe sends exactly AT\r once. Use on an exclusively owned probe session,
 // not concurrently with another consumer of the AT stream.
 func (h *USBFSTransport) Probe(ctx context.Context) ([]byte, error) {
+	if h.iface != 2 && h.iface != 3 {
+		return nil, ErrProtocol
+	}
 	if ctx == nil {
 		return nil, errors.New("AT probe requires a context")
 	}

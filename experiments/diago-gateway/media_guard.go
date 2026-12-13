@@ -73,6 +73,24 @@ func (g *MediaGuard) finish(blocked bool) {
 // generation. The predicate must be non-blocking and must not issue AT.
 // The factory must honor cancellation and report any partial handle.
 func (g *MediaGuard) Open(ctx context.Context, valid func() bool, open func(context.Context) (ManagedMedia, error)) (ModemAudio, error) {
+	return g.open(ctx, valid, nil, open)
+}
+
+// MediaInterlock must durably arm before startup and retain the marker until
+// independently verified. The caller must hold exclusive ownership until all
+// media and restoration I/O ends. Neither Close nor Recover clears it here.
+type MediaInterlock interface{ Arm() error }
+
+// OpenFenced is the integration seam for a future hardware backend, not a
+// hardware enable switch. An uncertain or failed arm never calls the factory.
+func (g *MediaGuard) OpenFenced(ctx context.Context, valid func() bool, fence MediaInterlock, open func(context.Context) (ManagedMedia, error)) (ModemAudio, error) {
+	if fence == nil {
+		return nil, ErrMediaRecovery
+	}
+	return g.open(ctx, valid, fence, open)
+}
+
+func (g *MediaGuard) open(ctx context.Context, valid func() bool, fence MediaInterlock, open func(context.Context) (ManagedMedia, error)) (ModemAudio, error) {
 	if ctx == nil || valid == nil || open == nil {
 		return nil, ErrMediaAuthority
 	}
@@ -94,6 +112,20 @@ func (g *MediaGuard) Open(ctx context.Context, valid func() bool, open func(cont
 	if !valid() {
 		g.finish(false)
 		return nil, ErrMediaAuthority
+	}
+	if fence != nil {
+		if err := fence.Arm(); err != nil {
+			g.finish(false)
+			return nil, errors.Join(ErrMediaRecovery, err)
+		}
+		if err := ctx.Err(); err != nil {
+			g.finish(true)
+			return nil, errors.Join(ErrMediaRecovery, err)
+		}
+		if !valid() {
+			g.finish(true)
+			return nil, errors.Join(ErrMediaRecovery, ErrMediaAuthority)
+		}
 	}
 	run, stop := context.WithCancel(ctx)
 	s := &guardedMedia{guard: g, valid: valid, run: run, stop: stop}

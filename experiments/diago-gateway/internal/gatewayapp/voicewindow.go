@@ -26,17 +26,32 @@ type diagnosticOpener func(valid func() bool) (voice.DiagnosticTransport, error)
 // voiceWindow holds the state of the time-boxed hardware voice acceptance
 // window. A zero value is inert: no configuration enables it.
 type voiceWindow struct {
-	mu         sync.Mutex
-	fence      voiceFence
-	opener     diagnosticOpener
-	answers    int
-	proofTried bool
-	guard      gateway.MediaGuard
+	mu            sync.Mutex
+	fence         voiceFence
+	opener        diagnosticOpener
+	answers       int
+	proofTriedGen string
+	guard         gateway.MediaGuard
 }
 
 func (r *gatewayRuntime) windowOpen() bool {
 	w := r.cfg.VoiceWindow
 	return w.Enabled && time.Now().Unix() < w.NotAfter
+}
+
+func (r *gatewayRuntime) hardwareVoiceConfigured() bool {
+	return r.cfg.VoiceService.Enabled || r.cfg.VoiceWindow.Enabled
+}
+
+func (r *gatewayRuntime) hardwareVoiceEnabled() bool {
+	return r.cfg.VoiceService.Enabled || r.windowOpen()
+}
+
+func (r *gatewayRuntime) voiceFenceDir() string {
+	if r.cfg.VoiceService.Enabled {
+		return r.cfg.VoiceService.FenceDir
+	}
+	return r.cfg.VoiceWindow.FenceDir
 }
 
 // takeIncomingAnswer spends one of the configured answers. Outside a voice
@@ -112,7 +127,7 @@ func (a *windowAudio) Close() error {
 }
 
 func (r *gatewayRuntime) openWindowAudio(ctx context.Context) (gateway.ModemAudio, error) {
-	if !r.windowOpen() {
+	if !r.hardwareVoiceEnabled() {
 		return nil, errVoiceWindowClosed
 	}
 	generation := r.brokerGeneration
@@ -143,9 +158,9 @@ func (r *gatewayRuntime) openWindowAudio(ctx context.Context) (gateway.ModemAudi
 		return m, nil
 	}
 	m, err := r.voice.guard.OpenFenced(ctx, valid, fence, open)
-	if err != nil && r.takeProofAttempt() {
-		// One independent attempt per process for a marker left by an earlier
-		// run or call. Anything not clearly idle stays locked.
+	if err != nil && r.takeProofAttempt(generation) {
+		// One independent attempt per USB generation for a marker left by an
+		// earlier run or call. Anything not clearly idle stays locked.
 		proofCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		rerr := r.recoverMedia(proofCtx, generation)
 		cancel()
@@ -160,12 +175,15 @@ func (r *gatewayRuntime) openWindowAudio(ctx context.Context) (gateway.ModemAudi
 	return &windowAudio{ModemAudio: m, r: r, generation: generation}, nil
 }
 
-func (r *gatewayRuntime) takeProofAttempt() bool {
-	r.voice.mu.Lock()
-	defer r.voice.mu.Unlock()
-	if r.voice.proofTried {
+func (r *gatewayRuntime) takeProofAttempt(generation string) bool {
+	if generation == "" {
 		return false
 	}
-	r.voice.proofTried = true
+	r.voice.mu.Lock()
+	defer r.voice.mu.Unlock()
+	if r.voice.proofTriedGen == generation {
+		return false
+	}
+	r.voice.proofTriedGen = generation
 	return true
 }

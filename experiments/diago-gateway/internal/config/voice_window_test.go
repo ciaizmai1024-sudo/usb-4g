@@ -48,3 +48,29 @@ func TestRAMWritesRejectedWithoutWindow(t *testing.T) {
 		t.Fatal("permit_runtime_ram_writes accepted outside a voice window")
 	}
 }
+
+func TestVoiceServiceStandingControlledPolicy(t *testing.T) {
+	serviceBase := `{"mode":"usbfs","sip":{"bind_host":"127.0.0.1","port":5060,"realm":"usb4g","user":"u","password_file":"secret","lan_cidrs":["127.0.0.1/32"]},` +
+		`"call":{"authorized_number":"","max_duration_seconds":1800},"audio":{"capture_channel":0,"permit_runtime_ram_writes":true},` +
+		`"device":{"usb_topology":"1-1"},"database_path":"/mnt/d/usb4g/g.db","web_verifier_file":"/mnt/d/v","database_mount":"/mnt/d","database_device":"/dev/d","database_uuid":"437e1303-d333-49d9-8411-df809103ea87",` +
+		`"voice_service":{"enabled":true,"fence_dir":"/mnt/d/usb4g/fence"}}`
+	c, err := loadWindow(t, serviceBase)
+	if err != nil {
+		t.Fatalf("standing voice_service config rejected: %v", err)
+	}
+	if !c.VoiceService.Enabled || !c.OpenDestinations() || c.Call.MaxDurationSeconds != 1800 {
+		t.Fatalf("unexpected voice_service config: %#v", c)
+	}
+	bad := map[string]string{
+		"unbounded duration": strings.Replace(serviceBase, `"max_duration_seconds":1800`, `"max_duration_seconds":0`, 1),
+		"excessive duration": strings.Replace(serviceBase, `"max_duration_seconds":1800`, `"max_duration_seconds":1801`, 1),
+		"no uuid":            strings.Replace(serviceBase, `"database_uuid":"437e1303-d333-49d9-8411-df809103ea87"`, `"database_uuid":""`, 1),
+		"registration only":  strings.Replace(serviceBase, `"port":5060`, `"port":5060,"registration_only":true`, 1),
+		"both modes":         strings.TrimSuffix(serviceBase, "}") + `,"voice_window":{"enabled":true,"not_after":4102444800,"fence_dir":"/mnt/d/usb4g/fence"}}`,
+	}
+	for name, body := range bad {
+		if _, err := loadWindow(t, body); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}

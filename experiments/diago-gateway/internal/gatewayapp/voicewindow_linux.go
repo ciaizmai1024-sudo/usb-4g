@@ -17,7 +17,7 @@ import (
 // exist, be private, and share a filesystem with the database whose mount and
 // UUID the caller has verified. It is never created or substituted.
 func (r *gatewayRuntime) openVoiceFence() error {
-	dir := r.cfg.VoiceWindow.FenceDir
+	dir := r.voiceFenceDir()
 	var a, b syscall.Stat_t
 	if err := syscall.Stat(dir, &a); err != nil {
 		return err

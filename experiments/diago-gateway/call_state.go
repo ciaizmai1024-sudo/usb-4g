@@ -10,6 +10,10 @@ import (
 // issues AT or SIP commands. The caller must use generation tokens when
 // mapping actual events; unknown/ambiguous states lock the line. No verified
 // recovery path is implemented, and an in-memory generation is not a lease.
+// maxControlledCallDuration is the hard ceiling for the standing voice
+// service. Shorter acceptance-window limits remain enforced by configuration.
+const maxControlledCallDuration = 30 * time.Minute
+
 type CallPhase string
 
 const (
@@ -38,7 +42,7 @@ func (c *CallMachine) Begin(incoming bool, now time.Time, max time.Duration) (ui
 	if c.phase != CallIdle {
 		return 0, errors.New("line unavailable")
 	}
-	if max != 0 && (max < 15*time.Second || max > 2*time.Minute) {
+	if max != 0 && (max < 15*time.Second || max > maxControlledCallDuration) {
 		return 0, errors.New("invalid maximum call duration")
 	}
 	if c.exhausted || c.generation == ^uint64(0) {

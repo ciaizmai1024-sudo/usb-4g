@@ -29,6 +29,25 @@ func (f *fakeController) Hangup(context.Context) error {
 	return f.hangErr
 }
 func (f *fakeController) ConfirmIdleAfterHangup(context.Context) error { return f.afterErr }
+func TestStandingVoiceDurationAcrossCoordinatorAndMachine(t *testing.T) {
+	for _, tc := range []struct {
+		max time.Duration
+		ok  bool
+	}{
+		{15 * time.Second, true}, {2 * time.Minute, true}, {30 * time.Minute, true},
+		{30*time.Minute + time.Second, false}, {14 * time.Second, false},
+	} {
+		_, err := NewOutboundCoordinator("", tc.max, &fakeController{})
+		if (err == nil) != tc.ok {
+			t.Fatalf("coordinator max %v: %v", tc.max, err)
+		}
+		_, err = NewCallMachine().Begin(false, time.Now(), tc.max)
+		if (err == nil) != tc.ok {
+			t.Fatalf("machine max %v: %v", tc.max, err)
+		}
+	}
+}
+
 func TestAttemptsReportOnlyTheCurrentRun(t *testing.T) {
 	f := &fakeController{activeErr: errors.New("no active state")}
 	c, err := NewOutboundCoordinator("123456789", 30*time.Second, f)

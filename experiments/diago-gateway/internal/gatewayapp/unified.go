@@ -59,8 +59,17 @@ func (r *gatewayRuntime) runUnified(ctx context.Context) error {
 		return r.hub.Serve(ctx, fakemodem.New(fakemodem.Options{}), true, policy)
 	}
 	policy.AuthorizedNumber, policy.AllowAnyNumber = "", false
-	if w := r.cfg.VoiceWindow; w.Enabled {
-		// The only place hardware calls are ever enabled: pinned number,
+	if r.cfg.VoiceService.Enabled {
+		policy.AuthorizedNumber = r.cfg.Call.AuthorizedNumber
+		policy.AllowAnyNumber = r.cfg.OpenDestinations()
+		policy.AllowIncomingActions = true
+		policy.HardwareCalls = true
+		if err := r.openVoiceFence(); err != nil {
+			return err
+		}
+		defer r.closeVoiceFence()
+	} else if w := r.cfg.VoiceWindow; w.Enabled {
+		// Time-boxed hardware acceptance window: pinned number,
 		// one dial per generation, refused after NotAfter.
 		policy.AuthorizedNumber = r.cfg.Call.AuthorizedNumber
 		policy.AllowIncomingActions = true

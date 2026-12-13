@@ -119,7 +119,7 @@ type OutboundCoordinator struct {
 func NewOutboundCoordinator(number string, max time.Duration, cell CellController) (*OutboundCoordinator, error) {
 	// max == 0 removes the gateway-side per-call limit. The broker still guards
 	// the line so a stuck gateway cannot hold it forever.
-	if cell == nil || (max != 0 && (max < 15*time.Second || max > 2*time.Minute)) {
+	if cell == nil || (max != 0 && (max < 15*time.Second || max > maxControlledCallDuration)) {
 		return nil, errors.New("invalid cell controller or call limit")
 	}
 	p, e := newOneShotPolicy(number)

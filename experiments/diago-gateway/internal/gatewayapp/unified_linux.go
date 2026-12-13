@@ -17,7 +17,7 @@ import (
 func (r *gatewayRuntime) serveHardware(ctx context.Context, policy atbroker.DialPolicy) error {
 	if r.cfg.Mode == config.ModeUSBFS {
 		return usbfsprobe.NewManager(r.cfg.Device.USBTopology).Run(ctx, func(ctx context.Context, _ usbfsprobe.Device, t *usbfsprobe.USBFSTransport) error {
-			if r.cfg.VoiceWindow.Enabled {
+			if r.hardwareVoiceConfigured() {
 				r.setDiagnosticOpener(usbOpener(t))
 				defer r.setDiagnosticOpener(nil)
 			}

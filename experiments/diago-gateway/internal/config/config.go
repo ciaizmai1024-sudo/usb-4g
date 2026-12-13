@@ -47,9 +47,18 @@ type Config struct {
 	DatabaseDevice   string       `json:"database_device,omitempty"`
 	DatabaseUUID     string       `json:"database_uuid,omitempty"`
 	DatabaseWAL      bool         `json:"database_wal,omitempty"`
-	// VoiceWindow is the only way to let a usbfs gateway place or answer a
-	// cellular call. It is time-boxed, single-dial and fenced; see the type.
+	// VoiceWindow is the time-boxed acceptance window for hardware calls.
 	VoiceWindow VoiceWindowConfig `json:"voice_window,omitempty"`
+	// VoiceService authorizes standing controlled hardware voice service in
+	// unified USBFS mode (fenced, firmware-verified, bounded duration).
+	VoiceService VoiceServiceConfig `json:"voice_service,omitempty"`
+}
+
+// VoiceServiceConfig authorizes standing controlled hardware voice service on
+// a UUID-verified persistent database mount with a private durable fence.
+type VoiceServiceConfig struct {
+	Enabled  bool   `json:"enabled"`
+	FenceDir string `json:"fence_dir"`
 }
 
 // VoiceWindowConfig authorizes one short hardware voice acceptance window.
@@ -183,8 +192,14 @@ func (c *Config) Validate() error {
 			return errors.New("sip.incoming_user must be a configured SIP account")
 		}
 	}
-	if c.Call.MaxDurationSeconds != 0 && (c.Call.MaxDurationSeconds < 15 || c.Call.MaxDurationSeconds > 120) {
-		return errors.New("call.max_duration_seconds must be 0 (no gateway-side limit) or between 15 and 120")
+	maxCallSeconds := 120
+	maxSequenceSeconds := 1800
+	if c.VoiceService.Enabled {
+		maxCallSeconds = 1800
+		maxSequenceSeconds = 1920
+	}
+	if c.Call.MaxDurationSeconds != 0 && (c.Call.MaxDurationSeconds < 15 || c.Call.MaxDurationSeconds > maxCallSeconds) {
+		return fmt.Errorf("call.max_duration_seconds must be 0 (no gateway-side limit) or between 15 and %d", maxCallSeconds)
 	}
 	if c.Call.IncomingRingTimeoutSeconds == 0 {
 		c.Call.IncomingRingTimeoutSeconds = 20
@@ -206,8 +221,8 @@ func (c *Config) Validate() error {
 	if c.Call.RetryGapSeconds < 5 || c.Call.RetryGapSeconds > 120 {
 		return errors.New("call.retry_gap_seconds must be between 5 and 120")
 	}
-	if c.Call.MaxAttempts*(c.Call.MaxDurationSeconds+c.Call.RetryGapSeconds) > 1800 && c.Call.MaxDurationSeconds != 0 {
-		return errors.New("call sequence is too long: max_attempts times (max_duration_seconds plus retry_gap_seconds) must stay under 1800s")
+	if c.Call.MaxAttempts*(c.Call.MaxDurationSeconds+c.Call.RetryGapSeconds) > maxSequenceSeconds && c.Call.MaxDurationSeconds != 0 {
+		return errors.New("call sequence is too long: max_attempts times (max_duration_seconds plus retry_gap_seconds) exceeds limit")
 	}
 	if c.Call.AuthorizedNumber != "" && !numberPattern.MatchString(c.Call.AuthorizedNumber) {
 		return errors.New("call.authorized_number is invalid")
@@ -236,10 +251,17 @@ func (c *Config) Validate() error {
 		return errors.New("capability_probe requires unified mode")
 	}
 	if c.Unified() {
-		if c.Audio.ATDevice != "" || c.Broker.Socket != "" || c.Audio.PermitRuntimeRAMWrites != c.VoiceWindow.Enabled {
-			return errors.New("unified mode cannot configure diagnostic audio or an external broker outside a voice window")
+		hwVoice := c.VoiceWindow.Enabled || c.VoiceService.Enabled
+		if c.VoiceWindow.Enabled && c.VoiceService.Enabled {
+			return errors.New("voice_window and voice_service cannot both be enabled")
+		}
+		if c.Audio.ATDevice != "" || c.Broker.Socket != "" || c.Audio.PermitRuntimeRAMWrites != hwVoice {
+			return errors.New("unified mode cannot configure diagnostic audio or an external broker outside voice_window or voice_service")
 		}
 		if err := c.validateVoiceWindow(); err != nil {
+			return err
+		}
+		if err := c.validateVoiceService(); err != nil {
 			return err
 		}
 		if c.Mode == ModeSerial && (!strings.HasPrefix(c.Device.SerialPath, "/dev/") || c.Device.USBTopology != "") {
@@ -375,6 +397,29 @@ func (c *Config) validateVoiceWindow() error {
 	}
 	if w.IncomingAnswers < 1 || w.IncomingAnswers > 2 {
 		return errors.New("voice_window.incoming_answers must be 1 or 2")
+	}
+	return nil
+}
+
+func (c *Config) validateVoiceService() error {
+	s := &c.VoiceService
+	if !s.Enabled {
+		if *s != (VoiceServiceConfig{}) {
+			return errors.New("voice_service settings require enabled")
+		}
+		return nil
+	}
+	if c.Mode != ModeUSBFS || c.SIP.RegistrationOnly || !c.Audio.PermitRuntimeRAMWrites {
+		return errors.New("voice_service needs usbfs mode, calls enabled and audio.permit_runtime_ram_writes")
+	}
+	if !strings.HasPrefix(s.FenceDir, "/") || filepath.Clean(s.FenceDir) != s.FenceDir || c.DatabasePath == "" {
+		return errors.New("voice_service needs a clean absolute fence_dir and a private database")
+	}
+	if c.DatabaseMount == "" || c.DatabaseDevice == "" || c.DatabaseUUID == "" {
+		return errors.New("voice_service needs a UUID-verified database mount for the fence")
+	}
+	if c.Call.MaxDurationSeconds < 15 || c.Call.MaxDurationSeconds > 1800 || c.Call.MaxAttempts > 1 {
+		return errors.New("voice_service needs max_duration_seconds between 15 and 1800 and one attempt")
 	}
 	return nil
 }

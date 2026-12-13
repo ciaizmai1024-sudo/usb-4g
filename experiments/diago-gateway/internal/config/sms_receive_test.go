@@ -12,9 +12,8 @@ func TestSMSReceiveRequiresExplicitGuards(t *testing.T) {
 		t.Fatal("receive not disabled by default", err)
 	}
 	enabled := strings.TrimSuffix(windowBase, "}") + `,"sms_receive":true,"history_profile":"` + strings.Repeat("a", 64) + `"}`
-	c, err := loadWindow(t, enabled)
-	if err != nil || !c.SMSReceive {
-		t.Fatal("guarded config rejected", err)
+	if _, err := loadWindow(t, enabled); err == nil {
+		t.Fatal("experimental reception enabled before safety acceptance")
 	}
 	bad := map[string]string{
 		"no profile": strings.Replace(enabled, strings.Repeat("a", 64), "", 1),

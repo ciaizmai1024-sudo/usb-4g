@@ -248,8 +248,10 @@ func (c *Config) Validate() error {
 	if c.HistoryProfile != "" && (!c.Unified() || c.DatabasePath == "" || c.WebVerifierFile == "" || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(c.HistoryProfile)) {
 		return errors.New("history_profile requires unified mode, private database, verifier and 64 lowercase hex characters")
 	}
-	if c.SMSReceive && (c.Mode != ModeUSBFS || c.HistoryProfile == "" || c.DatabaseMount == "" || c.DatabaseDevice == "" || c.DatabaseUUID == "") {
-		return errors.New("sms_receive requires USBFS, a history profile and a UUID-guarded database mount")
+	// Do not expose experimental reception through production configuration
+	// until per-write epoch fencing and generation-atomic completion are proven.
+	if c.SMSReceive {
+		return errors.New("sms_receive is unavailable pending synchronization safety acceptance")
 	}
 	if c.CapabilityProbe && !c.Unified() {
 		return errors.New("capability_probe requires unified mode")

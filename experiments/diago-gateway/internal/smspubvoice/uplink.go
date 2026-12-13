@@ -233,7 +233,11 @@ func (d *Duplex) native(ctx context.Context, id uint32, params []byte, sub uint1
 		}
 		if err != nil {
 			err = uncertainProtocol{err}
-			d.setError(err)
+			// A deliberately stopped bounded RAM write is idempotent and is
+			// rewritten and read back by restoration. Toggles stay fatal.
+			if !(id == 668 && errors.Is(err, context.Canceled)) {
+				d.setError(err)
+			}
 		}
 	}()
 	p := &nativeReply{typ: 42, sub: sub, address: address, result: make(chan Record, 1)}

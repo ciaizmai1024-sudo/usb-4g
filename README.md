@@ -1,8 +1,16 @@
 # usb-4g：ML307A 短信工具与 SIP 实验
 
-这是从 Raspberry Pi / ML307A 实验整理的**脱敏源码快照**，不是已完成的 SIP 电话网关。项目总结和证据边界见 [PROJECT-SUMMARY.md](PROJECT-SUMMARY.md)。
+本项目包含 ML307A 短信工具和 ImmortalWrt 单进程 USBFS/SIP 网关。Phase 5 真机呼入、呼出曾得到双向可懂确认，但尚非完整家庭通信成品：真实短信自动接收和发送未接通，手机拒接后 SIP 可能持续振铃，Tailscale 音频和长期稳定性尚待验收。最新状态见 [功能矩阵](docs/feature-matrix.md) 和 [Phase 5 记录](docs/phase5-voice-service.md)；[PROJECT-SUMMARY.md](PROJECT-SUMMARY.md) 保留早期背景。
 
-## 功能与状态
+## 当前 ImmortalWrt 入口
+
+`experiments/diago-gateway/cmd/usb4gd` 是统一 AT owner、SQLite、Web 和 SIP 服务；`cmd/usb4g-https` 是 HTTPS 前端。历史短信已通过单次受控导入保留，**实时接收与真实发送仍禁用**，不自动删除 SIM 短信。网页提供通话记录与受限远程恢复，恢复不清除不确定媒体状态。已部署网页与 SIP 仅限可信网络，不能用于紧急呼叫。
+
+[procd 模板与 ARM64 编译说明](deploy/immortalwrt/README.md) 参数留空，不能直接安装或覆盖现网。生产配置、数据、TLS 和备份不在 Git 中。历史 Git 中曾暴露测试凭据和号码，部署者应轮换凭据。
+
+## 历史功能与状态
+
+以下保留早期 Ubuntu/Pi 实验记录；其中“未验证”等描述反映当时的证据，不覆盖上面的 ImmortalWrt 当前状态。
 
 - `usb4g/`：Python AT 引擎、短信 PDU/文本收发、GSM 7-bit/UCS-2、长短信分段与拼接、状态报告解析、CLI。
 - `deploy/`：SMSATBOX 串口桥、systemd 模板及上游多段短信补丁；桥独占 AT 口并阻止 `AT+CMGD`，以保护 SIM 原件。**这是需要按目标系统检查和配置的模板，不要直接覆盖现有部署。**

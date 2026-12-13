@@ -24,9 +24,9 @@
 <section id="login-view" class="login"><span class="identity"><svg><use href="#message"/></svg></span><h1>信息</h1><p>登录家庭通信网关</p><form id="login"><label for="password">管理密码</label><input id="password" name="password" type="password" autocomplete="current-password" required><button class="primary">登录</button></form></section>
 <p id="status" role="status" class="status" hidden></p>
 <div id="app" hidden>
+  <div class="global-menu"><span class="badge">只读</span><div class="menu-wrap"><button class="icon-button" id="menu-toggle" aria-label="更多选项" aria-expanded="false" aria-controls="account-menu">···</button><div id="account-menu" class="account-menu" hidden><button id="logout" class="menu-item">退出登录</button></div></div></div>
   <section id="tab-sms">
     <div id="conversation-view">
-      <div class="utility"><span class="badge">只读</span><button class="icon-button" id="focus-search" aria-label="搜索信息"><svg><use href="#search-icon"/></svg></button></div>
       <h1>信息</h1>
       <div class="search-row"><label class="search-box"><svg aria-hidden="true"><use href="#search-icon"/></svg><input id="search" type="search" placeholder="搜索短信、号码或联系人" aria-label="搜索短信、号码或联系人"></label><button class="icon-button" id="filters-toggle" aria-label="筛选" aria-expanded="false" aria-controls="filters"><svg><use href="#filter-icon"/></svg></button></div>
       <div id="filters" hidden><label>会话<select id="peer"><option value="">全部会话</option></select></label><label>消息<select id="direction"><option value="">全部消息</option><option value="in">收件</option><option value="out">发件</option><option value="unread">未读</option></select></label></div>
@@ -34,13 +34,13 @@
     </div>
     <section id="thread-view" hidden>
       <header class="thread-head"><button id="back" class="text-button back">‹ <span>信息</span></button><div id="thread-person"></div><button id="mark-read" class="text-button" hidden>标为已读</button></header>
-      <ol id="thread" class="thread" aria-label="短信内容"></ol><p class="hint">当前为只读模式</p>
+      <ol id="thread" class="thread" aria-label="短信内容"></ol>
     </section>
   </section>
   <section id="tab-contacts" hidden><div class="utility"><button id="add-contact" class="text-button">新增联系人</button></div><h1>联系人</h1><label class="search-box"><svg aria-hidden="true"><use href="#search-icon"/></svg><input id="contact-search" type="search" placeholder="搜索联系人" aria-label="搜索联系人"></label><div id="contact-list"></div><section id="contact-detail" class="contact-detail" hidden><div id="contact-person"></div><form id="contact-form"><label>姓名<input name="label" maxlength="128" required></label><label>号码<input name="peer" type="tel" maxlength="128" required></label><div class="actions"><button type="button" id="close-contact" class="text-button">返回列表</button><button class="primary">保存联系人</button></div></form></section></section>
   <section id="tab-calls" hidden><h1>电话</h1><h2>最近通话</h2><p class="empty">通话功能尚未启用，没有可显示的通话记录。</p></section>
   <section id="tab-dial" hidden><h1>拨号键盘</h1><div class="dial"><input id="dial-number" type="tel" inputmode="tel" maxlength="16" autocomplete="off" aria-label="号码"><div id="keypad" class="keypad"></div><button id="erase" class="text-button" aria-label="删除最后一位">删除</button><p class="hint">拨号功能尚未启用</p></div></section>
-  <footer class="footer"><button id="logout" class="text-button">退出登录</button></footer>
+  <div id="readonly-bar" class="readonly-bar" hidden>当前为只读模式</div>
   <nav class="tabs" aria-label="主导航">
     <button type="button" data-tab="calls"><svg aria-hidden="true"><use href="#phone"/></svg>电话</button>
     <button type="button" data-tab="sms" aria-current="page"><svg aria-hidden="true"><use href="#message"/></svg>信息</button>

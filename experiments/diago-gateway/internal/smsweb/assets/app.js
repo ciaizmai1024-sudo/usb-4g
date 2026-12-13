@@ -69,10 +69,10 @@ function renderList() {
   el('empty-messages').hidden=rows.length>0;
 }
 function openThread(peer) {
-  state.scroll=window.scrollY; state.peer=peer; el('conversation-view').hidden=true; el('thread-view').hidden=false;
+  state.scroll=window.scrollY; state.peer=peer; el('conversation-view').hidden=true; el('thread-view').hidden=false;el('readonly-bar').hidden=false;
   renderThread(); window.scrollTo(0,document.documentElement.scrollHeight); el('back').focus({preventScroll:true});
 }
-function closeThread() { state.peer=null; el('thread-view').hidden=true; el('thread').replaceChildren(); el('conversation-view').hidden=false; window.scrollTo(0,state.scroll); }
+function closeThread() { state.peer=null; el('thread-view').hidden=true; el('thread').replaceChildren(); el('conversation-view').hidden=false;el('readonly-bar').hidden=true; window.scrollTo(0,state.scroll); }
 function renderThread() {
   if(state.peer===null)return;
   const thread=el('thread'), label=nameFor(state.peer);
@@ -133,14 +133,14 @@ function contactDetail(c={label:'',peer:''}) {
   el('contact-person').replaceChildren(avatar(c.label),node('h2','',c.label||'新增联系人'));form.elements.label.focus();
 }
 function closeContact(){el('contact-detail').hidden=true;el('contact-list').hidden=false;el('contact-form').reset();el('contact-person').replaceChildren();}
-function selectTab(tab){state.tab=tab;for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===tab;el('tab-'+b.dataset.tab).hidden=!active;if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');}window.scrollTo(0,0);}
+function selectTab(tab){state.tab=tab;el('readonly-bar').hidden=!(tab==='sms'&&state.peer!==null);el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===tab;el('tab-'+b.dataset.tab).hidden=!active;if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');}window.scrollTo(0,0);}
 function reset(){
   state.session++;state.events?.close();state.events=null;state.csrf='';state.peer=null;state.messages=[];state.contacts=[];state.pending=false;state.scroll=0;
   el('app').hidden=true;el('login-view').hidden=false;el('conversation-view').hidden=false;el('thread-view').hidden=true;
   for(const id of ['conversations','thread','thread-person','contact-list'])el(id).replaceChildren();
   for(const id of ['search','contact-search','dial-number','direction','peer'])el(id).value='';
   el('peer').replaceChildren(new Option('全部会话',''));el('peer').signature=null;el('thread-person').signature=null;
-  el('filters').hidden=true;el('filters-toggle').setAttribute('aria-expanded','false');
+  el('filters').hidden=true;el('filters-toggle').setAttribute('aria-expanded','false');el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');
   closeContact();selectTab('sms');
 }
 function signed(info){
@@ -152,7 +152,8 @@ function signed(info){
 }
 el('login').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;try{signed(await api('login',{password:form.elements.password.value}));}catch(e){fail(e);}finally{form.reset();}};
 el('logout').onclick=async()=>{try{await api('logout',{});reset();notice();}catch(e){fail(e);}};
-el('focus-search').onclick=()=>el('search').focus();
+el('menu-toggle').onclick=()=>{const menu=el('account-menu'), open=menu.hidden;menu.hidden=!open;el('menu-toggle').setAttribute('aria-expanded',String(open));};
+document.addEventListener('click',e=>{if(!e.target.closest('.menu-wrap')){el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');}});
 el('filters-toggle').onclick=()=>{const open=el('filters').hidden;el('filters').hidden=!open;el('filters-toggle').setAttribute('aria-expanded',String(open));};
 el('search').oninput=el('peer').onchange=el('direction').onchange=renderList;
 el('back').onclick=closeThread;

@@ -54,6 +54,27 @@ CREATE TABLE delivery_reports (
 CREATE TABLE contacts (peer TEXT PRIMARY KEY, label TEXT NOT NULL);
 INSERT INTO schema_migrations VALUES (1);`
 
+const schemaV2 = `
+CREATE TABLE history_jobs (
+ id INTEGER PRIMARY KEY, profile TEXT NOT NULL, storage TEXT NOT NULL CHECK(storage IN ('SM','ME')),
+ generation TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','incomplete','complete')),
+ started_ms INTEGER NOT NULL, checkpoint_index INTEGER, records INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE history_records (
+ id INTEGER PRIMARY KEY, profile TEXT NOT NULL, storage TEXT NOT NULL CHECK(storage IN ('SM','ME')),
+ slot INTEGER NOT NULL, fingerprint TEXT NOT NULL, raw_pdu TEXT NOT NULL,
+ modem_status INTEGER NOT NULL, decode_state TEXT NOT NULL CHECK(decode_state IN ('decoded','decode_error')),
+ first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL,
+ UNIQUE(profile,storage,slot,fingerprint)
+);
+CREATE TABLE history_observations (
+ job_id INTEGER NOT NULL REFERENCES history_jobs(id), slot INTEGER NOT NULL,
+ record_id INTEGER NOT NULL REFERENCES history_records(id), observed_ms INTEGER NOT NULL,
+ PRIMARY KEY(job_id,slot)
+);
+INSERT INTO schema_migrations VALUES(2);
+PRAGMA user_version=2;`
+
 type Store struct {
 	db        *sql.DB
 	lock      *os.File
@@ -161,8 +182,17 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id=%d; PRAGMA user_version=1", applicationID)); err != nil {
 			return err
 		}
-	} else if app != applicationID || v != 1 {
+		v = 1
+	} else if app != applicationID || (v != 1 && v != 2) {
 		return errors.New("unsupported SMS database schema")
+	}
+	if v == 1 {
+		if _, err = tx.ExecContext(ctx, schemaV2); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE history_jobs SET state='incomplete' WHERE state='running'`); err != nil {
+		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE outbox SET state='unknown',updated_ms=unixepoch()*1000 WHERE state='sending'`); err != nil {
 		return err

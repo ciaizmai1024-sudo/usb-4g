@@ -1,5 +1,9 @@
 # 功能映射与证据等级
 
+## Phase 3C 增量证据（离线验收未通过）
+
+SQLite schema v2 新增基础原始记录/位置观察/检查点事务账本及合成迁移、回滚、WAL 备份测试；尚无完整 Broker 扫描、身份派生、业务导入或清理计划。现阶段不申请读取真实历史短信，见 [准备记录](phase3c-history-preparation.md)。
+
 ## Phase 3B 增量证据（未完成）
 
 DSLN 真机通过统一 Broker 只读查得 SIM ready、PDU 模式、CPMS 与 CNMI 参数；当前 SM 50/50 已满，未读取或删除短信。静态代次快照与认证 Web 基础显示已接线；低频动态补查及型号/固件/运营商已在最终候选上短时真机验证；设备故障模拟、完整状态及浏览器截图尚未验收，详见 [Phase 3B](phase3b-modem-capabilities.md)。

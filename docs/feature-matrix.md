@@ -2,7 +2,7 @@
 
 ## Phase 3C 增量证据（离线验收未通过）
 
-SQLite schema v2 新增基础原始记录/位置观察/检查点事务账本及合成迁移、回滚、WAL 备份测试；尚无完整 Broker 扫描、身份派生、业务导入或清理计划。现阶段不申请读取真实历史短信，见 [准备记录](phase3c-history-preparation.md)。
+SQLite schema v2 提供原始记录/位置观察/检查点事务账本；家庭网关版本已接线默认关闭的 Broker 扫描及认证 API，并用 Fake Modem 验证 50 条导入、去重及重扫。不自动清理；真实短信读取尚未授权或执行，详见 [准备记录](phase3c-history-preparation.md)。
 
 ## Phase 3B 增量证据（未完成）
 

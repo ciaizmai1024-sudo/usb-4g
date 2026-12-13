@@ -41,6 +41,7 @@ type Config struct {
 	DatabasePath     string       `json:"database_path,omitempty"`
 	WebVerifierFile  string       `json:"web_verifier_file,omitempty"`
 	CapabilityProbe  bool         `json:"capability_probe,omitempty"`
+	HistoryProfile   string       `json:"history_profile,omitempty"`
 }
 
 type SIPConfig struct {
@@ -186,6 +187,9 @@ func (c *Config) Validate() error {
 		if !c.Unified() || !strings.HasPrefix(c.DatabasePath, "/") || (c.WebVerifierFile != "" && !strings.HasPrefix(c.WebVerifierFile, "/")) {
 			return errors.New("SMS storage requires unified mode and absolute private paths")
 		}
+	}
+	if c.HistoryProfile != "" && (!c.Unified() || c.DatabasePath == "" || c.WebVerifierFile == "" || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(c.HistoryProfile)) {
+		return errors.New("history_profile requires unified mode, private database, verifier and 64 lowercase hex characters")
 	}
 	if c.CapabilityProbe && !c.Unified() {
 		return errors.New("capability_probe requires unified mode")

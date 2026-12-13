@@ -20,6 +20,19 @@ import (
 // Incomplete or ambiguous assemblies retain their raw segments indefinitely in
 // this first schema. They do not appear as complete inbox messages.
 func (s *Store) SaveDelivery(ctx context.Context, source, wire string) (bool, error) {
+	return s.saveDelivery(ctx, source, wire, "")
+}
+
+// SaveHistoryDelivery keeps identical PDUs at different storage positions
+// distinct while retaining the same source for multipart grouping.
+func (s *Store) SaveHistoryDelivery(ctx context.Context, source, wire, positionKey string) (bool, error) {
+	if positionKey == "" || len(positionKey) > 128 {
+		return false, errors.New("invalid history position")
+	}
+	return s.saveDelivery(ctx, source, wire, positionKey)
+}
+
+func (s *Store) saveDelivery(ctx context.Context, source, wire, positionKey string) (bool, error) {
 	if source == "" || len(source) > 96 || len(wire) > 1024 {
 		return false, errors.New("invalid inbound profile or PDU size")
 	}
@@ -27,7 +40,11 @@ func (s *Store) SaveDelivery(ctx context.Context, source, wire string) (bool, er
 	if err != nil || d.Type != sms.PDUTypeDeliver || d.Sender == "" || d.Timestamp.IsZero() {
 		return false, errors.New("invalid inbound SMS-DELIVER")
 	}
-	hash := sha256.Sum256([]byte(source + "\x00" + d.Raw))
+	identity := source + "\x00" + d.Raw
+	if positionKey != "" {
+		identity = source + "\x00history\x00" + positionKey + "\x00" + d.Raw
+	}
+	hash := sha256.Sum256([]byte(identity))
 	fingerprint := hex.EncodeToString(hash[:])
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

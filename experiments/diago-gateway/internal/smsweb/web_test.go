@@ -74,6 +74,7 @@ func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
 	status(req("GET", "/api/v1/sms/messages", "", "", "", nil), 401)
 	status(req("GET", "/api/v1/modem/status", "", "", "", nil), 401)
 	status(req("POST", "/api/v1/sms/send", "{}", "", "", nil), 401)
+	status(req("POST", "/api/v1/sms/history-import", "{}", "", "", nil), 401)
 	login := req("POST", "/api/v1/login", `{"password":"`+pass+`"}`, "", "", nil)
 	var auth struct {
 		CSRF string `json:"csrf"`
@@ -94,6 +95,7 @@ func TestAuthenticatedPrivateWebAndBoundedSSE(t *testing.T) {
 	}
 	status(modem, 200)
 	status(req("POST", "/api/v1/sms/send", "{}", "", "", c), 403)
+	status(req("POST", "/api/v1/sms/history-import", "{}", auth.CSRF, "", c), 403)
 	r := httptest.NewRequest("POST", "http://localhost/api/v1/sms/send", nil)
 	r.AddCookie(c)
 	r.Header.Set("Origin", "https://not-my-gateway.example")

@@ -15,7 +15,7 @@ import (
 )
 
 // BeginHistory starts an incomplete-by-default observation. profile must be
-// an opaque, keyed device/SIM identity token; never an IMSI or phone number.
+// an opaque stable profile identifier; never an IMSI or phone number.
 // This API performs no modem I/O and is not authorization to read a SIM.
 func (s *Store) BeginHistory(ctx context.Context, profile, storage, generation string) (int64, error) {
 	raw, err := hex.DecodeString(profile)
@@ -27,6 +27,23 @@ func (s *Store) BeginHistory(ctx context.Context, profile, storage, generation s
 		return 0, err
 	}
 	return r.LastInsertId()
+}
+
+// FinishHistory records successful completion of a full scan and processing.
+// An interrupted scan is left running and becomes incomplete on reopen.
+func (s *Store) FinishHistory(ctx context.Context, job int64, generation string) error {
+	r, err := s.db.ExecContext(ctx, `UPDATE history_jobs SET state='complete' WHERE id=? AND generation=? AND state='running'`, job, generation)
+	if err != nil {
+		return err
+	}
+	n, err := r.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // RecordHistory atomically stores raw PDU, position observation, and checkpoint.

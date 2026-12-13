@@ -486,6 +486,117 @@ func TestDurableMockDispatchAndReceiver(t *testing.T) {
 	}
 }
 
+func TestHistoryImportFakeModemExplicitAndIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := smsstore.Open(context.Background(), filepath.Join(dir, "sms.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const single = "00000A9121436587090008421020304050230463A56536"
+	if _, err = sms.ParsePDU(single); err != nil {
+		t.Fatal(err)
+	}
+	const part = "00400A9121436587090008421020304050230E05000330020163A565366D4B8BD5"
+	m := fakemodem.New(fakemodem.Options{InitialPDU: true, Stored: []string{single, single, "FFFFFFFFFFFF", strings.Replace(part, "050003300201", "050003300202", 1), part}})
+	h := &Hub{Store: store}
+	ctx, done := startHub(t, h, m, false)
+	eventually(t, func() bool { return h.ReadyGeneration() != "" })
+	profile := strings.Repeat("a", 64)
+	if _, err = h.ImportHistory(ctx, profile, false); err == nil {
+		t.Fatal("unauthorized import accepted")
+	}
+	if !slices.Equal(m.Commands(), []string{"AT", "AT+CLCC"}) {
+		t.Fatal("unauthorized request issued AT")
+	}
+	first, err := h.ImportHistory(ctx, profile, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Records != 5 || first.DecodeFailed != 1 || first.SavedMessages != 3 {
+		t.Fatalf("unexpected import counts: %+v", first)
+	}
+	rows, err := store.Messages(ctx, 0, 10)
+	if err != nil || len(rows) != 3 {
+		t.Fatal("inbox not imported", len(rows), err)
+	}
+	again, err := h.ImportHistory(ctx, profile, true)
+	if err != nil || again.Records != 5 || again.SavedMessages != 0 {
+		t.Fatal("repeat not idempotent", again, err)
+	}
+	for _, cmd := range m.Commands() {
+		if strings.HasPrefix(cmd, "AT+CMGD") || strings.HasPrefix(cmd, "AT+CMGF=") || strings.HasPrefix(cmd, "AT+CPMS=") {
+			t.Fatal("unexpected modifying command")
+		}
+	}
+	_ = m.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("generation stayed active")
+	}
+}
+
+func TestHistoryImportFullSMAndModeGate(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := smsstore.Open(context.Background(), filepath.Join(dir, "sms.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const pdu = "00000A9121436587090008421020304050230463A56536"
+	h := &Hub{Store: store}
+	m := fakemodem.New(fakemodem.Options{Stored: []string{pdu}})
+	ctx, done := startHub(t, h, m, false)
+	eventually(t, func() bool { return h.ReadyGeneration() != "" })
+	if _, err = h.ImportHistory(ctx, strings.Repeat("a", 64), true); err == nil {
+		t.Fatal("text mode was accepted")
+	}
+	if slices.Contains(m.Commands(), "AT+CMGL=4") || slices.Contains(m.Commands(), "AT+CMGF=0") {
+		t.Fatal("text mode was changed or read")
+	}
+	_ = m.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("generation stayed active")
+	}
+	full := make([]string, 50)
+	for i := range full {
+		full[i] = pdu
+	}
+	m2 := fakemodem.New(fakemodem.Options{InitialPDU: true, Stored: full})
+	ctx2, done2 := startHub(t, h, m2, false)
+	eventually(t, func() bool { return h.ReadyGeneration() != "" })
+	got, err := h.ImportHistory(ctx2, strings.Repeat("a", 64), true)
+	if err != nil || got.Records != 50 || got.SavedMessages != 50 {
+		t.Fatal("full import", got, err)
+	}
+	rows, err := store.Messages(ctx2, 0, 100)
+	if err != nil || len(rows) != 50 {
+		t.Fatal("position dedup failure", len(rows), err)
+	}
+	if err = store.Check(ctx2); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(dir, "backup.db")
+	if err = store.Backup(ctx2, backup); err != nil {
+		t.Fatal(err)
+	}
+	_ = m2.Close()
+	select {
+	case <-done2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("generation stayed active")
+	}
+}
+
 func TestDurableMockStartupAndRescan(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {

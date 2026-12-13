@@ -3,6 +3,7 @@
 package smsweb
 
 import (
+	"context"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -45,10 +46,14 @@ type Web struct {
 	nextLogin, nextSend time.Time
 	listeners           chan struct{}
 	modemStatus         func() any // assigned before the HTTP server starts
+	historyImport       func(context.Context) (any, error)
 }
 
 // SetModemStatus attaches an in-memory snapshot provider, never an AT command.
 func (web *Web) SetModemStatus(f func() any) { web.modemStatus = f }
+
+// SetHistoryImport is enabled only by explicit local configuration.
+func (web *Web) SetHistoryImport(f func(context.Context) (any, error)) { web.historyImport = f }
 
 func Verifier(password string) (string, error) {
 	if len(password) < 16 || len(password) > 256 {
@@ -136,6 +141,31 @@ func (web *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sms/history-import":
+		if web.historyImport == nil {
+			fail(w, 403, "history_import_disabled")
+			return
+		}
+		var in struct {
+			Acknowledge string `json:"acknowledge"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		if in.Acknowledge != "read_sm_may_mark_read" {
+			fail(w, 400, "acknowledgement_required")
+			return
+		}
+		if !web.budget(true) {
+			fail(w, 429, "rate_limited")
+			return
+		}
+		result, err := web.historyImport(r.Context())
+		if err != nil {
+			fail(w, 503, "history_import_incomplete")
+			return
+		}
+		respond(w, 200, result)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/modem/status":
 		if web.modemStatus == nil {
 			respond(w, 200, nil)

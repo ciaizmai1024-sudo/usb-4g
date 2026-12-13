@@ -196,7 +196,8 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 		h.mu.Unlock()
 	}()
 	var err error
-	s.engine, err = atcore.New(t, atcore.Config{})
+	// CMGL can return two response lines for each of 50 stored records.
+	s.engine, err = atcore.New(t, atcore.Config{MaxResponseLines: 256, MaxResponseBytes: 128 * 1024})
 	if err != nil {
 		return err
 	}

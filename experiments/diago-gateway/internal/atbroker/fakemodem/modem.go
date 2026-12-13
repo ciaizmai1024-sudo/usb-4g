@@ -15,6 +15,7 @@ type Options struct {
 	DropDialFinal bool
 	PauseSubmit   <-chan struct{}
 	Stored        []string // synthetic PDUs returned by CMGL in PDU mode
+	InitialPDU    bool
 }
 
 type Modem struct {
@@ -32,7 +33,11 @@ type Modem struct {
 }
 
 func New(options Options) *Modem {
-	return &Modem{queue: make(chan []byte, 64), done: make(chan struct{}), mode: "1", options: options}
+	mode := "1"
+	if options.InitialPDU {
+		mode = "0"
+	}
+	return &Modem{queue: make(chan []byte, 64), done: make(chan struct{}), mode: mode, options: options}
 }
 
 func (m *Modem) Close() error { m.once.Do(func() { close(m.done) }); return nil }
@@ -161,6 +166,8 @@ func (m *Modem) respond(ctx context.Context, cmd string) error {
 		body = "+CSQ: 18,99"
 	case cmd == "AT+CSCA?":
 		body = `+CSCA: "",145`
+	case cmd == "AT+CPMS?":
+		body = fmt.Sprintf(`+CPMS: "SM",%d,50,"SM",%d,50,"SM",%d,50`, len(m.options.Stored), len(m.options.Stored), len(m.options.Stored))
 	case cmd == "AT+CMGF?":
 		body = "+CMGF: " + m.mode
 	case cmd == "AT+CMGF=0" || cmd == "AT+CMGF=1":

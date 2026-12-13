@@ -269,6 +269,23 @@ func TestControllerHardCallLimitHangsUpOnStatusPoll(t *testing.T) {
 	}
 }
 
+func TestControllerHangupDrainsPostNoCarrierOK(t *testing.T) {
+	controller, stream, peer := newTestController(t, DialPolicy{AllowAnyNumber: true, verifyBeforeHangup: true})
+	lease := dialTestCall(t, controller, stream, peer)
+	hangup := Request{ID: json.RawMessage("11"), Method: "call.hangup", Lease: lease}
+	result := decodeControllerResult(t, runControllerRequest(t, controller, stream, peer, hangup, []struct{ command, response string }{
+		{"AT+CLCC\r", activeOutgoingCLCC},
+		{"AT+CHUP\r", "\r\nNO CARRIER\r\n\r\nOK\r\n"},
+		{"AT+CLCC\r", "\r\nOK\r\n"},
+	}))
+	if result["final"] != "OK" {
+		t.Fatalf("hangup result = %#v", result)
+	}
+	if err := controller.available(); err != nil {
+		t.Fatalf("controller locked after NO CARRIER + OK: %v", err)
+	}
+}
+
 func TestControllerCloseCancelsURCReader(t *testing.T) {
 	controller, _, _ := newTestController(t, DialPolicy{AllowAnyNumber: true})
 	if err := controller.Close(); err != nil && !errors.Is(err, context.Canceled) {

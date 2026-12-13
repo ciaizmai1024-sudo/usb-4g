@@ -236,6 +236,7 @@ var verifiedRAMAddresses = map[string]bool{
 	"802B06A8": true, "802EE5B4": true, "802EE5B8": true, "802EE5BC": true,
 	"802B06AC": true, "802B06B0": true, "8030F2B8": true, "8030EA0C": true,
 	"8030F2D4": true, "802B0EFC": true, "802B0F04": true, "802B111C": true, "802B1124": true,
+	"7E40645C": true, "7E4064A8": true, "7E4064AC": true, "7E4064F8": true,
 }
 
 // reasonSafe accepts only our broker's machine-readable reason tokens, never

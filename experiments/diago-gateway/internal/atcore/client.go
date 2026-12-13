@@ -241,7 +241,7 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 		return partial, failure // retain evidence, never treat it as a confirmed final
 	}
 	response.PromptSent = promptSent
-	if response.Final == "CONNECT" && request.AllowPostConnectOK {
+	if (response.Final == "CONNECT" || response.Final == "NO CARRIER") && request.AllowPostConnectOK {
 		if err := e.drainPostConnectOK(ctx); err != nil {
 			return Response{}, e.abort(tx, err)
 		}
@@ -480,7 +480,7 @@ func (e *Engine) dispatch(line string) {
 		tx.final = line
 		tx.urcSequence = e.urcSequence
 		tx.done = true
-		if strings.EqualFold(line, "CONNECT") && tx.allowPostConnectOK {
+		if (strings.EqualFold(line, "CONNECT") || strings.EqualFold(line, "NO CARRIER")) && tx.allowPostConnectOK {
 			e.tailOKUntil = time.Now().Add(300 * time.Millisecond)
 		}
 		e.active = nil

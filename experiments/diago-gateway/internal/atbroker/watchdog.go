@@ -70,7 +70,7 @@ func (c *Controller) watchdogStep() {
 	cleanupCtx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 	defer cancel()
 	if command == "AT+CHUP" {
-		response, err := c.execute(cleanupCtx, atcore.Request{Command: command})
+		response, err := c.execute(cleanupCtx, atcore.Request{Command: command, AllowPostConnectOK: true})
 		if err != nil || (response.Final != "OK" && response.Final != "NO CARRIER") {
 			c.latchFailure()
 			return

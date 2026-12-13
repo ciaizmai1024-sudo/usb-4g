@@ -33,17 +33,29 @@ func (n *NegotiatedPCMU) RTPStats() (rx, tx uint64) {
 }
 
 func NewNegotiatedPCMU(m *diago.DialogMedia) (*NegotiatedPCMU, error) {
+	return newNegotiatedPCMU(m, true)
+}
+
+// NewModemPCMU bypasses the fixed RTP playout window on the real modem audio
+// path. The modem already paces and bounds its uplink queue, and a forward RTP
+// sequence jump must not starve that queue behind another playout clock.
+func NewModemPCMU(m *diago.DialogMedia) (*NegotiatedPCMU, error) {
+	return newNegotiatedPCMU(m, false)
+}
+
+func newNegotiatedPCMU(m *diago.DialogMedia, reorder bool) (*NegotiatedPCMU, error) {
 	if m == nil {
 		return nil, errors.New("nil DialogMedia")
 	}
 	out := &NegotiatedPCMU{}
 	var rp, wp diago.MediaProps
-	// Explicit bounded jitter: do not rely on upstream defaults (which vary
-	// across versions). Loss is currently handled by the modem stream's
-	// timed silence when no input frame is queued.
-	r, err := m.AudioReader(diago.WithAudioReaderJitterBuffer(media.RTPJitterBufferOptions{DelayPackets: 3, MaxPackets: 10}),
-		diago.WithAudioReaderMediaProps(&rp),
+	var readerOptions []diago.AudioReaderOption
+	if reorder {
+		readerOptions = append(readerOptions, diago.WithAudioReaderJitterBuffer(media.RTPJitterBufferOptions{DelayPackets: 3, MaxPackets: 10}))
+	}
+	readerOptions = append(readerOptions, diago.WithAudioReaderMediaProps(&rp),
 		diago.WithAudioReaderRTPStats(func(s media.RTPReadStats) { out.rx.Store(s.PacketsCount) }))
+	r, err := m.AudioReader(readerOptions...)
 	if err != nil {
 		return nil, err
 	}

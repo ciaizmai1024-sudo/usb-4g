@@ -93,7 +93,7 @@ func (c *Controller) rejectIncoming(ctx context.Context, peer PeerIdentity, even
 	if !validEvent {
 		return nil, errors.New("incoming event changed before reject")
 	}
-	reject, err := c.execute(ctx, atcore.Request{Command: "AT+CHUP"})
+	reject, err := c.execute(ctx, atcore.Request{Command: "AT+CHUP", AllowPostConnectOK: true})
 	if err != nil || (reject.Final != "OK" && reject.Final != "NO CARRIER") {
 		c.latchFailure()
 		return nil, errors.New("incoming reject outcome is uncertain")

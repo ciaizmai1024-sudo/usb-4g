@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -235,7 +236,7 @@ func (d *Duplex) native(ctx context.Context, id uint32, params []byte, sub uint1
 			err = uncertainProtocol{err}
 			// A deliberately stopped bounded RAM write is idempotent and is
 			// rewritten and read back by restoration. Toggles stay fatal.
-			if !(id == 668 && errors.Is(err, context.Canceled)) {
+			if !(id == 668 && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))) {
 				d.setError(err)
 			}
 		}
@@ -264,12 +265,15 @@ func (d *Duplex) native(ctx context.Context, id uint32, params []byte, sub uint1
 	// (530/532). Keep the same waiter across retries, matching both address and
 	// value so a delayed acknowledgement of an earlier frame cannot complete it.
 	attempts, wait := 1, 600*time.Millisecond
-	if id == 668 && d.authority == nil {
+	if id == 668 {
 		attempts, wait = 3, 200*time.Millisecond
 	}
 	for attempt := 0; attempt < attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return Record{}, err
+		}
+		if d.authority != nil && !d.authority() {
+			return Record{}, ErrScopedAuthority
 		}
 		dispatched = true
 		n, err := d.transport.WriteContext(ctx, packet)
@@ -482,16 +486,34 @@ func (d *Duplex) Enqueue(sequence uint64, pcm []byte) error {
 	}
 	return nil
 }
+func (d *Duplex) writeFrameWord(ctx context.Context, address, value uint32) (bool, error) {
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 150*time.Millisecond {
+		return false, nil
+	}
+	wctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	return true, d.writeWord(wctx, address, value)
+}
+
 func (d *Duplex) writeFrames(ctx context.Context) {
 	defer close(d.writerDone)
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	silence := make([]byte, UplinkFrameBytes)
+	// start() has acknowledged clearing both buffers before playback starts.
+	// Only this goroutine writes the buffers until Close joins it.
+	zeroed := [2]bool{true, true}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 150*time.Millisecond {
+			return
 		}
 		d.queueMu.Lock()
 		// Keep a continuous silent stream when the browser has no speech. The
@@ -502,24 +524,37 @@ func (d *Duplex) writeFrames(ctx context.Context) {
 			d.queue = d.queue[1:]
 		}
 		d.queueMu.Unlock()
-		target := d.base
-		if d.published == target {
-			target += UplinkFrameBytes
+		slot := 0
+		if d.published == d.base {
+			slot = 1
 		}
-		for i := 0; i < len(pcm); i += 4 {
-			if err := d.writeWord(ctx, target+uint32(i), binary.LittleEndian.Uint32(pcm[i:])); err != nil {
-				if ctx.Err() == nil {
-					d.setError(err)
+		target := d.base + uint32(slot)*UplinkFrameBytes
+		isSilent := bytes.Equal(pcm, silence)
+		if !(isSilent && zeroed[slot]) {
+			for i := 0; i < len(pcm); i += 4 {
+				sent, err := d.writeFrameWord(ctx, target+uint32(i), binary.LittleEndian.Uint32(pcm[i:]))
+				if err != nil {
+					if ctx.Err() == nil {
+						d.setError(err)
+					}
+					return
 				}
-				return
+				if !sent {
+					return
+				}
 			}
+			zeroed[slot] = isSilent
 		}
 		// Atomic pointer publication keeps the audio callback away from half-written
 		// frames. The callback copies each frame before the next USB command runs.
-		if err := d.writeWord(ctx, halBridge, target); err != nil {
+		sent, err := d.writeFrameWord(ctx, halBridge, target)
+		if err != nil {
 			if ctx.Err() == nil {
 				d.setError(err)
 			}
+			return
+		}
+		if !sent {
 			return
 		}
 		d.published = target

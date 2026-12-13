@@ -205,12 +205,14 @@ func (s *guardedMedia) operation(ctx context.Context, f func(context.Context) er
 	}
 	// Transport-reported uncertainty wins over a concurrent cancellation;
 	// treating it as a clean stop could cause further restore writes.
+	priorRunErr := s.run.Err()
 	var outcome interface{ UncertainMediaOutcome() bool }
 	uncertain := errors.As(err, &outcome) && outcome.UncertainMediaOutcome()
-	if uncertain || (err != nil && s.run.Err() == nil && ctx.Err() == nil) {
+	if uncertain || (err != nil && priorRunErr == nil && ctx.Err() == nil) {
 		s.fail()
+		return errors.Join(err, priorRunErr, ctx.Err())
 	}
-	return errors.Join(err, s.run.Err(), ctx.Err())
+	return errors.Join(err, priorRunErr, ctx.Err())
 }
 func (s *guardedMedia) Capture(ctx context.Context, dst []int16) (n int, err error) {
 	err = s.operation(ctx, func(c context.Context) error { var e error; n, e = s.backend.Capture(c, dst); return e })
@@ -231,7 +233,7 @@ func (s *guardedMedia) Close() error {
 		s.active.Wait()
 		blocked := s.failed() || !s.valid()
 		if !blocked && s.backend != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			watchDone := make(chan struct{})
 			go func() {
 				defer close(watchDone)

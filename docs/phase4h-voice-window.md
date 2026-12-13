@@ -29,4 +29,12 @@
 
 ## 离线验证与限制
 
-测试覆盖 hub 门控（固定号码、窗口关闭、短信仍拒绝）、配置边界、答复预算、空闲校验、Phase 4G 的受控媒体生命周期。**这些都不是真实固件或真实音频的证据**；真机上声道方向（`capture_channel`）、延时和回声仍属待测项，独立空闲证明也不覆盖缓冲区内容。
+测试覆盖 hub 门控（固定号码、窗口关闭、短信仍拒绝）、配置边界、答复预算、空闲校验、来电 RTP 序号跳变与受控媒体生命周期。
+
+## 真机验收记录（2026-12-13）
+
+- **呼出双向语音通过**：macOS SIP ↔ 授权手机号双方可懂，无明显回声与延迟（`rtp_rx=1025, rtp_tx=1724, capture_peak=31011, inject_peak=29357`），挂断后租约与 Interface 4 释放。
+- **呼入双向语音与自动清锁通过**（`devnum=19`，`usb4gd` SHA256 `cee6e4e1166b33c573a49ea360d4968a15aa4f446aecdcf8e81eb36cbaf7b8d3`）：
+  - 修复项：`NewModemPCMU` 绕过 Diago 10 包抖动缓冲在来电启动窗口序号跳变后卡死在第 11 包的问题；`BrokerClient` 补齐 `VerifyIdle` 只读地址白名单；`AT+CHUP` 兼容真机 `NO CARRIER` + 尾随 `OK`；`Duplex` 静音槽零字复用 + `command=668` 幂等 3 次重试；`MediaGuard` 恢复超时放宽至 8 秒。
+  - 5s 进度与摘要：通话 `17.363s`，两端清晰可懂；`rtp_rx=883 (bridge_in=883, inject_peak=28564)`、`rtp_tx=856 (bridge_out=856, capture_peak=19119)`、`ended_cleanly=true`、`last_error=""`。
+  - 挂断后 `RestoreScoped` 与 Interface 2 独立 AT 只读校验 `VerifyIdle`（`ClearAfterProof`）自动通过（`media marker cleared after verified idle proof`），`media-fence/` 无遗留 `restore-required`，`devnum=19` 未重枚举，Interface 4 释放，随后网关已按流程恢复为只注册配置（`dial_allowed=false`）。

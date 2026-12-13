@@ -380,8 +380,8 @@ func (c *Controller) hangup(ctx context.Context, peer PeerIdentity, token string
 		return nil, err
 	}
 	if command == "AT+CHUP" {
-		response, err := c.execute(ctx, atcore.Request{Command: command})
-		if err != nil || response.Final != "OK" {
+		response, err := c.execute(ctx, atcore.Request{Command: command, AllowPostConnectOK: true})
+		if err != nil || (response.Final != "OK" && response.Final != "NO CARRIER") {
 			c.latchFailure()
 			return nil, errors.New("cellular hangup was not confirmed")
 		}

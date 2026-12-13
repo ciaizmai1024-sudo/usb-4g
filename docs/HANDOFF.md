@@ -1,6 +1,6 @@
 # Agent 交接 — 当前状态与下一步
 
-更新时间：真机语音窗口第一次呼出成功后。仓库 `/home/wubin/github/usb-4g-immortalwrt`，分支 `feature/immortalwrt-pure-go-gateway`（本地，未推送 GitHub）。原始 Ubuntu 仓库 `/home/wubin/github/usb-4g`（分支 `refactor/go-core`，脏工作区保留，勿动）。
+更新时间：2026-12-13 真机语音窗口**呼出 + 呼入双向语音及挂断自动清锁全部验收通过**后。仓库 `/home/wubin/github/usb-4g-immortalwrt`，分支 `feature/immortalwrt-pure-go-gateway`（本地，未推送 GitHub）。原始 Ubuntu 仓库 `/home/wubin/github/usb-4g`（分支 `refactor/go-core`，脏工作区保留，勿动）。
 
 ## 目标与硬约束
 
@@ -10,42 +10,35 @@ ImmortalWrt（`root@172.22.22.1`，JDCloud RE-CS-02，kernel 6.18.60 AArch64）�
 
 ## 路由器当前状态（已复核）
 
-- `/etc/init.d/usb4gd` 是普通脚本（非符号链接），当前已回滚到 **只注册**：`BIN=/mnt/mmcblk0p19/usb4g/releases/phase4c-290188c/usb4gd`、`CFG=.../phase4c-290188c/config-sip-lan.json`。运行时状态：`modem_ready=true, dial_allowed=false, lease_present=false`，generation `e19c2830bda4ef83f51e53c6`。
-- 语音发布目录 `/mnt/mmcblk0p19/usb4g/releases/phase4h-8f566f5/`：`usb4gd`（SHA `886ed162…b9389`，含 CLCC/ATA 修复但**不含**新的 5s 媒体日志）、`config-voice-window.json`（私有，含拨出号码）、`usb4gd.init-before-4h`、`sip-wubin.secret`。本地工作区（含媒体日志）重建产物：`/tmp/usb4g-handoff.*/usb4gd-linux-arm64`，SHA `f2cae73d05ce3e2fc062ac48730a987f50f8164870dd4fe3e6f933631d1fdf6f`——下次开窗应部署这个。开窗口 = 改脚本 BIN/CFG 指向 phase4h（或更新后目录），改 `not_after`，重启；回滚 = 换回 phase4c 脚本内容。
-- Interface 2 由 usbfs 持有，Interface 4 unbound；5060/UDP 在听；macOS SIP 客户端（`wubin`，密码文件 `releases/phase4c-290188c/sip-wubin.secret`）当前注册在线（`registrations=1`）。
-- **持久媒体锁未清**：`/mnt/mmcblk0p19/usb4g/media-fence/restore-required`（16:48，来电 60 秒上限结束时按保守策略中止媒体所致）。清锁流程 = 重新插拔模组 → 网关复核空闲 → 独立 AT 只读校验通过 → `ClearAfterProof`（代码已实现，也可由运维手工删除该文件后重启网关，但须先确认模组已断电复位）。
-- HTTPS、Web UI V2、SQLite（50 物理/31 逻辑，integrity ok）均正常。窗口期间 Web 短信仍只读。
+- `/etc/init.d/usb4gd` 已在验收完成后按规程恢复到**只注册模式**：`BIN=/mnt/mmcblk0p19/usb4g/releases/phase4c-290188c/usb4gd`、`CFG=/mnt/mmcblk0p19/usb4g/releases/phase4c-290188c/config-sip-lan.json`。运行时状态：`modem_ready=true, dial_allowed=false, lease_present=false`。
+- 语音发布目录 `/mnt/mmcblk0p19/usb4g/releases/phase4h-8f566f5/`：已部署验收通过的最新 `usb4gd`（SHA256 `cee6e4e1166b33c573a49ea360d4968a15aa4f446aecdcf8e81eb36cbaf7b8d3`）、`config-voice-window.json`（私有，0600）、`usb4gd.init-before-4h`、`sip-wubin.secret`。
+- USB `1-1`（`devnum=19`）：Interface 2 由 `usbfs` 持有，Interface 4 未绑定；5060/UDP 在听。
+- **持久媒体围栏已自动清锁**：`/mnt/mmcblk0p19/usb4g/media-fence/` 仅含 `owner.lock`，无 `restore-required` 遗留标记。
+- HTTPS Web UI V2（`:8443`）与生产 SQLite（50 物理/31 逻辑）正常运行。
 
-## 真机语音窗口已验证结果
+## Phase 4H 真机语音窗口验收结论（已完成）
 
-配置：`voice_window`（`config-voice-window.json`）含 `dial_number=18811939349`（私有）、`not_after`、单次呼出/至多两次应答、60–120s 上限、围栏目录 `media-fence`。窗口内 `dial_allowed=true`，窗口外恢复只注册。
+1. **呼出双向通过**（macOS SIP ↔ 授权手机）：双方清晰可懂，无明显回声/延迟；`rtp_rx=1025, rtp_tx=1724, capture_peak=31011, inject_peak=29357`；挂断后租约与 Interface 4 正常释放。
+2. **呼入单向静音与挂断留锁根因及修复（均已真机验证）**：
+   - **来电上行卡死在第 11 包**：`handleIncoming` 原用 `NewNegotiatedPCMU`（固定 10 包 `RTPJitterBuffer`），`Invite` 应答至 `ATA` + `openModemAudio` 完成约 500ms 内的包堆积与序号跳变导致抖动缓冲永久阻塞；切换为 `NewModemPCMU`（绕过固定抖动缓冲，由模组 `Duplex` 自身 20ms 队列节拍）后双向语音立即畅通。
+   - **挂断自动恢复与 `ClearAfterProof` 自动清锁**：
+     - `broker_client.go` 补齐 `VerifyIdle` 的 4 个只读地址（`7E40645C/7E4064A8/7E4064AC/7E4064F8`）；
+     - `atcore/client.go` + `atbroker/{controller,incoming,watchdog}.go` 使 `AT+CHUP` 兼容真机 `NO CARRIER` 后跟尾随 `OK`，消除 `orphan AT final` 引擎锁死；
+     - `smspubvoice/uplink.go` 合入静音双缓冲零字复用（静默期 USB 写命令降低 97.5%）、`command=668` 幂等 3 次重试、以及通话时限截止前优雅收尾；
+     - `media_guard.go` 将 `Restore` 超时由 2s 放宽至 8s（覆盖 174 次串行 USB bulk 恢复与读回），且不再用内部 `s.fail()` 的 `context.Canceled` 掩盖底层媒体错误。
+3. **呼入双向复测实证**（`devnum=19`，通话 `17.363s`）：
+   - 两端确认双向语音清晰；
+   - 5s 进度：`rtp_rx=269->519->769`、`rtp_tx=250->500->745`；
+   - 结束摘要：`rtp_rx=883 (bridge_in=883, inject_peak=28564)`、`rtp_tx=856 (bridge_out=856, capture_peak=19119)`、`ended_cleanly=true`、`last_error=""`；
+   - 自动清锁：日志确认 `media marker cleared after verified idle proof`，`media-fence/` 无 `restore-required` 残留，无需插拔模组，Interface 4 释放，同代 `generation` 保持 `modem_ready=true`。
 
-1. **呼出成功**（macOS SIP ↔ 手机 18811939349）：双方可懂，无明显回声/延迟；`rtp_rx=1025 rtp_tx=1724 capture_peak=31011 inject_peak=29357`；挂断后 Interface 4 释放、租约释放。挂断以 `cancelled` 结束触发保守锁 → 用户重新插拔 → 清锁。
-2. **呼入第一、二次失败已修**：
-   - CLCC 重复 index → 改为按 index 保留最新（模组会同时给 URC 和 AT+CLCC）。
-   - `ATA` 以 `CONNECT` 结束不被接受 → `URCFinals` 补 `CONNECT/NO CARRIER/BUSY/NO ANSWER`，`OK` 或 `CONNECT` 都算成功。
-3. **呼入接通但单向静音**：下行（手机→SIP）正常 `rtp_tx=2992`；上行只有前 ~0.5s 的 `rtp_rx=28` 后 macOS 停发 RTP。网关 `AudioBridge.uplink` 全程在等包没退出 → 疑似 macOS 客户端呼入接听后停止发送（麦克风/静音/VAD/或对称 RTP NAT 行为），待客户端侧排查。60s 上限结束 → 保守锁 → **当前 restore-required 仍在**。
+## 后续方向（供用户决定）
 
-## 未提交改动 → 本次提交
-
-`controller.go`（CLCC 去重取最新）、`incoming.go`（ATA 终态）、`cell_broker.go`（错误保留底层原因）、`gateway.go`（呼入呼出共用 `startMediaProgressLogger` 5s 媒体计数日志）。测试：`go test -count=1 ./...`、`go test -race -count=1 ./...` 全过。呼入修复（CLCC/ATA）此前已在真机部署验证；新增媒体日志尚未上真机，对应新构建见上节。
-
-## 复测来电的正确流程（给下一个 agent）
-
-1. 请用户**重新插拔模组**（清 RAM 与 `restore-required`）。
-2. 只读复核：`/status`（ready、无租约）、Interface 2 usbfs / 4 unbound、`media-fence` 无标记或走 ClearAfterProof。
-3. 重开窗口：改 `config-voice.json` 的 `not_after`（+10 分钟），重启 `usb4gd`，确认 `dial_allowed=true` 且 `registrations=1`（macOS 客户端必须在线，否则来电被拒成"用户正忙"）。
-4. 手机拨本卡 → macOS 接听 → 每 5 秒看 `call media progress` 日志的 `rtp_rx/capture_peak`。上行仍 ~0 包则问题在客户端侧（检查静音/VAD/音频路由），不要再改网关。
-5. 双向 OK：让用户挂断，检查租约释放、Interface 4 释放、`call ended`、围栏标记是否由独立校验清除；不通过则按停止标准回滚只注册。
-6. 任何停止条件（generation 变化、超时、单向静音、未知结果）：立即回滚 `/etc/init.d/usb4gd` 到 `usb4gd.init-before` + 只注册配置。
+- Phase 4H 最小硬件语音窗口（呼出 + 呼入 + 受控恢复 + 独立空闲证明自动清锁 + 回滚只注册）已全部闭环。
+- 若后续计划进入**常态化受控语音模式**（非临时 10 分钟窗口，例如保留固定/白名单号码或开放 LAN/Tailnet 常驻接打电话），需先确定常态化策略（呼叫范围、单通时长上限、异常围栏告警与运维解锁入口，以及是否吸收 `10086` 半长 1600B 窄帧兼容与下行独立缓冲播放）。
 
 ## 关键文件
 
 - 语音窗口与验收：`docs/phase4h-voice-window.md`；围栏：`docs/phase4e-voice-preflight.md`、`docs/phase4f-usb-media-scope.md`、`docs/phase4g-scoped-media-wiring.md`、`docs/phase4d-media-guard.md`。
-- 代码：`experiments/diago-gateway/{media_guard.go,scoped_media.go,cell_broker.go,audio_bridge.go,modem_audio.go}`；`internal/{mediafence,smspubvoice,usbfsprobe,atbroker,gatewayapp}`。
+- 代码：`experiments/diago-gateway/{diago_media.go,broker_client.go,media_guard.go,scoped_media.go,cell_broker.go,audio_bridge.go,modem_audio.go}`；`internal/{atcore,atbroker,mediafence,smspubvoice,usbfsprobe,gatewayapp}`。
 - 构建：`export PATH=/home/wubin/sdk/go/bin:$PATH GOWORK=off; CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags='-s -w' -o out ./cmd/usb4gd`。
-- 检查工具（可复用）：`/tmp/usb4gd-stream-final.GCDFJj/checkv2 <db>`；SIP 探针 `/tmp/usb4g-phase4c.J2jgWN/register.py`（probe 旧账号已换 wubin，探针若失败先改脚本内用户名）。
-
-## 已完成里程碑（简）
-
-Phase 0–3C 网关/SMS/导入（50/31 全量导入完成，勿再 CMGL）；Web UI V2 部署；LAN SIP 5060 注册（wubin）；4C claim-only 三轮双接口共存；4D–4G guard/围栏/scoped duplex/合成集成；4H 窗口呼出双向通过。HEAD 序列含：`8f566f5`（窗口）、`f854ecf`、`cc472b6`、`e1b46ef`、`0d913b6`、`13a0588`、`9f58649`、`2b17dd8`、`03beb6c`、`a81ce87` 及本次提交（呼入修复+媒体日志）。

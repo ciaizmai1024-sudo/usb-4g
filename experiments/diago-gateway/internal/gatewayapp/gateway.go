@@ -973,7 +973,13 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 		stopDialogWatch()
 		cancelCall()
 	}()
-	adapted, err := gateway.NewNegotiatedPCMU(med)
+	// Bypass the fixed RTP jitter buffer on hardware/USBFS voice window legs:
+	// startup latency and RTP sequence jumps otherwise wedge the 10-packet buffer.
+	adapter := gateway.NewNegotiatedPCMU
+	if r.cfg.Mode == modeRealModem || r.cfg.VoiceWindow.Enabled {
+		adapter = gateway.NewModemPCMU
+	}
+	adapted, err := adapter(med)
 	if err != nil {
 		r.record(err)
 		return
@@ -995,16 +1001,21 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	runErr := r.runIncomingBridge(callCtx, cancelCall, bridge)
 	stopProgress()
 	stats := bridge.Stats()
+	rx, tx := adapted.RTPStats()
+	r.log.Info("incoming media summary", "rtp_rx", rx, "rtp_tx", tx,
+		"bridge_in", stats.PacketsIn, "bridge_out", stats.PacketsOut,
+		"capture_peak", stats.DownPeak, "inject_peak", stats.UpPeak,
+		"dialog_ended", dialog.Context().Err() != nil, "ended_cleanly", runErr == nil)
 	r.packetsIn.Add(stats.PacketsIn)
 	r.packetsOut.Add(stats.PacketsOut)
 	r.lastCall.Store(map[string]any{
 		"direction": "incoming", "seconds": time.Since(began).Round(time.Millisecond).String(),
-		"rtp_in": stats.PacketsIn, "rtp_out": stats.PacketsOut,
+		"rtp_in": stats.PacketsIn, "rtp_out": stats.PacketsOut, "rtp_rx": rx, "rtp_tx": tx,
 		"capture_peak": stats.DownPeak, "capture_silent": stats.DownSilentFrames,
 		"inject_peak": stats.UpPeak, "inject_silent": stats.UpSilentFrames,
 		"ended_cleanly": runErr == nil, "capture_channel": r.cfg.Audio.CaptureChannel,
 	})
-	if runErr != nil && !errors.Is(runErr, context.Canceled) {
+	if runErr != nil && (errors.Is(runErr, gateway.ErrMediaRecovery) || !errors.Is(runErr, context.Canceled)) {
 		r.record(runErr)
 	}
 }
@@ -1160,7 +1171,13 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 				return fmt.Errorf("sip answer: %w", err)
 			}
 			r.accepted.Add(1)
-			adapted, err := gateway.NewNegotiatedPCMU(med)
+			// Bypass the fixed RTP jitter buffer on hardware/USBFS voice window legs:
+	// startup latency and RTP sequence jumps otherwise wedge the 10-packet buffer.
+	adapter := gateway.NewNegotiatedPCMU
+	if r.cfg.Mode == modeRealModem || r.cfg.VoiceWindow.Enabled {
+		adapter = gateway.NewModemPCMU
+	}
+	adapted, err := adapter(med)
 			if err != nil {
 				_ = med.Close()
 				return fmt.Errorf("codec negotiation: %w", err)
@@ -1221,7 +1238,13 @@ func (r *gatewayRuntime) echo(d *diago.DialogServerSession) error {
 		return err
 	}
 	defer med.Close()
-	adapted, err := gateway.NewNegotiatedPCMU(med)
+	// Bypass the fixed RTP jitter buffer on hardware/USBFS voice window legs:
+	// startup latency and RTP sequence jumps otherwise wedge the 10-packet buffer.
+	adapter := gateway.NewNegotiatedPCMU
+	if r.cfg.Mode == modeRealModem || r.cfg.VoiceWindow.Enabled {
+		adapter = gateway.NewModemPCMU
+	}
+	adapted, err := adapter(med)
 	if err != nil {
 		return err
 	}

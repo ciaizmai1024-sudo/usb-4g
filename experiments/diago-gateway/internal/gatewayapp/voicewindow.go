@@ -98,12 +98,15 @@ type windowAudio struct {
 func (a *windowAudio) Close() error {
 	err := a.ModemAudio.Close()
 	if err != nil {
+		a.r.log.Warn("media restoration failed", "reason", classify(err))
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	if perr := a.r.recoverMedia(ctx, a.generation); perr != nil {
 		a.r.log.Warn("media marker kept after call", "reason", classify(perr))
+	} else {
+		a.r.log.Info("media marker cleared after verified idle proof")
 	}
 	return nil
 }

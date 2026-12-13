@@ -49,5 +49,17 @@ func (h *Hub) reconcileInbound(ctx context.Context, profile string, allowScan bo
 		return out, ErrOffline
 	}
 	out.Scan, err = h.importHistory(ctx, profile, true, generation)
+	if err != nil || !s.inboundSync {
+		return out, err
+	}
+	// All URCs up to the CMGL final have been dispatched to the normal
+	// queue. This barrier runs after their work, and does not clear the gap
+	// if any preceding job failed and fenced this generation.
+	err = s.queue.do(ctx, false, func(ctx context.Context) error {
+		if h.ReadyGeneration() != generation || s.controller.available() != nil {
+			return ErrOffline
+		}
+		return s.store.CompleteInboundScan(ctx, profile, s.inboundEpoch, out.Scan.Job, generation)
+	})
 	return out, err
 }

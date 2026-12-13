@@ -214,6 +214,13 @@ func (h *Hub) importHistory(ctx context.Context, profile string, allowRead bool,
 		if response.Final != "OK" || pendingIndex >= 0 {
 			return errors.New("history scan incomplete")
 		}
+		// Reconciliation must enqueue all URCs observed before this final
+		// before a later scheduler barrier can consider the scan complete.
+		if expectedGeneration != "" {
+			if err := s.controller.waitURCs(ctx, response.URCSequence); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	for _, g := range groups {

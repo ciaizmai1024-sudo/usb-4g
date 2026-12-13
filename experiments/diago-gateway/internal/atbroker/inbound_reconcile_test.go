@@ -24,6 +24,9 @@ func TestInboundReconcileQueuesNoticeDuringScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	if err = store.PrepareInboundSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	profile := strings.Repeat("f", 64)
 	const part = "00400A9121436587090008421020304050230E05000330020163A565366D4B8BD5"
 	const earlier = "00000A9121436587090008421020304050230463A56536"
@@ -32,9 +35,13 @@ func TestInboundReconcileQueuesNoticeDuringScan(t *testing.T) {
 	}
 	hold := make(chan struct{})
 	m := fakemodem.New(fakemodem.Options{InitialPDU: true, Stored: []string{part}, CMGLPauseAfter: 1, CMGLPause: hold})
-	h := &Hub{Store: store, inboundProfile: profile}
+	h := &Hub{Store: store, inboundProfile: profile, inboundSync: true}
 	ctx, done := startHub(t, h, m, false)
 	eventually(t, func() bool { return h.ReadyGeneration() != "" })
+	needs, _, err := store.InboundSyncState(ctx, profile)
+	if err != nil || !needs {
+		t.Fatal("startup gap missing", err)
+	}
 	if _, err = h.reconcileInbound(ctx, profile, false); err == nil {
 		t.Fatal("scan without consent")
 	}
@@ -55,7 +62,13 @@ func TestInboundReconcileQueuesNoticeDuringScan(t *testing.T) {
 	if err = <-finished; err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, func() bool { return h.Health().SMSReads == 1 })
+	if h.Health().SMSReads != 1 {
+		t.Fatal("scan cleared before queued notice was handled")
+	}
+	needs, _, err = store.InboundSyncState(ctx, profile)
+	if err != nil || needs {
+		t.Fatal("scan gap not cleared", err)
+	}
 	cmds := m.Commands()
 	scan := slices.Index(cmds, "AT+CMGL=4")
 	read := slices.Index(cmds, "AT+CMGR=1")
@@ -77,6 +90,10 @@ func TestInboundReconcileQueuesNoticeDuringScan(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("hub stayed open")
 	}
+	needs, _, err = store.InboundSyncState(context.Background(), profile)
+	if err != nil || !needs {
+		t.Fatal("disconnect gap missing", err)
+	}
 }
 
 func TestInboundReconcileMissingFinalNeverRetries(t *testing.T) {
@@ -89,9 +106,12 @@ func TestInboundReconcileMissingFinalNeverRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	if err = store.PrepareInboundSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	profile := strings.Repeat("b", 64)
 	m := fakemodem.New(fakemodem.Options{InitialPDU: true, Stored: []string{streamingPDU}, CMGLDropFinal: true})
-	h := &Hub{Store: store, inboundProfile: profile}
+	h := &Hub{Store: store, inboundProfile: profile, inboundSync: true}
 	ctx, done := startHub(t, h, m, false)
 	eventually(t, func() bool { return h.ReadyGeneration() != "" })
 	limited, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
@@ -113,6 +133,10 @@ func TestInboundReconcileMissingFinalNeverRetries(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatal("scan repeated", count)
+	}
+	needs, _, err := store.InboundSyncState(context.Background(), profile)
+	if err != nil || !needs {
+		t.Fatal("incomplete scan cleared gap", err)
 	}
 	exists, err := store.HasHistoryRecord(context.Background(), profile, "SM", 1, streamingPDU)
 	if err != nil || !exists {

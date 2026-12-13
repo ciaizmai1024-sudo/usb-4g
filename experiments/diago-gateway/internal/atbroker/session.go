@@ -28,6 +28,7 @@ type Hub struct {
 	sms               smsHistory
 	mockSMSTimeout    time.Duration   // zero uses the normal job budget
 	inboundProfile    string          // experimental, set only by tests until recovery is complete
+	inboundSync       bool            // experimental; schema preparation remains explicit
 	Store             *smsstore.Store // set before Serve; nil retains the Phase 1C mock API
 	capabilities      *CapabilityReport
 	historyMu         sync.Mutex
@@ -145,6 +146,8 @@ type session struct {
 	history                 *smsHistory
 	store                   *smsstore.Store
 	inboundProfile          string
+	inboundSync             bool
+	inboundEpoch            int64
 	smsTimeout              time.Duration
 	eventMu                 sync.Mutex
 	network, notices, reads uint64
@@ -169,7 +172,7 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 		return errors.Join(err, t.Close())
 	}
 	ctx, cancel := context.WithCancel(parent)
-	s := &session{ctx: ctx, cancel: cancel, generation: hex.EncodeToString(entropy[:]), mock: mock, history: &h.sms, smsTimeout: h.mockSMSTimeout, store: h.Store, inboundProfile: h.inboundProfile}
+	s := &session{ctx: ctx, cancel: cancel, generation: hex.EncodeToString(entropy[:]), mock: mock, history: &h.sms, smsTimeout: h.mockSMSTimeout, store: h.Store, inboundProfile: h.inboundProfile, inboundSync: h.inboundSync}
 	if s.smsTimeout == 0 {
 		s.smsTimeout = 20 * time.Second
 	}
@@ -184,6 +187,14 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 		h.mu.Unlock()
 		if s.queue != nil {
 			<-s.queue.done
+		}
+		if s.inboundSync && s.inboundEpoch != 0 {
+			persist, stop := context.WithTimeout(context.Background(), 4*time.Second)
+			_, gapErr := s.store.MarkInboundGap(persist, s.inboundProfile)
+			stop()
+			if gapErr != nil {
+				result = errors.Join(result, errors.New("could not persist inbound synchronization gap"))
+			}
 		}
 		if s.controller != nil {
 			result = errors.Join(result, s.controller.Close())
@@ -201,6 +212,15 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 		h.mu.Unlock()
 	}()
 	var err error
+	if s.inboundSync {
+		if s.store == nil || s.inboundProfile == "" {
+			return errors.New("inbound synchronization requires a store and profile")
+		}
+		s.inboundEpoch, err = s.store.MarkInboundGap(ctx, s.inboundProfile)
+		if err != nil {
+			return errors.New("could not persist inbound synchronization gap")
+		}
+	}
 	// CMGL can return two response lines for each of 50 stored records.
 	s.engine, err = atcore.New(t, atcore.Config{MaxResponseLines: 256, MaxResponseBytes: 128 * 1024})
 	if err != nil {

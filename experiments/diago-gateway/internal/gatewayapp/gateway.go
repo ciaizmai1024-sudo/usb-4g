@@ -223,12 +223,17 @@ func runContext(parent context.Context, o options) error {
 				}
 				ui.SetModemStatus(func() any {
 					health := app.hub.Health()
+					smsReceive := app.hub.InboundReceiveStatus()
+					if cfg.Mode == config.ModeMock {
+						smsReceive = "mock"
+					}
 					return map[string]any{
 						"transport":          cfg.Mode,
 						"broker":             health,
 						"recovery_available": app.recoveryAvailable(health),
 						"capabilities":       app.hub.Capabilities(),
 						"voice_enabled":      app.dialAllowed() || app.incomingActionsAllowed(),
+						"sms_receive":        smsReceive,
 					}
 				})
 				web = ui

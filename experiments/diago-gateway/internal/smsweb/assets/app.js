@@ -122,11 +122,16 @@ async function refresh() {
     state.contacts=contacts;state.messages=messages.sort(byTime);state.calls=calls;
     state.voiceEnabled=Boolean(modemStatus && modemStatus.voice_enabled);
     updateLine(modemStatus);
+    updateSMSReceive(modemStatus);
     el('mode-badge').textContent=state.voiceEnabled?'语音已启用 · 短信只读':'只读';
     el('dial-hint').textContent=state.voiceEnabled?'请使用已注册的 SIP 客户端拨号与接听':'拨号功能尚未启用';
     renderList();renderThread();renderContacts();renderCalls();
   } catch(e){if(ticket===state.session)fail(e);}
   finally {state.busy=false;if(state.pending){state.pending=false;void refresh();}}
+}
+function updateSMSReceive(status){
+  const labels={disabled:'真实短信自动接收未启用，历史短信仅供查看',mock:'模拟短信接收（不连接真实网络）',offline:'短信线路离线，可能存在未接收的短信',needs_scan:'短信需要核对，断线期间可能有遗漏',monitoring:'短信接收监听中；送达及 SIM 容量仍取决于运营商和设备'};
+  el('sms-receive-state').textContent=labels[status?.sms_receive] || '短信接收状态未知';
 }
 let recoveryPending=false;
 function updateLine(status){
@@ -217,7 +222,7 @@ function reset(){
   el('app').hidden=true;el('login-view').hidden=false;el('conversation-view').hidden=false;el('thread-view').hidden=true;
   for(const id of ['conversations','thread','thread-person','contact-list','calls-list'])el(id).replaceChildren();
   for(const id of ['search','contact-search','call-search','call-filter','dial-number','direction','peer'])el(id).value='';
-  updateLine(null);
+  updateLine(null);updateSMSReceive(null);
   el('empty-calls').hidden=false;el('mode-badge').textContent='只读';el('dial-hint').textContent='拨号功能尚未启用';
   el('peer').replaceChildren(new Option('全部会话',''));el('peer').signature=null;el('thread-person').signature=null;
   el('filters').hidden=true;el('filters-toggle').setAttribute('aria-expanded','false');el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');

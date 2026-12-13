@@ -38,6 +38,9 @@ func TestInboundReconcileQueuesNoticeDuringScan(t *testing.T) {
 	h := &Hub{Store: store, inboundProfile: profile, inboundSync: true}
 	ctx, done := startHub(t, h, m, false)
 	eventually(t, func() bool { return h.ReadyGeneration() != "" })
+	if got := h.InboundReceiveStatus(); got != "needs_scan" {
+		t.Fatal("wrong startup receive status", got)
+	}
 	needs, _, err := store.InboundSyncState(ctx, profile)
 	if err != nil || !needs {
 		t.Fatal("startup gap missing", err)
@@ -65,6 +68,9 @@ func TestInboundReconcileQueuesNoticeDuringScan(t *testing.T) {
 	if h.Health().SMSReads != 1 {
 		t.Fatal("scan cleared before queued notice was handled")
 	}
+	if got := h.InboundReceiveStatus(); got != "monitoring" {
+		t.Fatal("wrong receive status", got)
+	}
 	needs, _, err = store.InboundSyncState(ctx, profile)
 	if err != nil || needs {
 		t.Fatal("scan gap not cleared", err)
@@ -89,6 +95,9 @@ func TestInboundReconcileQueuesNoticeDuringScan(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("hub stayed open")
+	}
+	if got := h.InboundReceiveStatus(); got != "offline" {
+		t.Fatal("wrong offline status", got)
 	}
 	needs, _, err = store.InboundSyncState(context.Background(), profile)
 	if err != nil || !needs {

@@ -28,6 +28,7 @@
   <section id="tab-sms">
     <div id="conversation-view">
       <h1>信息</h1>
+      <p id="sms-receive-state" class="hint" role="status">短信接收状态未知</p>
       <div class="search-row"><label class="search-box"><svg aria-hidden="true"><use href="#search-icon"/></svg><input id="search" type="search" placeholder="搜索短信、号码或联系人" aria-label="搜索短信、号码或联系人"></label><button class="icon-button" id="filters-toggle" aria-label="筛选" aria-expanded="false" aria-controls="filters"><svg><use href="#filter-icon"/></svg></button></div>
       <div id="filters" hidden><label>会话<select id="peer"><option value="">全部会话</option></select></label><label>消息<select id="direction"><option value="">全部消息</option><option value="in">收件</option><option value="out">发件</option><option value="unread">未读</option></select></label></div>
       <ul id="conversations" class="rows" aria-label="会话列表"></ul><p id="empty-messages" class="empty" hidden>没有符合条件的会话</p>

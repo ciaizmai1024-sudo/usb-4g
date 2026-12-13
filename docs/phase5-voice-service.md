@@ -2,6 +2,10 @@
 
 本阶段把此前时间盒式的语音验收窗口转为可直接使用的常态受控语音服务，并把通话事件写入 SQLite 供 Web「电话」Tab 展示。
 
+## 冻结后的跟进提交（已部署）
+
+`e250da4 Lower the web password floor to 9 bytes`：PBKDF2 口令下限 16 → 9 字节（上限 256 不变，并补上边界单测）。冻结标签 `phase5-voice-frozen-20261213` 仍指 `3dab8c2`；标签构建二进制为 `99d5ff67…`，当前线上为含该跟进提交的 `e27cb60e361d7df8ecb6761dae590587f3ef74b3a2ed44b01b05d503c1ab4794`（与 `/proc/<pid>/exe` 一致）。旧口令校验文件备份为 `web-verifier-before-pw-floor`，旧二进制备份为 `usb4gd-before-pw-floor`。
+
 ## 冻结版本
 
 功能分支 `feature/immortalwrt-pure-go-gateway` 的冻结点即 `phase5` 三个提交（通话记录 schema v3 / 常态语音服务与 30 分钟上限 / 来电号码写入 SIP From）。

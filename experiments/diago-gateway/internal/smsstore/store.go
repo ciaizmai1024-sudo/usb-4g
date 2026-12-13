@@ -99,6 +99,16 @@ type Store struct {
 // Open takes a single-process lock and refuses a writable/shared directory or
 // an unrelated database. Journal mode remains DELETE until target FS testing.
 func Open(ctx context.Context, path string) (*Store, error) {
+	return openStore(ctx, path, false)
+}
+
+// OpenExistingV3ForUpgrade takes the normal exclusive process lock but neither
+// creates a database nor runs migrations or startup recovery before backup.
+func OpenExistingV3ForUpgrade(ctx context.Context, path string) (*Store, error) {
+	return openStore(ctx, path, true)
+}
+
+func openStore(ctx context.Context, path string, upgrade bool) (*Store, error) {
 	if err := privatePath(path); err != nil {
 		return nil, err
 	}
@@ -110,7 +120,12 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = lock.Close()
 		return nil, errors.New("SMS database already locked or lock unavailable")
 	}
-	f, err := privateFile(path)
+	var f *os.File
+	if upgrade {
+		f, err = privateExistingFile(path)
+	} else {
+		f, err = privateFile(path)
+	}
 	if err != nil {
 		_ = lock.Close()
 		return nil, err
@@ -128,7 +143,21 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	s := &Store{db: db, lock: lock}
-	if err = s.migrate(ctx); err != nil {
+	if upgrade {
+		var app, version int
+		if err = db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&app); err == nil {
+			err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
+		}
+		if err == nil && (app != applicationID || version != 3) {
+			err = errors.New("offline upgrade requires an existing schema v3 gateway database")
+		}
+		if err == nil {
+			err = s.Check(ctx)
+		}
+	} else {
+		err = s.migrate(ctx)
+	}
+	if err != nil {
 		_ = s.Close()
 		return nil, fmt.Errorf("SMS database schema or recovery: %w", err)
 	}
@@ -151,7 +180,15 @@ func privatePath(path string) error {
 }
 
 func privateFile(path string) (*os.File, error) {
-	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	return openPrivateFile(path, unix.O_RDWR|unix.O_CREAT)
+}
+
+func privateExistingFile(path string) (*os.File, error) {
+	return openPrivateFile(path, unix.O_RDWR)
+}
+
+func openPrivateFile(path string, flags int) (*os.File, error) {
+	fd, err := unix.Open(path, flags|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}

@@ -1,5 +1,9 @@
 # 功能映射与证据等级
 
+## Phase 5 现状（已上线，真机双向语音可用）
+
+常态受控语音服务（`voice_service`）已代替时间窗口；呼入与呼出均已在真机双向可懂。通话事件进入 schema v3 的 `call_records`，“电话”Tab 已上线。来电号码已修正为写入 SIP `From`，Linphone 实际显示待确认。详见 [Phase 5 上线记录](phase5-voice-service.md)。
+
 ## Phase 3C 增量证据（离线验收未通过）
 
 SQLite schema v2 提供原始记录/位置观察/检查点事务账本；家庭网关版本已接线默认关闭的 Broker 扫描及认证 API，并用 Fake Modem 验证 50 条导入、去重及重扫。不自动清理；真实短信读取尚未授权或执行，详见 [准备记录](phase3c-history-preparation.md)。

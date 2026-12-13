@@ -1,5 +1,7 @@
 # Agent 交接 — 当前状态与下一步
 
+**当前已进入 Phase 5 常态受控语音，数据库已升到 schema v3，网关不再是只注册模式；本文描述的是 Phase 4H 时间窗口阶段，最新上线状态见 [`docs/phase5-voice-service.md`](phase5-voice-service.md)。**
+
 更新时间：2026-12-13 真机语音窗口**呼出 + 呼入双向语音及挂断自动清锁全部验收通过**后。仓库 `/home/wubin/github/usb-4g-immortalwrt`，分支 `feature/immortalwrt-pure-go-gateway`（本地，未推送 GitHub）。原始 Ubuntu 仓库 `/home/wubin/github/usb-4g`（分支 `refactor/go-core`，脏工作区保留，勿动）。
 
 ## 目标与硬约束

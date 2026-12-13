@@ -34,13 +34,14 @@ func NewATModem(at SMSAT) (*ATModem, error) {
 }
 
 type SendOptions struct {
-	Number        string
-	Text          string
-	SMSC          string
-	Encoding      Encoding
-	RequestReport bool
-	ConcatRef     uint16
-	CountryPrefix string
+	Number             string
+	Text               string
+	SMSC               string
+	Encoding           Encoding
+	RequestReport      bool
+	ConcatRef          uint16
+	CountryPrefix      string
+	AllowCMGSWithoutOK bool
 }
 
 type SendResult struct {
@@ -115,8 +116,11 @@ func (m *ATModem) Send(ctx context.Context, options SendOptions) (SendResult, er
 			}
 			tpduLength := len(raw) - (int(raw[0]) + 1)
 			response, sendErr := m.at.Execute(ctx, atcore.Request{
-				Command:      fmt.Sprintf("AT+CMGS=%d", tpduLength),
-				ExpectPrompt: true, PromptData: []byte(pdu), SendCtrlZ: true,
+				Command:            fmt.Sprintf("AT+CMGS=%d", tpduLength),
+				ExpectPrompt:       true,
+				PromptData:         []byte(pdu),
+				SendCtrlZ:          true,
+				AllowCMGSWithoutOK: options.AllowCMGSWithoutOK,
 			})
 			if sendErr != nil {
 				if response.PromptSent {

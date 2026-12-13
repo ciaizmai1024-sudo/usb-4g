@@ -22,7 +22,9 @@
 
 - 开放 `sms_send: true`，复用幂等持久 `outbox`（`Enqueue` -> `ClaimNext` -> `ATModem.Send` -> `Finish`）：
   - 通话租约或振铃期间 `busyForSMS()` 主动让出，不抢占语音时序；
-  - 发送超时或结果不确定时标记为 `unknown`，**绝不自动重发**。
+  - 发送超时或结果不确定时标记为 `unknown`，**绝不自动重发**；
+  - 修正 `SMS-SUBMIT` 首字节 3GPP TS 23.040 §9.2.2.2 标志位（`TP-VPF` 相对有效期为 `0x10`、`TP-SRR` 状态报告为 `0x20`、`TP-UDHI` 用户数据头为 `0x40`；此前 `0x20`/`0x40` 反置导致单段短信误置 `TP-UDHI=1` 被拒收）；
+  - 硬件发送启用 `AllowCMGSWithoutOK`，兼容 ML307A PDU 模式只回 `+CMGS: <mr>` 不带尾随 `OK`（同时吸收 600ms 内可能迟到的 `OK`，保持 AT 引擎严格同步）。
 - `:8443` Web UI V2 新增「写短信」入口（支持联系人自动补全）与会话底部回复栏，每次提交生成 32 位随机十六进制 `Idempotency-Key`，通过 SSE 实时更新消息发送状态（排队中 / 发送中 / 已发送 / 已送达 / 发送失败 / 状态未知）。
 
 ## 4. 现网部署与核验记录（2026-12-13）
@@ -32,7 +34,7 @@
   - 备份 SHA-256：`c4dc30bfba526219e9bd62d27ef71e28ff736e089eb4500d82b96915e8867548`（`backup_integrity=ok`）
   - 生产库 `/mnt/mmcblk0p19/usb4g/gateway.db` 已通过 `usb4g-db-prepare -confirm-offline-v4` 升至 `schema=4`，`db-check` 为 `ok`。
 - **线上发布目录**：`/mnt/mmcblk0p19/usb4g/releases/phase6-realtime-sms-voice/`
-  - `usb4gd` SHA-256：`bd19be8a0d901682cbdc0a190b4af52d183bf764545191c08ec2d0b58d2f0362`（与 `/proc/$(pidof usb4gd)/exe` 一致）
+  - `usb4gd` SHA-256：`31400f7b2332a83c5e8f2cae4d1a481419149c8bb7a9b9a852078d41c080a9e3`（与 `/proc/$(pidof usb4gd)/exe` 一致）
   - `usb4g-db-prepare` SHA-256：`522985d217d8f1a8353484fe20e378d3de65adfc02d13f1d79fb5e6b57423c0f`
   - 配置：`config.json`（`0600`，开启 `voice_service.enabled`、`sms_receive`、`sms_auto_delete_archived`、`sms_send`）
 - **运行态实证**：

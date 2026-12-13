@@ -350,3 +350,55 @@ func TestEngineRoutesML307ADataStatusAsCommandResponse(t *testing.T) {
 		t.Fatalf("data status response = %+v, %v", got.response, got.err)
 	}
 }
+
+func TestAllowCMGSWithoutOKHandlesOmittedAndTrailingOK(t *testing.T) {
+	for _, trailingOK := range []bool{false, true} {
+		stream := newFakeStream()
+		engine, err := New(stream, Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		result := make(chan struct {
+			response Response
+			err      error
+		}, 1)
+		go func() {
+			resp, err := engine.Execute(ctx, Request{
+				Command:            "AT+CMGS=18",
+				ExpectPrompt:       true,
+				PromptData:         []byte("0001000D91683100000000F00000024120"),
+				SendCtrlZ:          true,
+				AllowCMGSWithoutOK: true,
+			})
+			result <- struct {
+				response Response
+				err      error
+			}{response: resp, err: err}
+		}()
+		waitWrite(t, stream, "AT+CMGS=18\r")
+		stream.inject("\r\n> ")
+		waitWrite(t, stream, "0001000D91683100000000F00000024120\x1a")
+		if trailingOK {
+			stream.inject("\r\n+CMGS: 77\r\nOK\r\n")
+		} else {
+			stream.inject("\r\n+CMGS: 77\r\n")
+		}
+		got := <-result
+		if got.err != nil || !got.response.PromptSent || got.response.Final != "OK" || len(got.response.Lines) != 1 || got.response.Lines[0] != "+CMGS: 77" {
+			t.Fatalf("trailingOK=%v cmgs=%+v err=%v", trailingOK, got.response, got.err)
+		}
+		follow := make(chan error, 1)
+		go func() {
+			_, err := engine.Exchange(ctx, "AT+CSQ")
+			follow <- err
+		}()
+		waitWrite(t, stream, "AT+CSQ\r")
+		stream.inject("\r\n+CSQ: 24,99\r\nOK\r\n")
+		if err := <-follow; err != nil {
+			t.Fatalf("trailingOK=%v follow-up AT+CSQ err=%v", trailingOK, err)
+		}
+		cancel()
+		_ = engine.Close()
+	}
+}

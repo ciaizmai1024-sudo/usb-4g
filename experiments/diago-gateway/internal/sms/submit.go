@@ -208,15 +208,15 @@ func BuildSubmitPDUs(options SubmitOptions) ([]string, error) {
 		if len(userData) > 140 || udl > 255 {
 			return nil, errors.New("SMS user data exceeds PDU limits")
 		}
-		first := byte(0x01) // SMS-SUBMIT MTI
+		first := byte(0x01) // SMS-SUBMIT MTI (3GPP TS 23.040 9.2.2.2)
+		if vp != nil {
+			first |= 0x10 // TP-VPF bits 4..3 = 10 (1-octet relative TP-VP)
+		}
 		if requestReport {
-			first |= 0x40
+			first |= 0x20 // TP-SRR bit 5
 		}
 		if len(udh) > 0 {
-			first |= 0x20
-		}
-		if vp != nil {
-			first |= 0x08 // relative TP-VP present
+			first |= 0x40 // TP-UDHI bit 6
 		}
 		tpdu := []byte{first, options.MessageRef}
 		tpdu = append(tpdu, da...)

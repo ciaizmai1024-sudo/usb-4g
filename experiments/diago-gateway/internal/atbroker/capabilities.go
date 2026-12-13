@@ -12,6 +12,7 @@ import (
 // client or a configuration file. None of these commands changes modem state.
 var capabilityQueries = []string{
 	"AT+CGMI", "AT+CGMM", "AT+CGMR", "AT+COPS?", "AT+CPIN?", "AT+CSQ", "AT+CESQ", "AT+CREG?", "AT+CGREG?", "AT+CEREG?",
+	"AT+CEMODE?", "AT+CGATT?", "AT+CGSMS?", "AT+CSMS?", "AT+CSCA?",
 	"AT+CMGF=?", "AT+CMGF?", "AT+CPMS=?", "AT+CPMS?", "AT+CNMI=?", "AT+CNMI?", "AT+CSCS=?", "AT+CSCS?",
 }
 
@@ -43,9 +44,57 @@ func (h *Hub) Capabilities() *CapabilityReport {
 	return &copyReport
 }
 
-var capabilityLine = regexp.MustCompile(`^\+[A-Z]+:\s*[A-Za-z0-9()," ?._+-]{1,160}$`)
+var capabilityLine = regexp.MustCompile(`^\+[A-Z]+:\s*[A-Za-z0-9()," ?._+=-]{1,160}$`)
 var identityLine = regexp.MustCompile(`^[A-Za-z0-9 ._+/-]{1,80}$`)
 var longDigits = regexp.MustCompile(`[0-9]{10,}`)
+var cscaRawLine = regexp.MustCompile(`(?i)^\+CSCA:\s*"([^"]*)"(?:\s*,\s*([0-9]{1,3}))?`)
+
+func redactCSCALine(line string) (string, bool) {
+	m := cscaRawLine.FindStringSubmatch(line)
+	if m == nil {
+		return "", false
+	}
+	addr, tosca := m[1], m[2]
+	if tosca == "" {
+		tosca = "none"
+	}
+	plus := "0"
+	trimmed := addr
+	if strings.HasPrefix(trimmed, "+") {
+		plus = "1"
+		trimmed = trimmed[1:]
+	}
+	allDigits := len(trimmed) > 0
+	for _, r := range trimmed {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	p86 := "0"
+	if strings.HasPrefix(trimmed, "86") {
+		p86 = "1"
+	}
+	d := "0"
+	if allDigits {
+		d = "1"
+	}
+	return "+CSCA: len=" + itoaCap(len(addr)) + ",plus=" + plus + ",digits=" + d + ",p86=" + p86 + ",tosca=" + tosca, true
+}
+
+func itoaCap(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
 
 var dynamicQueries = []string{"AT+CPIN?", "AT+CSQ", "AT+CEREG?", "AT+CPMS?"}
 
@@ -96,6 +145,11 @@ func (h *Hub) probeCapabilities(ctx context.Context, queries []string, merge boo
 				result.Outcome = "ok"
 				for _, line := range response.Lines {
 					line = strings.TrimSpace(line)
+					if command == "AT+CSCA?" {
+						if redacted, ok := redactCSCALine(line); ok {
+							line = redacted
+						}
+					}
 					identity := command == "AT+CGMI" || command == "AT+CGMM" || command == "AT+CGMR"
 					if longDigits.MatchString(line) || (!identity && !capabilityLine.MatchString(line)) || (identity && !identityLine.MatchString(line)) {
 						result.Outcome = "malformed"

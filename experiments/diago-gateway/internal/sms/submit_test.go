@@ -25,7 +25,7 @@ func TestSubmitPDUPythonGoldenVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantUCS2 = "0041000D91683188888888F80008084F60597D4E16754C"
+	const wantUCS2 = "0021000D91683188888888F80008084F60597D4E16754C"
 	if len(pdus) != 1 || pdus[0] != wantUCS2 {
 		t.Fatalf("UCS-2 submit PDU = %v, want %s", pdus, wantUCS2)
 	}
@@ -48,7 +48,7 @@ func TestSubmitPDUConcatenationStaysWithin140Octets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if first&0x20 == 0 || len(ud) > 140 {
+		if first&0x40 == 0 || first&0x20 != 0 || len(ud) > 140 {
 			t.Fatalf("GSM7 part %d first=0x%02x user-data=%d", i+1, first, len(ud))
 		}
 		if !reflect.DeepEqual(ud[:6], []byte{5, 0, 3, 7, 2, byte(i + 1)}) {
@@ -72,7 +72,7 @@ func TestSubmitPDUConcatenationStaysWithin140Octets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if first&0x20 == 0 || len(ud) > 140 {
+		if first&0x40 == 0 || first&0x20 != 0 || len(ud) > 140 {
 			t.Fatalf("UCS2 part %d first=0x%02x user-data=%d", i+1, first, len(ud))
 		}
 		if !reflect.DeepEqual(ud[:7], []byte{6, 8, 4, 0x12, 0x34, 4, byte(i + 1)}) {
@@ -128,7 +128,7 @@ func submitUserData(pdu []byte) (userData []byte, first byte, err error) {
 	pidIndex := tpdu + 2 + addressBytes
 	dcsIndex := pidIndex + 1
 	udlIndex := dcsIndex + 1
-	if first&0x08 != 0 {
+	if first&0x18 == 0x10 {
 		udlIndex++
 	}
 	if udlIndex >= len(pdu) {

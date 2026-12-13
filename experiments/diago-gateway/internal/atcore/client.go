@@ -48,6 +48,10 @@ type Request struct {
 	// AllowPostConnectOK is restricted to voice ATD callers which have evidence
 	// that this modem may emit one immediate duplicate OK after CONNECT.
 	AllowPostConnectOK bool
+	// AllowCMGSWithoutOK handles ML307A PDU-mode firmware that terminates
+	// AT+CMGS with "+CMGS: <mr>" without emitting a trailing OK, while still
+	// draining an optional trailing OK within 600ms so it cannot leak.
+	AllowCMGSWithoutOK bool
 	// OnResponseLine runs in the command goroutine, outside reader locks.
 	// Already received lines are drained before returning a transport error.
 	OnResponseLine func(string) error
@@ -72,6 +76,7 @@ type transaction struct {
 	urcSequence        uint64
 	err                error
 	allowPostConnectOK bool
+	allowCMGSWithoutOK bool
 	urcFinals          map[string]struct{}
 	wake               chan struct{}
 	streamAck          chan struct{} // bounded backpressure for streamed lines
@@ -154,6 +159,9 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 	if request.SendCtrlZ && strings.ContainsRune(string(request.PromptData), '\x1a') {
 		return Response{}, errors.New("prompt payload contains an embedded Ctrl-Z")
 	}
+	if request.AllowCMGSWithoutOK && (!request.ExpectPrompt || !strings.HasPrefix(strings.ToUpper(request.Command), "AT+CMGS=")) {
+		return Response{}, errors.New("AllowCMGSWithoutOK requires an AT+CMGS prompt transaction")
+	}
 	urcFinals, err := validateURCFinals(request.URCFinals)
 	if err != nil {
 		return Response{}, err
@@ -170,7 +178,8 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 		return Response{}, err
 	}
 	tx := &transaction{command: request.Command, expectPrompt: request.ExpectPrompt,
-		allowPostConnectOK: request.AllowPostConnectOK, urcFinals: urcFinals, wake: make(chan struct{}, 1)}
+		allowPostConnectOK: request.AllowPostConnectOK, allowCMGSWithoutOK: request.AllowCMGSWithoutOK,
+		urcFinals: urcFinals, wake: make(chan struct{}, 1)}
 	if request.OnResponseLine != nil {
 		tx.streamAck = make(chan struct{}, 1)
 	}
@@ -191,6 +200,11 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 		e.mu.Unlock()
 		e.feedMu.Unlock()
 		return Response{}, e.lockUncertain(errors.New("concurrent active AT transaction"))
+	}
+	e.tailOKUntil = time.Time{}
+	select {
+	case <-e.tailOK:
+	default:
 	}
 	e.active = tx
 	e.mu.Unlock()
@@ -242,7 +256,11 @@ func (e *Engine) Execute(ctx context.Context, request Request) (Response, error)
 	}
 	response.PromptSent = promptSent
 	if (response.Final == "CONNECT" || response.Final == "NO CARRIER") && request.AllowPostConnectOK {
-		if err := e.drainPostConnectOK(ctx); err != nil {
+		if err := e.drainTailOK(ctx, 300*time.Millisecond); err != nil {
+			return Response{}, e.abort(tx, err)
+		}
+	} else if response.Final == "OK" && request.AllowCMGSWithoutOK && promptSent {
+		if err := e.drainTailOK(ctx, 600*time.Millisecond); err != nil {
 			return Response{}, e.abort(tx, err)
 		}
 	}
@@ -472,6 +490,14 @@ func (e *Engine) dispatch(line string) {
 	}
 	if isCommandResponse(line, tx.command) {
 		e.addResponseLocked(tx, line)
+		if tx.allowCMGSWithoutOK && !tx.expectPrompt && e.failed == nil && strings.HasPrefix(strings.ToUpper(line), "+CMGS:") {
+			tx.final = "OK"
+			tx.urcSequence = e.urcSequence
+			tx.done = true
+			e.tailOKUntil = time.Now().Add(600 * time.Millisecond)
+			e.active = nil
+			signal(tx.wake)
+		}
 		e.mu.Unlock()
 		e.waitStreamAck(tx)
 		return
@@ -789,8 +815,8 @@ func isHexBlob(value string) bool {
 	return true
 }
 
-func (e *Engine) drainPostConnectOK(ctx context.Context) error {
-	timer := time.NewTimer(300 * time.Millisecond)
+func (e *Engine) drainTailOK(ctx context.Context, wait time.Duration) error {
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-e.tailOK:

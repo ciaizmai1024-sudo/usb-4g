@@ -32,6 +32,7 @@ type Hub struct {
 	inboundSync       bool            // experimental opt-in; schema preparation remains explicit
 	inboundAutoFree   bool            // delete SM slot only after raw PDU is verified in SQLite
 	allowHardwareSend bool            // explicit opt-in for durable hardware SMS outbox
+	lastSMSError      string          // sanitized last outbox failure reason (no PII)
 	Store             *smsstore.Store // set before Serve; nil retains the Phase 1C mock API
 	capabilities      *CapabilityReport
 	historyMu         sync.Mutex
@@ -48,13 +49,14 @@ type Health struct {
 	ResyncRequired    bool           `json:"resync_required"`
 	LeasePresent      bool           `json:"lease_present"`
 	CallEvents        uint64         `json:"call_events"`
+	LastSMSError      string         `json:"last_sms_error,omitempty"`
 	Registration      map[string]int `json:"registration,omitempty"`
 }
 
 func (h *Hub) Health() Health {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	out := Health{State: h.state, Generation: h.last, GenerationChanges: h.changes, ResyncRequired: h.resync}
+	out := Health{State: h.state, Generation: h.last, GenerationChanges: h.changes, ResyncRequired: h.resync, LastSMSError: h.lastSMSError}
 	if out.State == "" {
 		out.State = "disconnected"
 	}

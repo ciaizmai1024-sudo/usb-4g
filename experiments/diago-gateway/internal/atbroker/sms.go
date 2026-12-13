@@ -71,14 +71,30 @@ func (h *Hub) DispatchOutbox(ctx context.Context) error {
 		var result sms.SendResult
 		err = s.withSMS(ctx, func(modem *sms.ATModem) error {
 			var e error
-			result, e = modem.Send(ctx, sms.SendOptions{Number: task.Peer, Text: task.Body, RequestReport: true, ConcatRef: uint16(task.ID)})
+			result, e = modem.Send(ctx, sms.SendOptions{
+				Number:             task.Peer,
+				Text:               task.Body,
+				RequestReport:      s.mock,
+				ConcatRef:          uint16(task.ID),
+				AllowCMGSWithoutOK: !s.mock,
+			})
 			return e
 		})
 		out := smsstore.Outcome{State: SMSFailed, Parts: result.Parts, Accepted: result.AcceptedParts, References: result.MessageReferences, Provisional: result.UnconfirmedReference}
 		if err == nil && result.Parts > 0 && result.Parts == result.AcceptedParts {
 			out.State = SMSSubmitted
-		} else if errors.Is(err, atcore.ErrUncertain) || result.AcceptedParts > 0 {
-			out.State = SMSUnknown
+			h.mu.Lock()
+			h.lastSMSError = ""
+			h.mu.Unlock()
+		} else {
+			if errors.Is(err, atcore.ErrUncertain) || result.AcceptedParts > 0 {
+				out.State = SMSUnknown
+			}
+			if err != nil {
+				h.mu.Lock()
+				h.lastSMSError = sanitizeSMSErr(err)
+				h.mu.Unlock()
+			}
 		}
 		persist, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
@@ -88,6 +104,19 @@ func (h *Hub) DispatchOutbox(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+var piiDigits = regexp.MustCompile(`[0-9A-Fa-f]{6,}`)
+
+func sanitizeSMSErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := piiDigits.ReplaceAllString(err.Error(), "[REDACTED]")
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	return msg
 }
 
 func (h *Hub) SMSStatus(id uint64) (SMSStatus, bool) {

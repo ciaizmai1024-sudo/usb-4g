@@ -97,6 +97,30 @@ func (s *Store) RecordHistoryRaw(ctx context.Context, job int64, generation stri
 	return s.recordHistory(ctx, job, generation, record, false)
 }
 
+// RecordInboundRaw preserves a single stored-message observation before decode.
+// It shares the history identity so a later scan does not duplicate the same
+// slot and PDU. It does not imply that the modem transaction completed, nor
+// does it authorize deleting the message or mark a full scan complete.
+func (s *Store) RecordInboundRaw(ctx context.Context, profile, storage string, record sms.HistoryRecord) error {
+	profileBytes, err := hex.DecodeString(profile)
+	if err != nil || len(profileBytes) != 32 || profile != strings.ToLower(profile) || (storage != "SM" && storage != "ME") || record.Index < 0 || record.Index > 65535 || record.Status < 0 || record.Status > 4 {
+		return errors.New("invalid inbound observation")
+	}
+	fingerprint, raw, err := historyFingerprint(record.Raw)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	_, err = s.db.ExecContext(ctx, `INSERT INTO history_records(profile,storage,slot,fingerprint,raw_pdu,modem_status,decode_state,first_seen_ms,last_seen_ms)
+ VALUES(?,?,?,?,?,?,'decode_error',?,?) ON CONFLICT(profile,storage,slot,fingerprint) DO UPDATE SET last_seen_ms=excluded.last_seen_ms`,
+		profile, storage, record.Index, fingerprint, raw, record.Status, now, now)
+	if err != nil {
+		return err
+	}
+	s.revision.Add(1)
+	return nil
+}
+
 func historyFingerprint(raw string) (string, string, error) {
 	if raw == "" || len(raw) > 1024 {
 		return "", "", errors.New("invalid history PDU size")

@@ -20,6 +20,7 @@ type Options struct {
 	CMGLPause      <-chan struct{}
 	CMGLDropFinal  bool
 	CMGRPDU        string // optional synthetic response body for CMGR tests
+	CNMIResponse   string // optional synthetic read-only settings response
 }
 
 type Modem struct {
@@ -174,6 +175,11 @@ func (m *Modem) respond(ctx context.Context, cmd string) error {
 		body = fmt.Sprintf(`+CPMS: "SM",%d,50,"SM",%d,50,"SM",%d,50`, len(m.options.Stored), len(m.options.Stored), len(m.options.Stored))
 	case cmd == "AT+CMGF?":
 		body = "+CMGF: " + m.mode
+	case cmd == "AT+CNMI?":
+		body = m.options.CNMIResponse
+		if body == "" {
+			body = "+CNMI: 2,1,0,0,0"
+		}
 	case cmd == "AT+CMGF=0" || cmd == "AT+CMGF=1":
 		m.mode = cmd[len(cmd)-1:]
 	case strings.HasPrefix(cmd, "AT+CMGS=") && m.mode == "0":

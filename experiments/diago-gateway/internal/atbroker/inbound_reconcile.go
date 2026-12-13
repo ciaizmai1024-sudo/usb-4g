@@ -8,9 +8,11 @@ import (
 // inboundReconcileResult intentionally contains only counters and completion
 // state. A scan failure never schedules another scan.
 type inboundReconcileResult struct {
-	Replayed int
-	Saved    int
-	Scan     HistoryImportResult
+	Replayed     int
+	Saved        int
+	Scan         HistoryImportResult
+	ReceiveUsed  int
+	ReceiveTotal int
 }
 
 // reconcileInbound is experimental and has no production entry point. A
@@ -45,6 +47,14 @@ func (h *Hub) reconcileInbound(ctx context.Context, profile string, allowScan bo
 		}
 		cursor = page.Next
 	}
+	if h.ReadyGeneration() != generation {
+		return out, ErrOffline
+	}
+	preflight, err := s.checkInboundPreflight(ctx)
+	if err != nil {
+		return out, err
+	}
+	out.ReceiveUsed, out.ReceiveTotal = preflight.ReceiveUsed, preflight.ReceiveTotal
 	if h.ReadyGeneration() != generation {
 		return out, ErrOffline
 	}

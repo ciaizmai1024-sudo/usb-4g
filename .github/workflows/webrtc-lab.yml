@@ -1,0 +1,29 @@
+name: WebRTC mock lab
+on:
+  push:
+    paths: ['experiments/webrtc-lab/**', '.github/workflows/webrtc-lab.yml']
+  pull_request:
+    paths: ['experiments/webrtc-lab/**', '.github/workflows/webrtc-lab.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  loopback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: experiments/webrtc-lab
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: experiments/webrtc-lab/go.mod
+          cache-dependency-path: experiments/webrtc-lab/go.sum
+      - run: go mod verify
+      - run: go test -race -mod=readonly -count=1 ./...
+      - run: go vet -mod=readonly ./...
+      - run: node --check app.js

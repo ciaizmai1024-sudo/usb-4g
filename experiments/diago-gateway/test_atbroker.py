@@ -1016,10 +1016,38 @@ class RealCallShapeTest(BrokerTest):
         self.assertEqual(self.read(self.master, b'\r'), b'AT+CHUP\r', 'lease-bound hangup was refused')
         os.write(self.master, b'\r\nNO CARRIER\r\n\r\nOK\r\n')
         self.client.recv(4096)
-        self.request(4, 'call.status')
-        self.assertEqual(self.read(self.master, b'\r'), b'AT+CLCC\r')
-        os.write(self.master, b'\r\nOK\r\n')
-        self.assertEqual(json.loads(self.client.recv(4096))['result']['calls'], [])
+        # A client may receive the idle response before the broker completes
+        # its intentionally post-write lease release. Exercise that ordering
+        # instead of racing the broker thread for an in-process field read.
+        release_entered = threading.Event()
+        continue_release = threading.Event()
+        real_apply_release = self.b.apply_release
+
+        def gate_release(tokens):
+            release_entered.set()
+            continue_release.wait(5)
+            real_apply_release(tokens)
+
+        self.b.apply_release = gate_release
+        try:
+            self.request(4, 'call.status')
+            self.assertEqual(self.read(self.master, b'\r'), b'AT+CLCC\r')
+            os.write(self.master, b'\r\nOK\r\n')
+            reply = json.loads(self.read(self.client.fileno(), b'\n'))
+            self.assertEqual(reply['id'], 4)
+            self.assertEqual(reply['result']['calls'], [])
+            self.assertIs(reply['result']['lease_released'], True)
+            self.assertTrue(release_entered.wait(2), 'broker did not reach post-write release')
+            self.assertIsNotNone(self.b.call_lease, 'lease released before the post-write boundary')
+        finally:
+            continue_release.set()
+
+        # A fresh same-connection request runs on the same event loop after
+        # apply_release and proves the public state, without a modem command.
+        self.request(5, 'modem.status')
+        status = json.loads(self.read(self.client.fileno(), b'\n'))
+        self.assertEqual(status['id'], 5)
+        self.assertIs(status['result']['lease_present'], False)
         self.assertIsNone(self.b.call_lease, 'lease must be released on verified idle')
 
     def test_same_index_for_another_number_is_uncertain(self):

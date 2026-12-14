@@ -158,7 +158,9 @@ func (h *Hub) importHistory(ctx context.Context, profile string, allowRead bool,
 				}
 			}
 			if p.Type == sms.PDUTypeStatusReport {
-				_ = s.store.ApplyReport(persist, s.generation, p)
+				if err = s.store.ApplyReport(persist, s.generation, p); err != nil {
+					return errors.Join(errHistoryStore, err)
+				}
 			}
 			if err = s.store.MarkHistoryDecoded(persist, profile, "SM", record.Index, record.Raw); err != nil {
 				return errors.Join(errHistoryStore, err)
@@ -217,6 +219,9 @@ func (h *Hub) importHistory(ctx context.Context, profile string, allowRead bool,
 		}
 		if err := s.controller.available(); err != nil {
 			return err
+		}
+		if expectedGeneration != "" && s.inboundAutoFree && s.controller.busyForSMS() {
+			return ErrBusy
 		}
 		mode, err := s.engine.Exchange(ctx, "AT+CMGF?")
 		if err != nil {

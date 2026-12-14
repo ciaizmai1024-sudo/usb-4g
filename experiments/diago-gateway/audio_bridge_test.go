@@ -382,3 +382,52 @@ func TestAudioBridgeKeepsCallAliveAfterInjectFailures(t *testing.T) {
 		t.Fatalf("stats = %+v hooks = %d", b.Stats(), hooks.Load())
 	}
 }
+
+func TestAudioBridgePassesNarrowband8kHzWithoutDoublePitchDecimation(t *testing.T) {
+	wire := &channelMedia{in: make(chan []byte, 4), out: make(chan []byte, 4), closed: make(chan struct{})}
+	modem := &channelModem{capture: make(chan []int16, 4), inject: make(chan []int16, 4), closed: make(chan struct{})}
+	b, err := NewAudioBridge(&NegotiatedPCMU{Reader: wire, Writer: wire}, modem, 0, wire.Close)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- b.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	// 160 interleaved stereo pairs (320 samples) representing one 20ms 8kHz narrowband frame.
+	narrow := make([]int16, 320)
+	for i := 0; i < 160; i++ {
+		narrow[2*i] = int16(math.Round(8000 * math.Sin(2*math.Pi*1000*float64(i)/8000)))
+		narrow[2*i+1] = 0
+	}
+	modem.capture <- narrow
+	var pkt []byte
+	select {
+	case pkt = <-wire.out:
+	case <-time.After(time.Second):
+		t.Fatal("narrowband downlink timeout")
+	}
+	var pcm [320]byte
+	if err := DecodePCMU(pcm[:], pkt); err != nil {
+		t.Fatal(err)
+	}
+	var re1k, im1k, re2k, im2k float64
+	for i := 0; i < 160; i++ {
+		s := float64(int16(binary.LittleEndian.Uint16(pcm[2*i:])))
+		t1 := 2 * math.Pi * 1000 * float64(i) / 8000
+		t2 := 2 * math.Pi * 2000 * float64(i) / 8000
+		re1k += s * math.Cos(t1)
+		im1k += s * math.Sin(t1)
+		re2k += s * math.Cos(t2)
+		im2k += s * math.Sin(t2)
+	}
+	mag1k := math.Hypot(re1k, im1k) / 80
+	mag2k := math.Hypot(re2k, im2k) / 80
+	if mag1k < 7000 || mag2k > 300 {
+		t.Fatalf("narrowband 1kHz tone distorted: mag1k=%.1f mag2k=%.1f", mag1k, mag2k)
+	}
+	if s := b.Stats(); s.NarrowFrames != 1 || s.WideFrames != 0 {
+		t.Fatalf("stats = %+v", s)
+	}
+}

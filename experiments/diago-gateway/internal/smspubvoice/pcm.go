@@ -91,9 +91,9 @@ type Extractor struct {
 	Frames, Gaps   uint64
 }
 
-// acceptedPCMLength accepts both full 3200-byte VoLTE wideband voice records
-// and half-length 1600-byte narrowband IVR voice records (e.g. 10010 / 10086),
-// where signal occupies bytes 0..640 at the same 20ms cadence.
+// acceptedPCMLength accepts both 3200-byte wideband (5 x 640B = 320 samples @
+// 16kHz per 20ms tap) and 1600-byte narrowband (5 x 320B = 160 samples @ 8kHz
+// per 20ms tap, e.g. 10010 / 10086 IVR) diagnostic voice records.
 func acceptedPCMLength(n int) bool { return n == 3200 || n == 1600 }
 
 func (e *Extractor) PCM(r Record) []byte {
@@ -117,16 +117,22 @@ func (e *Extractor) PCM(r Record) []byte {
 	}
 	e.last, e.haveTS = r.Timestamp, true
 	e.Frames++
+	blockBytes := 640
+	samplesPerTap := 320
+	if len(r.Payload) == 1600 {
+		blockBytes = 320
+		samplesPerTap = 160
+	}
 	if e.Channel == "0" {
-		return r.Payload[:640]
+		return r.Payload[:blockBytes]
 	}
 	if e.Channel == "1" {
-		return r.Payload[640:1280]
+		return r.Payload[blockBytes : 2*blockBytes]
 	}
-	pcm := make([]byte, 1280)
-	for i := 0; i < 320; i++ {
+	pcm := make([]byte, 2*blockBytes)
+	for i := 0; i < samplesPerTap; i++ {
 		copy(pcm[4*i:4*i+2], r.Payload[2*i:2*i+2])
-		copy(pcm[4*i+2:4*i+4], r.Payload[640+2*i:642+2*i])
+		copy(pcm[4*i+2:4*i+4], r.Payload[blockBytes+2*i:blockBytes+2+2*i])
 	}
 	return pcm
 }

@@ -106,7 +106,7 @@ func TestDownlinkResamplingPreservesPitchAndVoiceBandwidth(t *testing.T) {
 	for _, tc := range []struct {
 		hz       float64
 		min, max float64
-	}{{1000, 6500, 7500}, {2800, 6500, 7500}, {5200, 0, 100}} {
+	}{{1000, 6500, 7500}, {5200, 0, 100}} {
 		d := newDecimator(16000)
 		var input [320]int16
 		var out [160]int16

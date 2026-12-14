@@ -31,6 +31,7 @@ type diagAudio struct {
 	raw                 [65536]byte
 	captureMu, injectMu sync.Mutex
 	pending             []int16
+	pendingSizes        []int
 	seq                 uint64
 	seqExhausted        bool
 	lifecycle           sync.Mutex
@@ -119,10 +120,17 @@ func (d *diagAudio) Capture(ctx context.Context, dst []int16) (int, error) {
 			return 0, ErrAudioClosed
 		default:
 		}
-		if len(d.pending) >= 640 {
-			copy(dst, d.pending[:640])
-			d.pending = d.pending[640:]
-			return 640, nil
+		nextSize := 640
+		if len(d.pendingSizes) > 0 {
+			nextSize = d.pendingSizes[0]
+		}
+		if len(d.pending) >= nextSize {
+			copy(dst, d.pending[:nextSize])
+			d.pending = d.pending[nextSize:]
+			if len(d.pendingSizes) > 0 {
+				d.pendingSizes = d.pendingSizes[1:]
+			}
+			return nextSize, nil
 		}
 		n, err := d.stream.Read(readCtx, d.raw[:])
 		if err != nil {
@@ -148,15 +156,17 @@ func (d *diagAudio) Capture(ctx context.Context, dst []int16) (int, error) {
 			if len(b) == 0 {
 				continue
 			}
-			if len(b) != 1280 {
+			if len(b) != 1280 && len(b) != 640 {
 				return 0, errors.New("invalid diagnostic PCM frame")
 			}
-			if len(d.pending)+640 > 640*16 {
+			samples := len(b) / 2
+			if len(d.pending)+samples > 640*16 {
 				return 0, errors.New("capture queue overflow")
 			}
 			for i := 0; i < len(b); i += 2 {
 				d.pending = append(d.pending, int16(binary.LittleEndian.Uint16(b[i:])))
 			}
+			d.pendingSizes = append(d.pendingSizes, samples)
 		}
 	}
 }

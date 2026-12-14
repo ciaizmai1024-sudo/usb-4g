@@ -42,16 +42,17 @@ func TestPCMFragmentsAndMirrors(t *testing.T) {
 }
 func TestExtractorAcceptsObservedHalfLengthVoiceRecord(t *testing.T) {
 	half := make([]byte, 1600)
-	for i := 0; i < 320; i++ {
+	for i := 0; i < 160; i++ {
 		binary.LittleEndian.PutUint16(half[2*i:], uint16(int16(i)))
+		binary.LittleEndian.PutUint16(half[320+2*i:], uint16(int16(-i)))
 	}
 	e := Extractor{Channel: "stereo"}
 	audio := e.PCM(Record{Type: 0x19, Sub: 0xa6c, Timestamp: 656, Payload: half})
-	if len(audio) != 1280 || e.Frames != 1 {
+	if len(audio) != 640 || e.Frames != 1 {
 		t.Fatalf("len=%d frames=%d", len(audio), e.Frames)
 	}
-	for i := 0; i < 320; i++ {
-		if int16(binary.LittleEndian.Uint16(audio[4*i:])) != int16(i) || binary.LittleEndian.Uint16(audio[4*i+2:]) != 0 {
+	for i := 0; i < 160; i++ {
+		if int16(binary.LittleEndian.Uint16(audio[4*i:])) != int16(i) || int16(binary.LittleEndian.Uint16(audio[4*i+2:])) != int16(-i) {
 			t.Fatalf("sample %d: %v", i, audio[4*i:4*i+4])
 		}
 	}

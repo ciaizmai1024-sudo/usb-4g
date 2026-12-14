@@ -30,6 +30,8 @@ type AudioBridge struct {
 	// without recording or logging speech.
 	downPeak, upPeak       atomic.Int64
 	downFrames, downSilent atomic.Uint64
+	wideFrames             atomic.Uint64
+	narrowFrames           atomic.Uint64
 	downFills, downDrops   atomic.Uint64
 	bufferedDownlink       bool
 	upFrames, upSilent     atomic.Uint64
@@ -53,6 +55,8 @@ type BridgeStats struct {
 	DownPeak              int64
 	DownFrames            uint64
 	DownSilentFrames      uint64
+	WideFrames            uint64
+	NarrowFrames          uint64
 	DownFillPackets       uint64
 	DownDropPackets       uint64
 	UpPeak                int64
@@ -93,6 +97,7 @@ func NewAudioBridge(m *NegotiatedPCMU, d ModemAudio, channel int, closeMedia fun
 func (b *AudioBridge) Stats() BridgeStats {
 	return BridgeStats{PacketsIn: b.packetsIn.Load(), PacketsOut: b.packetsOut.Load(),
 		DownPeak: b.downPeak.Load(), DownFrames: b.downFrames.Load(), DownSilentFrames: b.downSilent.Load(),
+		WideFrames: b.wideFrames.Load(), NarrowFrames: b.narrowFrames.Load(),
 		DownFillPackets: b.downFills.Load(), DownDropPackets: b.downDrops.Load(),
 		UpPeak: b.upPeak.Load(), UpFrames: b.upFrames.Load(), UpSilentFrames: b.upSilent.Load(),
 		InjectErrors: b.injectErrors.Load()}
@@ -233,6 +238,7 @@ func (b *AudioBridge) captureDownlink(ctx context.Context, emit func(downlinkFra
 	var stereo [640]int16
 	var mono [320]int16
 	var samples downlinkFrame
+	wasNarrow := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
@@ -244,15 +250,31 @@ func (b *AudioBridge) captureDownlink(ctx context.Context, emit func(downlinkFra
 			}
 			return fmt.Errorf("modem capture: %w", err)
 		}
-		if n != 640 {
+		switch n {
+		case 640:
+			b.wideFrames.Add(1)
+			if wasNarrow {
+				b.down = newDecimator(16000)
+				wasNarrow = false
+			}
+			if err = SelectCaptureChannel(mono[:], stereo[:], b.channel); err != nil {
+				return err
+			}
+			observePeak(&b.downPeak, &b.downFrames, &b.downSilent, mono[:])
+			if !b.down.process(samples[:], mono[:]) {
+				return errors.New("invalid downlink conversion")
+			}
+		case 320:
+			// 8 kHz narrowband frame (1600-byte diagnostic record: 160 samples
+			// per 20ms tap). Already at G.711 8 kHz rate — do not decimate 2:1.
+			b.narrowFrames.Add(1)
+			wasNarrow = true
+			for i := range samples {
+				samples[i] = stereo[i*2+b.channel]
+			}
+			observePeak(&b.downPeak, &b.downFrames, &b.downSilent, samples[:])
+		default:
 			return errors.New("invalid modem capture frame")
-		}
-		if err = SelectCaptureChannel(mono[:], stereo[:], b.channel); err != nil {
-			return err
-		}
-		observePeak(&b.downPeak, &b.downFrames, &b.downSilent, mono[:])
-		if !b.down.process(samples[:], mono[:]) {
-			return errors.New("invalid downlink conversion")
 		}
 		if err := emit(samples); err != nil {
 			return err

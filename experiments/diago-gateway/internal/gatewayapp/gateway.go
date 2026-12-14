@@ -1151,7 +1151,6 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 		return
 	}
 	bridgeStarted = true
-	bridge.SetBufferedDownlink(r.cfg.Mode == modeRealModem || r.hardwareVoiceConfigured())
 	bridge.SetInjectFailureHook(func(err error, total uint64) {
 		r.log.Warn("uplink inject error", "total", total, "err", errDetail(err))
 	})
@@ -1165,7 +1164,7 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	rx, tx := adapted.RTPStats()
 	r.log.Info("incoming media summary", "rtp_rx", rx, "rtp_tx", tx,
 		"bridge_in", stats.PacketsIn, "bridge_out", stats.PacketsOut,
-		"rtp_fills", stats.DownFillPackets, "playout_drops", stats.DownDropPackets,
+		"wide_frames", stats.WideFrames, "narrow_frames", stats.NarrowFrames,
 		"capture_peak", stats.DownPeak, "inject_peak", stats.UpPeak, "inject_errors", stats.InjectErrors,
 		"dialog_ended", dialog.Context().Err() != nil, "ended_cleanly", runErr == nil)
 	r.packetsIn.Add(stats.PacketsIn)
@@ -1173,7 +1172,7 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	r.lastCall.Store(map[string]any{
 		"direction": "incoming", "seconds": time.Since(began).Round(time.Millisecond).String(),
 		"rtp_in": stats.PacketsIn, "rtp_out": stats.PacketsOut, "rtp_rx": rx, "rtp_tx": tx,
-		"rtp_fills": stats.DownFillPackets, "playout_drops": stats.DownDropPackets,
+		"wide_frames": stats.WideFrames, "narrow_frames": stats.NarrowFrames,
 		"capture_peak": stats.DownPeak, "capture_silent": stats.DownSilentFrames, "capture_frames": stats.DownFrames,
 		"inject_peak": stats.UpPeak, "inject_silent": stats.UpSilentFrames, "inject_errors": stats.InjectErrors,
 		"ended_cleanly": runErr == nil, "capture_channel": r.cfg.Audio.CaptureChannel,
@@ -1380,7 +1379,6 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 				_ = modem.Close()
 				return fmt.Errorf("audio bridge: %w", err)
 			}
-			bridge.SetBufferedDownlink(r.cfg.Mode == modeRealModem || r.hardwareVoiceConfigured())
 			bridge.SetInjectFailureHook(func(err error, total uint64) {
 				r.log.Warn("uplink inject error", "total", total, "err", errDetail(err))
 			})
@@ -1397,8 +1395,8 @@ func (r *gatewayRuntime) dialog(d *diago.DialogServerSession) {
 				"seconds":         time.Since(began).Round(time.Millisecond).String(),
 				"rtp_in":          stats.PacketsIn,
 				"rtp_out":         stats.PacketsOut,
-				"rtp_fills":       stats.DownFillPackets,
-				"playout_drops":   stats.DownDropPackets,
+				"wide_frames":     stats.WideFrames,
+				"narrow_frames":   stats.NarrowFrames,
 				"capture_peak":    stats.DownPeak,
 				"capture_silent":  stats.DownSilentFrames,
 				"capture_frames":  stats.DownFrames,

@@ -56,19 +56,24 @@ func TestGatewayBinaryWithPTYBroker(t *testing.T) {
 	if e != nil {
 		t.Skip("go tool missing; cannot build the gateway command")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
+	buildCtx, cancelBuild := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancelBuild()
 
 	dir := t.TempDir()
 	if e = os.Chmod(dir, 0o700); e != nil {
 		t.Fatal(e)
 	}
 	binary := filepath.Join(dir, "gateway")
-	build := exec.CommandContext(ctx, goTool, "build", "-o", binary, "./cmd/gateway")
+	build := exec.CommandContext(buildCtx, goTool, "build", "-o", binary, "./cmd/gateway")
 	build.Stderr = os.Stderr
 	if e = build.Run(); e != nil {
 		t.Fatalf("build gateway: %v", e)
 	}
+
+	cancelBuild()
+	// Cold compilation must not spend the time reserved for the SIP dialogs.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 
 	// Fake modem that also answers the read-only diagnostic queries.
 	incomingR, incomingW, e := os.Pipe()
@@ -253,7 +258,12 @@ while True:
 	// Register a local SIP phone, then drive a second incoming call through
 	// the gateway's event poller, Contact routing, broker ATA lease and media
 	// cleanup. This is loopback/PTy evidence only.
-	phonePort := freePort(t, "udp4")
+	phoneSocket, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer phoneSocket.Close()
+	phonePort := phoneSocket.LocalAddr().(*net.UDPAddr).Port
 	phoneUA, e := sipgo.NewUA(sipgo.WithUserAgent("iphone"))
 	if e != nil {
 		t.Fatal(e)
@@ -267,7 +277,7 @@ while True:
 		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: "127.0.0.1", BindPort: phonePort}),
 		diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{media.CodecAudioUlaw}}))
 	phoneLegs := make(chan *diago.DialogServerSession, 1)
-	if e = phone.ServeBackground(ctx, func(call *diago.DialogServerSession) {
+	phone.HandleFunc(func(call *diago.DialogServerSession) {
 		phoneMedia, answerErr := call.Answer(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw}})
 		if answerErr != nil {
 			return
@@ -275,8 +285,26 @@ while True:
 		phoneLegs <- call
 		<-call.Context().Done()
 		_ = phoneMedia.Close()
-	}); e != nil {
+	})
+	// ServeBackground reports its listener ready before sipgo puts the
+	// bound socket into the connection pool. Wait for the receive loop
+	// instead, so REGISTER reuses that socket instead of binding it again.
+	phoneReady := make(chan struct{})
+	phoneServed := make(chan error, 1)
+	go func() {
+		defer close(phoneServed)
+		phoneServed <- phoneServer.ServeUDP(&readyReadPacketConn{PacketConn: phoneSocket, ready: phoneReady})
+	}()
+	defer func() {
+		_ = phoneSocket.Close()
+		<-phoneServed
+	}()
+	select {
+	case <-phoneReady:
+	case e = <-phoneServed:
 		t.Fatalf("start loopback phone: %v", e)
+	case <-ctx.Done():
+		t.Fatalf("start loopback phone: %v", ctx.Err())
 	}
 	phoneRegistration, e := phone.RegisterTransaction(ctx, sip.Uri{User: "iphone", Host: "127.0.0.1", Port: sipPort}, diago.RegisterOptions{
 		Username: "iphone", Password: "0123456789abcdef0123456789", Expiry: 60 * time.Second,
@@ -457,6 +485,18 @@ while True:
 	if dials != 1 || hangs != 3 {
 		t.Fatalf("fake modem saw dials=%d hangups=%d events=%v", dials, hangs, seen)
 	}
+}
+
+// readyReadPacketConn signals once sipgo enters the UDP receive loop.
+type readyReadPacketConn struct {
+	net.PacketConn
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (c *readyReadPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	c.once.Do(func() { close(c.ready) })
+	return c.PacketConn.ReadFrom(p)
 }
 
 // lockedBuffer collects a child process's output for assertions.

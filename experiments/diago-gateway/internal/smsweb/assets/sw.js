@@ -22,3 +22,31 @@ self.addEventListener('fetch', event => {
     }
   })));
 });
+
+// Web Push content is generic by design. Never display a number, message
+// body, arbitrary URL, or arbitrary text supplied by a push payload.
+self.addEventListener('push', event => {
+  let unread;
+  try { unread = event.data?.json()?.unread; } catch {}
+  event.waitUntil((async () => {
+    await self.registration.showNotification('USB‑4G', {
+      body: '收到新短信，打开网关查看。',
+      icon: '/icon-192.png',
+      tag: 'usb4g-sms'
+    });
+    if (Number.isSafeInteger(unread) && unread > 0) {
+      try { await self.navigator.setAppBadge?.(unread); } catch {}
+    }
+  })());
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const home = new URL('/', self.location.origin).href;
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const existing = windows.find(client => client.url === home);
+    if (existing) return existing.focus();
+    return self.clients.openWindow(home);
+  })());
+});

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -31,25 +32,26 @@ var (
 // Config is the gateway's whole authority for a run. Unknown JSON keys are
 // rejected so typos cannot silently select a different mode or policy.
 type Config struct {
-	Mode             string       `json:"mode"`
-	SIP              SIPConfig    `json:"sip"`
-	Call             CallConfig   `json:"call"`
-	Broker           BrokerConfig `json:"broker"`
-	Audio            AudioConfig  `json:"audio"`
-	StatusListen     string       `json:"status_listen"`
-	ExpectedFirmware string       `json:"expected_firmware"`
-	Device           DeviceConfig `json:"device,omitempty"`
-	DatabasePath     string       `json:"database_path,omitempty"`
-	WebVerifierFile  string       `json:"web_verifier_file,omitempty"`
-	CapabilityProbe  bool         `json:"capability_probe,omitempty"`
+	Mode                  string       `json:"mode"`
+	SIP                   SIPConfig    `json:"sip"`
+	Call                  CallConfig   `json:"call"`
+	Broker                BrokerConfig `json:"broker"`
+	Audio                 AudioConfig  `json:"audio"`
+	StatusListen          string       `json:"status_listen"`
+	ExpectedFirmware      string       `json:"expected_firmware"`
+	Device                DeviceConfig `json:"device,omitempty"`
+	DatabasePath          string       `json:"database_path,omitempty"`
+	WebVerifierFile       string       `json:"web_verifier_file,omitempty"`
+	SMSWebPushContact     string       `json:"sms_web_push_contact,omitempty"` // explicit opt-in: VAPID contact email
+	CapabilityProbe       bool         `json:"capability_probe,omitempty"`
 	HistoryProfile        string       `json:"history_profile,omitempty"`
 	SMSReceive            bool         `json:"sms_receive,omitempty"`
 	SMSAutoDeleteArchived bool         `json:"sms_auto_delete_archived,omitempty"`
 	SMSSend               bool         `json:"sms_send,omitempty"`
 	DatabaseMount         string       `json:"database_mount,omitempty"`
-	DatabaseDevice   string       `json:"database_device,omitempty"`
-	DatabaseUUID     string       `json:"database_uuid,omitempty"`
-	DatabaseWAL      bool         `json:"database_wal,omitempty"`
+	DatabaseDevice        string       `json:"database_device,omitempty"`
+	DatabaseUUID          string       `json:"database_uuid,omitempty"`
+	DatabaseWAL           bool         `json:"database_wal,omitempty"`
 	// VoiceWindow is the time-boxed acceptance window for hardware calls.
 	VoiceWindow VoiceWindowConfig `json:"voice_window,omitempty"`
 	// VoiceService authorizes standing controlled hardware voice service in
@@ -252,6 +254,12 @@ func (c *Config) Validate() error {
 	}
 	if c.SMSReceive && (c.Mode != ModeUSBFS || c.HistoryProfile == "" || c.DatabaseUUID == "" || c.WebVerifierFile == "") {
 		return errors.New("sms_receive requires usbfs mode, history_profile, web_verifier_file and database_uuid")
+	}
+	if c.SMSWebPushContact != "" {
+		address, err := mail.ParseAddress(c.SMSWebPushContact)
+		if !c.SMSReceive || len(c.SMSWebPushContact) > 254 || err != nil || address.Name != "" || address.Address != c.SMSWebPushContact {
+			return errors.New("sms_web_push_contact requires sms_receive and a plain contact email")
+		}
 	}
 	if c.SMSAutoDeleteArchived && !c.SMSReceive {
 		return errors.New("sms_auto_delete_archived requires sms_receive")

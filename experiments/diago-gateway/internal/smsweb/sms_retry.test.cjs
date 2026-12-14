@@ -15,7 +15,7 @@ test('retries a lost response with the same key and allows an intentional new se
   const network = new Promise((_, reject) => { release = reject; });
   const env = vm.createContext({
     document:{getElementById:node, addEventListener(){}, querySelectorAll:()=>[], createElement:node, documentElement:{}},
-    window:{scrollTo(){}}, Intl, Uint8Array, crypto:require('node:crypto').webcrypto,
+    window:{scrollTo(){},addEventListener(){}}, navigator:{}, Intl, Uint8Array, crypto:require('node:crypto').webcrypto,
     fetch:async (url, options) => {
       if(!url.endsWith('/sms/send'))throw Error('not part of send test');
       const key = options.headers['Idempotency-Key'];

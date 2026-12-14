@@ -1,7 +1,7 @@
 'use strict';
 const el = id => document.getElementById(id);
 const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
-const state = {csrf:'', session:0, events:null, busy:false, pending:false, messages:[], contacts:[], calls:[], voiceEnabled:false, sendEnabled:false, peer:null, tab:'sms', scroll:0};
+const state = {csrf:'', session:0, events:null, busy:false, pending:false, pushInfo:null, pushRegistration:null, pushSubscription:null, pushBusy:false, messages:[], contacts:[], calls:[], voiceEnabled:false, sendEnabled:false, peer:null, tab:'sms', scroll:0};
 // In-memory only: a lost HTTP response must not turn the same draft into
 // a new send. Do not put message text or phone numbers in browser storage.
 const pendingSMS = new Map();
@@ -122,10 +122,70 @@ function renderThread() {
   });
   if(atBottom && state.tab==='sms') window.scrollTo(0,document.documentElement.scrollHeight);
 }
+function applyUnreadBadge(count) {
+  try {
+    if(!Number.isSafeInteger(count) || count < 0) return;
+    const update=count===0?navigator.clearAppBadge?.():navigator.setAppBadge?.(count);
+    update?.catch(()=>{});
+  } catch {}
+}
+async function refreshPush(ticket) {
+  if(!window.isSecureContext || !('PushManager' in window) || !('serviceWorker' in navigator)) return;
+  try {
+    const info=await api('push');
+    if(ticket!==state.session) return;
+    state.pushInfo=info.enabled?info:null;
+    if(!info.enabled) { el('sms-push-toggle').hidden=true; return; }
+    const registration=await navigator.serviceWorker.getRegistration('/');
+    if(ticket!==state.session || !registration?.active) return;
+    const subscription=await registration.pushManager.getSubscription();
+    if(ticket!==state.session) return;
+    state.pushRegistration=registration; state.pushSubscription=subscription;
+    const button=el('sms-push-toggle');
+    button.hidden=false;
+    button.textContent=subscription?'关闭此设备短信通知':'开启短信通知';
+    if(subscription) applyUnreadBadge(info.unread);
+  } catch {
+    // Notifications are optional. Push setup never blocks the ordinary UI.
+  }
+}
+el('sms-push-toggle').onclick=async()=>{
+  if(!state.pushInfo || !state.pushRegistration || state.pushBusy) return;
+  const ticket=state.session, button=el('sms-push-toggle'), had=state.pushSubscription;
+  state.pushBusy=true; button.disabled=true;
+  try {
+    if(had){
+      await api('push/remove',{endpoint:had.endpoint});
+      await had.unsubscribe();
+      applyUnreadBadge(0);
+    }else{
+      let b64=state.pushInfo.public_key.replace(/-/g,'+').replace(/_/g,'/');
+      b64=b64.padEnd(Math.ceil(b64.length/4)*4,'=');
+      const applicationServerKey=Uint8Array.from(atob(b64),x=>x.charCodeAt(0));
+      // Start the subscription directly in the intentional click handler.
+      const subscription=await state.pushRegistration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey});
+      if(ticket!==state.session) { await subscription.unsubscribe(); return; }
+      const {endpoint,keys}=subscription.toJSON();
+      // An ambiguous response might already have been committed. Retain the
+      // browser endpoint so the user can revoke it instead of orphaning it.
+      await api('push/register',{endpoint,keys});
+      notice('短信通知已开启。锁屏只显示通用提醒，不显示短信内容。');
+    }
+  }catch(err){
+    if(ticket===state.session) notice('未能确认短信通知设置。如果菜单显示已开启，可先关闭再重试。');
+  }finally{
+    state.pushBusy=false; button.disabled=false;
+    if(ticket===state.session) await refreshPush(ticket);
+  }
+};
+navigator.serviceWorker?.ready.then(()=>{if(state.csrf) void refreshPush(state.session);}).catch(()=>{});
+window.addEventListener('focus',()=>{if(state.csrf) void refreshPush(state.session);});
+
 async function refresh() {
   if(!state.csrf)return;
   if(state.busy){state.pending=true;return;}
   const ticket=state.session;state.busy=true;
+  void refreshPush(ticket);
   try {
     const [contacts, modemStatus]=await Promise.all([api('contacts'), api('modem/status').catch(()=>null)]);
     const messages=[], calls=[];
@@ -259,7 +319,7 @@ function contactDetail(c={label:'',peer:''}) {
 function closeContact(){el('contact-detail').hidden=true;el('contact-list').hidden=false;el('contact-form').reset();el('contact-person').replaceChildren();}
 function selectTab(tab){state.tab=tab;syncComposeBars();el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===tab;el('tab-'+b.dataset.tab).hidden=!active;if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');}window.scrollTo(0,0);}
 function reset(){
-  state.session++;state.events?.close();state.events=null;state.csrf='';state.peer=null;state.messages=[];state.contacts=[];state.calls=[];state.voiceEnabled=false;state.sendEnabled=false;state.pending=false;state.scroll=0;
+  state.session++;state.events?.close();state.events=null;state.csrf='';state.peer=null;state.messages=[];state.contacts=[];state.calls=[];state.voiceEnabled=false;state.sendEnabled=false;state.pushInfo=null;state.pushRegistration=null;state.pushSubscription=null;el('sms-push-toggle').hidden=true;state.pending=false;state.scroll=0;
   el('app').hidden=true;el('login-view').hidden=false;el('conversation-view').hidden=false;el('thread-view').hidden=true;el('compose-peer-wrap').hidden=true;
   for(const id of ['conversations','thread','thread-person','contact-list','calls-list','contact-peers'])el(id).replaceChildren();
   for(const id of ['search','contact-search','call-search','call-filter','dial-number','direction','peer','compose-peer','compose-text'])el(id).value='';

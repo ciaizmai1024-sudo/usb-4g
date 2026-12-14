@@ -26,16 +26,28 @@ self.addEventListener('fetch', event => {
 // Web Push content is generic by design. Never display a number, message
 // body, arbitrary URL, or arbitrary text supplied by a push payload.
 self.addEventListener('push', event => {
-  let unread;
-  try { unread = event.data?.json()?.unread; } catch {}
+  let data;
+  try { data = event.data?.json(); } catch {}
   event.waitUntil((async () => {
+    const kind = data?.kind;
+    if (kind === 'call_ringing' || kind === 'call_missed') {
+      const remaining = data?.expires_ms - Date.now();
+      if (kind === 'call_ringing' && (!Number.isSafeInteger(data?.expires_ms) || remaining <= 0 || remaining > 30000)) return;
+      await self.registration.showNotification('USB‑4G', {
+        body: kind === 'call_ringing' ? '网关检测到来电，打开查看线路状态。' : '有一通未接来电，打开网关查看。',
+        icon: '/icon-192.png',
+        tag: 'usb4g-call'
+      });
+      return; // Calls never change the SMS unread badge.
+    }
+    if (kind != null && kind !== 'sms') return;
     await self.registration.showNotification('USB‑4G', {
       body: '收到新短信，打开网关查看。',
       icon: '/icon-192.png',
       tag: 'usb4g-sms'
     });
-    if (Number.isSafeInteger(unread) && unread > 0) {
-      try { await self.navigator.setAppBadge?.(unread); } catch {}
+    if (Number.isSafeInteger(data?.unread) && data.unread > 0) {
+      try { await self.navigator.setAppBadge?.(data.unread); } catch {}
     }
   })());
 });

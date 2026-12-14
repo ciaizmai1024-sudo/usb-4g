@@ -43,6 +43,7 @@ type Config struct {
 	DatabasePath          string       `json:"database_path,omitempty"`
 	WebVerifierFile       string       `json:"web_verifier_file,omitempty"`
 	SMSWebPushContact     string       `json:"sms_web_push_contact,omitempty"` // explicit opt-in: VAPID contact email
+	CallWebPush           bool         `json:"call_web_push,omitempty"`
 	CapabilityProbe       bool         `json:"capability_probe,omitempty"`
 	HistoryProfile        string       `json:"history_profile,omitempty"`
 	SMSReceive            bool         `json:"sms_receive,omitempty"`
@@ -260,6 +261,9 @@ func (c *Config) Validate() error {
 		if !c.SMSReceive || len(c.SMSWebPushContact) > 254 || err != nil || address.Name != "" || address.Address != c.SMSWebPushContact {
 			return errors.New("sms_web_push_contact requires sms_receive and a plain contact email")
 		}
+	}
+	if c.CallWebPush && (c.SMSWebPushContact == "" || !c.VoiceService.Enabled || c.SIP.RegistrationOnly) {
+		return errors.New("call_web_push requires sms_web_push_contact and active voice_service")
 	}
 	if c.SMSAutoDeleteArchived && !c.SMSReceive {
 		return errors.New("sms_auto_delete_archived requires sms_receive")

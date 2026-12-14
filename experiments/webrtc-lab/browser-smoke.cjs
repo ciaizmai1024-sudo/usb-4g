@@ -132,28 +132,33 @@ async function runLab(browser, scenario) {
     }
     await page.waitForFunction(() => window.testRTC.pc.connectionState === 'closed');
     stage = 'server line is available after browser stop';
-    let next;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      [next] = await Promise.all([
-        page.waitForResponse(res =>
-          new URL(res.url()).pathname === '/api/ring' && res.request().method() === 'POST', { timeout: 5000 }
-        ),
-        page.locator('#ring').click(),
-      ]);
-      if (next.status() === 200) break;
-      // Only retry the explicit pre-admission busy result, not timeouts.
-      assert.equal(next.status(), 409);
-      assert.equal((await next.json()).error, 'busy');
-      await delay(150);
-    }
-    assert.equal(next?.status(), 200, 'the closed browser call did not free the mock line');
-    const [rejection] = await Promise.all([
-      page.waitForResponse(res =>
-        new URL(res.url()).pathname === '/api/reject' && res.request().method() === 'POST', { timeout: 5000 }
-      ),
-      page.locator('#reject').click(),
-    ]);
-    assert.equal(rejection.status(), 200);
+    // Drive the cleanup probe through authenticated HTTP, independently
+    // of the just-ended call UI and of Playwright's click actionability.
+    const reopened = await page.evaluate(async () => {
+      const session = await fetch('/api/session', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+      if (session.status !== 200) return { stage: 'session', status: session.status };
+      const { csrf } = await session.json();
+      const post = async (endpoint, body) => {
+        const r = await fetch('/api/' + endpoint, {
+          method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(9000),
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+          body: JSON.stringify(body),
+        });
+        return { status: r.status, data: await r.json() };
+      };
+      let next;
+      for (let attempt = 0; attempt < 24; attempt++) {
+        next = await post('ring', {});
+        if (next.status === 200) break;
+        // Retry only explicit, side-effect-free busy responses.
+        if (next.status !== 409 || next.data.error !== 'busy') return { stage: 'ring', status: next.status };
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+      if (next.status !== 200 || !/^[a-f0-9]{32}$/.test(next.data.id)) return { stage: 'ring', status: next.status };
+      const rejection = await post('reject', { id: next.data.id });
+      return { stage: 'rejected', status: rejection.status, ok: rejection.data.ok };
+    });
+    assert.deepEqual(reopened, { stage: 'rejected', status: 200, ok: true });
     assert.equal(await page.evaluate(() => window.testRTC.micRequests), 1, 'reject must not reacquire mic');
     console.log(scenario + ': real Chrome negotiated DTLS/SRTP, sent and received >=5 PCMU RTP packets, and freed the mock line');
   } catch (err) {

@@ -56,19 +56,24 @@ func TestGatewayBinaryWithPTYBroker(t *testing.T) {
 	if e != nil {
 		t.Skip("go tool missing; cannot build the gateway command")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
+	buildCtx, cancelBuild := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancelBuild()
 
 	dir := t.TempDir()
 	if e = os.Chmod(dir, 0o700); e != nil {
 		t.Fatal(e)
 	}
 	binary := filepath.Join(dir, "gateway")
-	build := exec.CommandContext(ctx, goTool, "build", "-o", binary, "./cmd/gateway")
+	build := exec.CommandContext(buildCtx, goTool, "build", "-o", binary, "./cmd/gateway")
 	build.Stderr = os.Stderr
 	if e = build.Run(); e != nil {
 		t.Fatalf("build gateway: %v", e)
 	}
+
+	cancelBuild()
+	// Cold compilation must not spend the time reserved for the SIP dialogs.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 
 	// Fake modem that also answers the read-only diagnostic queries.
 	incomingR, incomingW, e := os.Pipe()

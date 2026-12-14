@@ -40,11 +40,13 @@
   - `usb4gd` SHA-256：`9ad63c330d01e2c634b23162d18f2db5222365547491a15baabdb2ffb6f37528`（与 `/proc/$(pidof usb4gd)/exe` 一致）
   - `usb4g-db-prepare` SHA-256：`522985d217d8f1a8353484fe20e378d3de65adfc02d13f1d79fb5e6b57423c0f`
   - 配置：`config.json`（`0600`，开启 `voice_service.enabled`、`sms_receive`、`sms_auto_delete_archived`、`sms_send`）
-- **运行态实证**：
-  - `AT+CPMS?`：`+CPMS: "SM",0,50,"SM",0,50,"SM",0,50`（50 个历史已归档槽位全部安全释放）
+- **运行态与真机双向验收实证**：
+  - `AT+CPMS?`：`+CPMS: "SM",0,50,"SM",0,50,"SM",0,50`（50 个历史已归档槽位全部安全释放，后续收发 5 条实时短信后仍保持 `0/50`）
   - `AT+CNMI?`：`+CNMI: 2,1,0,0,0`，`AT+CMGF?`：`+CMGF: 0`
   - `/status`：`modem_ready=true`、`dial_allowed=true`、`open_destinations=true`、`voice_service_enabled=true`、`lease_present=false`、`last_error=""`
+  - **跨 Tailscale 双向语音 + `10010` 窄带客服 + 短信实时收发**：用户实机测试确认普通电话与 `10010` 客服语音均双向清晰正常、短信实时收发正常（`uptime_s=18006`，`wide_frames=252, capture_peak=32768, inject_peak=28020`），无遗留媒体锁。
   - `:8443`：前端已加载写短信逻辑，未认证访问 `/api/v1/calls` 返回 `401`、无 CSRF 访问 `/api/v1/sms/send` 返回 `403`。
+  - **冻结标签**：`phase6-voice-sms-frozen-20261214`（分支 `feature/immortalwrt-pure-go-gateway`）。
 
 ## 5. 回滚说明
 

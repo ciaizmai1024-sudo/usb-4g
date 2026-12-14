@@ -1,12 +1,28 @@
-# usb-4g：ML307A 短信工具与 SIP 实验
+# usb-4g：ImmortalWrt 4G 语音与短信网关（ML307A）
 
-本项目包含 ML307A 短信工具和 ImmortalWrt 单进程 USBFS/SIP 网关。Phase 5 真机呼入、呼出曾得到双向可懂确认，但尚非完整家庭通信成品：真实短信自动接收和发送未接通，手机拒接后 SIP 可能持续振铃，Tailscale 音频和长期稳定性尚待验收。最新状态见 [功能矩阵](docs/feature-matrix.md) 和 [Phase 5 记录](docs/phase5-voice-service.md)；[PROJECT-SUMMARY.md](PROJECT-SUMMARY.md) 保留早期背景。
+本项目面向 **ImmortalWrt / OpenWrt (ARM64)** 与 **ML307A-DSLN** 4G 模组，提供纯 Go 单进程网关 `usb4gd` 与 HTTPS 前端 `usb4g-https`，通过原生 USBFS 直接接管模组 AT 口与私有诊断音频口，实现：
 
-## 当前 ImmortalWrt 入口
+- **双向语音通话（SIP / VoLTE + 8 kHz 窄带 IVR 兼容）**：内置 Digest 认证 LAN SIP 服务端（`:5060/UDP`），支持局域网与 **Tailscale 子网路由（对称 RTP + NAT Contact 回退）** 呼入/呼出接打电话，具备通话租约、30 分钟时长上限、持久媒体围栏与挂断空闲自动清锁。
+- **实时短信收发与 SIM 容量保护**：基于 `+CMTI` 实时接收短信并通过 SSE 推送至网页；落盘 SQLite (`schema v4`) 并校验后自动逐槽释放 SIM 记录（`AT+CMGD=<index>`），避免 SIM 满载漏收；通过幂等持久 `outbox` 支持网页端实时发短信（通话中自动让出 AT 通道，不确定结果标记 `unknown` 且绝不自动重发）。
+- **HTTPS 网页控制台（`:8443`）**：提供短信会话、新建/回复短信、联系人管理、通话记录（「电话」Tab）及线路状态恢复；生产配置、数据库、TLS 证书与备份均留在目标设备本地，不纳入 Git。
 
-`experiments/diago-gateway/cmd/usb4gd` 是统一 AT owner、SQLite、Web 和 SIP 服务；`cmd/usb4g-https` 是 HTTPS 前端。历史短信已通过单次受控导入保留，**实时接收与真实发送仍禁用**，不自动删除 SIM 短信。网页提供通话记录与受限远程恢复，恢复不清除不确定媒体状态。已部署网页与 SIP 仅限可信网络，不能用于紧急呼叫。
+> 冻结版本与现网验收记录见 [`docs/phase6-realtime-sms-voice.md`](docs/phase6-realtime-sms-voice.md) 与 [`docs/phase5-voice-service.md`](docs/phase5-voice-service.md)；早期背景见 [`PROJECT-SUMMARY.md`](PROJECT-SUMMARY.md)。
 
-[procd 模板与 ARM64 编译说明](deploy/immortalwrt/README.md) 参数留空，不能直接安装或覆盖现网。生产配置、数据、TLS 和备份不在 Git 中。历史 Git 中曾暴露测试凭据和号码，部署者应轮换凭据。
+## 当前 ImmortalWrt 入口与编译
+
+- **核心服务**：[`experiments/diago-gateway/cmd/usb4gd`](experiments/diago-gateway/cmd/usb4gd) — 统一 AT owner（USBFS Interface 2）、SQLite 存储、Web API 与 Diago SIP 网关（`172.22.22.1:5060`）。
+- **HTTPS 代理**：[`experiments/diago-gateway/cmd/usb4g-https`](experiments/diago-gateway/cmd/usb4g-https) — 面向局域网的受限 TLS 反向代理（`:8443` -> `127.0.0.1:18898`）。
+- **数据库升级工具**：[`experiments/diago-gateway/cmd/usb4g-db-prepare`](experiments/diago-gateway/cmd/usb4g-db-prepare) — 离线在线备份并升级 SQLite 至 `schema v4`。
+
+交叉编译静态 ARM64 二进制：
+
+```sh
+cd experiments/diago-gateway
+GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags='-s -w' -o usb4gd ./cmd/usb4gd
+GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags='-s -w' -o usb4g-https ./cmd/usb4g-https
+```
+
+[procd 模板与 ARM64 编译说明](deploy/immortalwrt/README.md) 参数留空，不能直接覆盖现网；已部署网页与 SIP 仅限可信局域网/Tailnet，不能用于紧急呼叫。历史 Git 中曾暴露测试凭据和号码，部署者应轮换凭据。
 
 ## 历史功能与状态
 

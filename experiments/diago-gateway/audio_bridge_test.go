@@ -352,17 +352,33 @@ func TestAudioBridgeKeepsCallAliveAfterInjectFailures(t *testing.T) {
 	modem := &failingInjectModem{channelModem: inner}
 	for range 20 {
 		wire.in <- make([]byte, 160)
-		inner.capture <- make([]int16, 640)
 	}
 	b, err := NewAudioBridge(&NegotiatedPCMU{Reader: wire, Writer: wire}, modem, 0, wire.Close)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var hooks atomic.Uint64
-	b.SetInjectFailureHook(func(error, uint64) { hooks.Add(1) })
+	muted := make(chan struct{})
+	b.SetInjectFailureHook(func(_ error, total uint64) {
+		hooks.Add(1)
+		if total == InjectMuteThreshold {
+			close(muted)
+		}
+	})
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- b.Run(ctx) }()
+	select {
+	case <-muted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("injection failure threshold not reached: attempts=%d", modem.attemptsSeen())
+	}
+	// Only now send downlink frames: the assertion must exercise media
+	// after the uplink mute, not depend on scheduling between two goroutines.
+	for range 20 {
+		inner.capture <- make([]int16, 640)
+	}
 	deadline := time.After(3 * time.Second)
 	for i := 0; i < 20; i++ {
 		select {

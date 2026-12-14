@@ -27,3 +27,35 @@ jobs:
       - run: go test -race -mod=readonly -count=1 ./...
       - run: go vet -mod=readonly ./...
       - run: node --check app.js
+
+  browser-smoke:
+    name: Chrome synthetic SIP and WebRTC audio
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: experiments/webrtc-lab
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: experiments/webrtc-lab/go.mod
+          cache-dependency-path: experiments/webrtc-lab/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build loopback lab and select the official runner Chrome
+        run: |
+          go build -mod=readonly -o "$RUNNER_TEMP/usb4g-rtc-lab" .
+          command -v google-chrome
+          google-chrome --version
+      - name: Install pinned Playwright Core without browser or install scripts
+        run: npm install --registry https://registry.npmjs.org --no-save --ignore-scripts --no-package-lock --prefix "$RUNNER_TEMP/usb4g-playwright" playwright-core@1.64.1
+      - name: Test fake-mic incoming and outgoing PCMU media in Chrome
+        run: |
+          export RTC_LAB_BINARY="$RUNNER_TEMP/usb4g-rtc-lab"
+          export RTC_CHROME="$(command -v google-chrome)"
+          export NODE_PATH="$RUNNER_TEMP/usb4g-playwright/node_modules"
+          timeout 100s node browser-smoke.cjs

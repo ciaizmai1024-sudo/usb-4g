@@ -101,6 +101,8 @@ async function runLab(browser, scenario) {
       page.locator(scenario === 'incoming' ? '#answer' : '#start').click(),
     ]);
     assert.equal(signaling.status(), 200);
+    const { id: mediaID } = await signaling.json();
+    assert.match(mediaID, /^[a-f0-9]{32}$/);
     assert.equal(await page.evaluate(() => window.testRTC.micRequests), 1);
     stage = 'browser DTLS and actual PCMU packet exchange';
     await page.waitForFunction(async () => {
@@ -120,9 +122,40 @@ async function runLab(browser, scenario) {
       ),
       page.locator('#stop').click(),
     ]);
-    assert.equal(end.status(), 200);
+    assert.equal(end.request().postDataJSON().id, mediaID);
+    if (end.status() === 404) {
+      // Closing the peer can release the exact session before this request.
+      // Prove the server released the line below rather than trusting the 404.
+      assert.equal((await end.json()).error, 'not_found');
+    } else {
+      assert.equal(end.status(), 200);
+    }
     await page.waitForFunction(() => window.testRTC.pc.connectionState === 'closed');
-    console.log(scenario + ': real Chrome answered signaling, sent and received >=5 PCMU RTP packets over DTLS/SRTP, and closed');
+    stage = 'server line is available after browser stop';
+    let next;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      [next] = await Promise.all([
+        page.waitForResponse(res =>
+          new URL(res.url()).pathname === '/api/ring' && res.request().method() === 'POST', { timeout: 5000 }
+        ),
+        page.locator('#ring').click(),
+      ]);
+      if (next.status() === 200) break;
+      // Only retry the explicit pre-admission busy result, not timeouts.
+      assert.equal(next.status(), 409);
+      assert.equal((await next.json()).error, 'busy');
+      await delay(150);
+    }
+    assert.equal(next?.status(), 200, 'the closed browser call did not free the mock line');
+    const [rejection] = await Promise.all([
+      page.waitForResponse(res =>
+        new URL(res.url()).pathname === '/api/reject' && res.request().method() === 'POST', { timeout: 5000 }
+      ),
+      page.locator('#reject').click(),
+    ]);
+    assert.equal(rejection.status(), 200);
+    assert.equal(await page.evaluate(() => window.testRTC.micRequests), 1, 'reject must not reacquire mic');
+    console.log(scenario + ': real Chrome negotiated DTLS/SRTP, sent and received >=5 PCMU RTP packets, and freed the mock line');
   } catch (err) {
     let details = {};
     if (page && !page.isClosed()) {

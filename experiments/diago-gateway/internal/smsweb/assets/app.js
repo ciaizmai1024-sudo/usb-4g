@@ -1,7 +1,7 @@
 'use strict';
 const el = id => document.getElementById(id);
 const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
-const state = {csrf:'', session:0, events:null, busy:false, pending:false, pushInfo:null, pushRegistration:null, pushSubscription:null, pushBusy:false, messages:[], contacts:[], calls:[], voiceEnabled:false, sendEnabled:false, peer:null, tab:'sms', scroll:0};
+const state = {csrf:'', session:0, events:null, busy:false, pending:false, pushInfo:null, pushRegistration:null, pushSubscription:null, pushDevice:null, pushSeen:null, pushBusy:false, messages:[], contacts:[], calls:[], voiceEnabled:false, sendEnabled:false, peer:null, tab:'sms', scroll:0};
 const byTime = (a,b) => b.event_ms - a.event_ms || b.id - a.id;
 const day = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'long', day:'numeric'});
 const clock = new Intl.DateTimeFormat('zh-CN', {hour:'2-digit', minute:'2-digit'});
@@ -125,57 +125,127 @@ function applyUnreadBadge(count) {
     update?.catch(()=>{});
   } catch {}
 }
+let pushRefreshVersion=0, deviceRequestVersion=0;
+const pushCheckInInterval=15*60*1000;
+function subscriptionData(subscription) {
+  const {endpoint,keys}=subscription.toJSON();
+  return {endpoint,keys};
+}
 async function refreshPush(ticket) {
-  if(!window.isSecureContext || !('PushManager' in window) || !('serviceWorker' in navigator)) return;
+  const version=++pushRefreshVersion;
+  const current=()=>ticket===state.session && version===pushRefreshVersion;
   try {
     const info=await api('push');
-    if(ticket!==state.session) return;
+    if(!current()) return;
     state.pushInfo=info.enabled?info:null;
-    if(!info.enabled) { el('sms-push-toggle').hidden=true; return; }
+    el('push-devices-open').hidden=!info.enabled;
+    if(!info.enabled) {
+      el('sms-push-toggle').hidden=true;
+      state.pushDevice=null;state.pushSeen=null;
+      applyUnreadBadge(0);
+      return;
+    }
+    if(!window.isSecureContext || !('PushManager' in window) || !('serviceWorker' in navigator)) return;
     const registration=await navigator.serviceWorker.getRegistration('/');
-    if(ticket!==state.session || !registration?.active) return;
+    if(!current() || !registration?.active) return;
     const subscription=await registration.pushManager.getSubscription();
-    if(ticket!==state.session) return;
-    state.pushRegistration=registration; state.pushSubscription=subscription;
+    if(!current()) return;
+    let device=null;
+    if(subscription) {
+      const sample=subscriptionData(subscription);
+      const key=sample.endpoint+'\u0000'+sample.keys.p256dh+'\u0000'+sample.keys.auth;
+      const seen=state.pushSeen;
+      const recheck=!seen || seen.key!==key || seen.revision!==info.device_revision || Date.now()-seen.at>=pushCheckInInterval;
+      if(recheck) {
+        const value=await api('push/check-in',sample);
+        if(!current()) return;
+        device=value.device;
+        state.pushSeen={key,revision:info.device_revision,at:Date.now(),device};
+      }else device=seen.device;
+    }else state.pushSeen=null;
+    state.pushRegistration=registration; state.pushSubscription=subscription; state.pushDevice=device;
     const button=el('sms-push-toggle');
     button.hidden=false;
-    button.textContent=subscription?'关闭此设备短信通知':'开启网关通知';
-    if(subscription) applyUnreadBadge(info.unread);
+    button.textContent=device?'关闭此设备通知':'开启网关通知';
+    applyUnreadBadge(device?info.unread:0);
   } catch {
     // Notifications are optional. Push setup never blocks the ordinary UI.
+  } finally {
+    if(current() && el('push-devices-dialog').open) void updateDeviceList(ticket);
   }
 }
 el('sms-push-toggle').onclick=async()=>{
   if(!state.pushInfo || !state.pushRegistration || state.pushBusy) return;
-  const ticket=state.session, button=el('sms-push-toggle'), had=state.pushSubscription;
+  const ticket=state.session, button=el('sms-push-toggle'), had=state.pushSubscription, current=state.pushDevice;
   state.pushBusy=true; button.disabled=true;
   try {
-    if(had){
-      await api('push/remove',{endpoint:had.endpoint});
+    if(had && current){
+      await api('push/devices/revoke',{id:current.id});
       await had.unsubscribe();
       applyUnreadBadge(0);
     }else{
       let b64=state.pushInfo.public_key.replace(/-/g,'+').replace(/_/g,'/');
       b64=b64.padEnd(Math.ceil(b64.length/4)*4,'=');
       const applicationServerKey=Uint8Array.from(atob(b64),x=>x.charCodeAt(0));
-      // Start the subscription directly in the intentional click handler.
-      const subscription=await state.pushRegistration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey});
-      if(ticket!==state.session) { await subscription.unsubscribe(); return; }
-      const {endpoint,keys}=subscription.toJSON();
-      // An ambiguous response might already have been committed. Retain the
-      // browser endpoint so the user can revoke it instead of orphaning it.
-      await api('push/register',{endpoint,keys});
-      notice('短信通知已开启。锁屏只显示通用提醒，不显示短信内容。');
+      // This explicit click can re-enroll an existing browser subscription.
+      // A background check-in never re-enrolls a revoked device.
+      const subscription=had || await state.pushRegistration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey});
+      if(ticket!==state.session) { if(!had) await subscription.unsubscribe(); return; }
+      await api('push/register',subscriptionData(subscription));
+      notice('网关通知已开启。锁屏仅显示通用提醒。');
     }
   }catch(err){
-    if(ticket===state.session) notice('未能确认短信通知设置。如果菜单显示已开启，可先关闭再重试。');
+    if(ticket===state.session) notice('未能确认通知设置，请查看设备列表后再试。');
   }finally{
     state.pushBusy=false; button.disabled=false;
-    if(ticket===state.session) await refreshPush(ticket);
+    if(ticket===state.session) {state.pushSeen=null;await refreshPush(ticket);}
   }
 };
+function renderDevices(devices,ticket) {
+  const list=el('push-device-list');
+  reconcile(list,devices.map(d=>({key:d.id,signature:JSON.stringify([d.last_seen_ms,d.id===state.pushDevice?.id]),d})),({d})=>{
+    const li=node('li'), desc=node('span'), local=d.id===state.pushDevice?.id;
+    const label=local?'此浏览器 · '+d.id.slice(0,8):'设备 '+d.id.slice(0,8);
+    const when=d.last_seen_ms>0?new Date(d.last_seen_ms):null;
+    desc.append(node('strong','',label),node('small','',when && !Number.isNaN(when.valueOf())?'最近访问：'+briefClock.format(when):'最近访问：未知'));
+    const revoke=node('button','text-button','撤销');revoke.type='button';revoke.setAttribute('aria-label','撤销 '+label);
+    revoke.onclick=async()=>{
+      if(ticket!==state.session || !window.confirm('撤销 '+label+' 的网关推送？'))return;
+      revoke.disabled=true;
+      try {
+        await api('push/devices/revoke',{id:d.id});
+        if(ticket!==state.session)return;
+        state.pushSeen=null;
+        el('push-device-result').textContent='已撤销推送。';
+        await refreshPush(ticket);
+      }catch{if(ticket===state.session)el('push-device-result').textContent='撤销未确认，请重试。';}
+      finally{revoke.disabled=false;}
+    };
+    li.append(desc,revoke);return li;
+  });
+  if(!devices.length)list.replaceChildren(node('li','','没有推送设备。'));
+}
+async function updateDeviceList(ticket) {
+  const request=++deviceRequestVersion;
+  try {
+    const devices=await api('push/devices');
+    if(ticket===state.session && request===deviceRequestVersion && el('push-devices-dialog').open) renderDevices(devices,ticket);
+  } catch {
+    if(ticket===state.session && request===deviceRequestVersion)el('push-device-result').textContent='无法读取设备列表。';
+  }
+}
+el('push-devices-open').onclick=()=>{
+  const dialog=el('push-devices-dialog');
+  if(dialog.open)return;
+  el('account-menu').hidden=true;
+  el('menu-toggle').setAttribute('aria-expanded','false');
+  el('push-device-result').textContent='';
+  el('push-device-list').replaceChildren();
+  dialog.showModal();
+  void updateDeviceList(state.session);
+};
 navigator.serviceWorker?.ready.then(()=>{if(state.csrf) void refreshPush(state.session);}).catch(()=>{});
-window.addEventListener('focus',()=>{if(state.csrf) void refreshPush(state.session);});
+window.addEventListener('focus',()=>{if(state.csrf){state.pushSeen=null;void refreshPush(state.session);}});
 
 async function refresh() {
   if(!state.csrf)return;
@@ -324,7 +394,7 @@ function contactDetail(c={label:'',peer:''}) {
 function closeContact(){el('contact-detail').hidden=true;el('contact-list').hidden=false;el('contact-form').reset();el('contact-person').replaceChildren();}
 function selectTab(tab){state.tab=tab;syncComposeBars();el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===tab;el('tab-'+b.dataset.tab).hidden=!active;if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');}window.scrollTo(0,0);}
 function reset(){
-  state.session++;state.events?.close();state.events=null;state.csrf='';state.peer=null;state.messages=[];state.contacts=[];state.calls=[];state.voiceEnabled=false;state.sendEnabled=false;state.pushInfo=null;state.pushRegistration=null;state.pushSubscription=null;el('sms-push-toggle').hidden=true;state.pending=false;state.scroll=0;
+  state.session++;state.events?.close();state.events=null;state.csrf='';state.peer=null;state.messages=[];state.contacts=[];state.calls=[];state.voiceEnabled=false;state.sendEnabled=false;state.pushInfo=null;state.pushRegistration=null;state.pushSubscription=null;state.pushDevice=null;state.pushSeen=null;el('sms-push-toggle').hidden=true;el('push-devices-open').hidden=true;el('push-device-list').replaceChildren();el('push-device-result').textContent='';if(el('push-devices-dialog').open)el('push-devices-dialog').close();applyUnreadBadge(0);state.pending=false;state.scroll=0;
   el('app').hidden=true;el('login-view').hidden=false;el('conversation-view').hidden=false;el('thread-view').hidden=true;el('compose-peer-wrap').hidden=true;
   for(const id of ['conversations','thread','thread-person','contact-list','calls-list','contact-peers'])el(id).replaceChildren();
   for(const id of ['search','contact-search','call-search','call-filter','dial-number','direction','peer','compose-peer','compose-text'])el(id).value='';
@@ -339,6 +409,7 @@ function reset(){
 function signed(info){
   state.session++;state.csrf=info.csrf;state.sendEnabled=Boolean(info.send_enabled);syncComposeBars();el('login-view').hidden=true;el('app').hidden=false;notice();
   state.events?.close();state.events=new EventSource('/api/v1/events');state.events.addEventListener('refresh',()=>void refresh());
+  state.events.addEventListener('open',()=>{if(state.csrf){state.pushSeen=null;void refreshPush(state.session);}});
   const ticket=state.session;
   state.events.onerror=()=>{if(ticket===state.session && state.events.readyState===EventSource.CLOSED) void refresh();};
   void refresh();

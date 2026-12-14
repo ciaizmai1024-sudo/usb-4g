@@ -38,6 +38,7 @@ const cookieName = "usb4g_rtc_lab"
 func run() error {
 	listen := flag.String("listen", "127.0.0.1:18989", "literal IPv4 loopback host:port")
 	passwordFile := flag.String("password-file", "", "regular private 0600 file containing a lab password of at least 16 characters")
+	mockMode := flag.Bool("mock-sip", false, "route audio through the built-in synthetic SIP/RTP echo; never dials a real destination")
 	flag.Parse()
 	host, port, err := net.SplitHostPort(*listen)
 	n, parseErr := strconv.Atoi(port)
@@ -53,6 +54,14 @@ func run() error {
 	media, err := newLab(ctx)
 	if err != nil {
 		return err
+	}
+	if *mockMode {
+		fixture, err := newMockSIP()
+		if err != nil {
+			return errors.New("cannot start synthetic SIP fixture")
+		}
+		defer fixture.close()
+		media.mock = fixture
 	}
 	defer media.close()
 	handler, err := newLabHTTP(*listen, pw, media)
@@ -178,7 +187,7 @@ func (h *labHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			owner = hex.EncodeToString(id[:])
 			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: owner + "." + h.mac("session", owner), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		}
-		result(w, 200, map[string]string{"csrf": h.mac("csrf", owner)})
+		result(w, 200, map[string]any{"csrf": h.mac("csrf", owner), "mock_sip": h.media.mock != nil})
 		return
 	}
 	if r.Method != "POST" || (r.URL.Path != "/api/offer" && r.URL.Path != "/api/end") {

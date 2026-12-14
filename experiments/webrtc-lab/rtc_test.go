@@ -14,12 +14,23 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-func TestMockPeerSendsAndReceivesPCMU(t *testing.T) {
+func TestMockPeerSendsAndReceivesPCMU(t *testing.T)  { testMockPeer(t, false, false) }
+func TestMockSIPDigestPCMUAndBye(t *testing.T)       { testMockPeer(t, true, false) }
+func TestMockSIPPeerDisconnectCleansUp(t *testing.T) { testMockPeer(t, true, true) }
+func testMockPeer(t *testing.T, viaSIP, dropPeer bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	l, e := newLab(ctx)
 	if e != nil {
 		t.Fatal(e)
+	}
+	if viaSIP {
+		fixture, e := newMockSIP()
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer fixture.close()
+		l.mock = fixture
 	}
 	defer l.close()
 	api, e := rtcAPI(false)
@@ -71,7 +82,12 @@ func TestMockPeerSendsAndReceivesPCMU(t *testing.T) {
 	if e = l.end("browser-b", answer.ID); e != errNotFound {
 		t.Fatal("wrong session ended media", e)
 	}
+	if viaSIP && l.mock.stats.challenges.Load() != 0 {
+		t.Fatal("SIP signaling preceded browser media")
+	}
+	l.mu.Lock()
 	done := l.active.done
+	l.mu.Unlock()
 	if e = pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer.SDP}); e != nil {
 		t.Fatal(e)
 	}
@@ -85,11 +101,25 @@ func TestMockPeerSendsAndReceivesPCMU(t *testing.T) {
 			if !bytes.Equal(packet, wave) {
 				t.Fatal("echo bytes changed")
 			}
-			if e = l.end("browser-a", answer.ID); e != nil {
+			if dropPeer {
+				if e = pc.Close(); e != nil {
+					t.Fatal(e)
+				}
+			} else if e = l.end("browser-a", answer.ID); e != nil {
 				t.Fatal(e)
 			}
 			select {
 			case <-done:
+				if viaSIP {
+					st := &l.mock.stats
+					until := time.Now().Add(time.Second)
+					for st.hangups.Load() == 0 && time.Now().Before(until) {
+						time.Sleep(5 * time.Millisecond)
+					}
+					if st.challenges.Load() != 1 || st.answered.Load() != 1 || st.received.Load() == 0 || st.returned.Load() == 0 || st.hangups.Load() != 1 {
+						t.Fatalf("expected exactly one Digest/authenticated SIP dialog, RTP both ways and BYE; got %d %d %d %d %d", st.challenges.Load(), st.answered.Load(), st.received.Load(), st.returned.Load(), st.hangups.Load())
+					}
+				}
 				return
 			case <-ctx.Done():
 				t.Fatal("cleanup did not finish")
@@ -181,5 +211,21 @@ func TestLabHTTPRejectsUntrustedSignaling(t *testing.T) {
 	}
 	if w := call("POST", root+"/api/offer", root, result.CSRF, c, true); w.Code != 400 || !strings.Contains(w.Body.String(), "invalid_audio_offer") {
 		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestSyntheticSIPRejectsExternalAndWrongCodec(t *testing.T) {
+	fixture := string(localSDP(12345))
+	if _, err := readLocalSDP([]byte(fixture)); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{
+		strings.Replace(fixture, "c=IN IP4 127.0.0.1", "c=IN IP4 192.0.2.5", 1),
+		strings.Replace(fixture, "RTP/AVP 0", "RTP/AVP 8", 1),
+		strings.Replace(fixture, "ptime:20", "ptime:60", 1),
+	} {
+		if _, err := readLocalSDP([]byte(s)); err == nil {
+			t.Fatal("mock routed unsupported SDP")
+		}
 	}
 }

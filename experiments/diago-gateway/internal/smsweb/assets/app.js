@@ -143,7 +143,7 @@ async function refreshPush(ticket) {
     state.pushRegistration=registration; state.pushSubscription=subscription;
     const button=el('sms-push-toggle');
     button.hidden=false;
-    button.textContent=subscription?'关闭此设备短信通知':'开启短信通知';
+    button.textContent=subscription?'关闭此设备短信通知':'开启网关通知';
     if(subscription) applyUnreadBadge(info.unread);
   } catch {
     // Notifications are optional. Push setup never blocks the ordinary UI.
@@ -209,6 +209,7 @@ async function refresh() {
     if(modemStatus && typeof modemStatus.sms_send==='boolean') state.sendEnabled=modemStatus.sms_send;
     const dl=el('contact-peers'); dl.replaceChildren(...contacts.map(c=>{const o=document.createElement('option');o.value=c.peer;o.label=c.label;return o;}));
     updateLine(modemStatus);
+    updateIncomingCallAlert(modemStatus);
     updateSMSReceive(modemStatus);
     syncComposeBars();
     const smsActive=state.sendEnabled || (modemStatus?.sms_receive && modemStatus.sms_receive!=='disabled');
@@ -235,6 +236,14 @@ el('sync-sms').onclick=async()=>{
   finally{smsSyncPending=false;if(ticket===state.session)void refresh();}
 };
 let recoveryPending=false;
+let incomingCallAlertTimer;
+function updateIncomingCallAlert(status){
+  clearTimeout(incomingCallAlertTimer);
+  const alert=el('incoming-call-alert'), deadline=status?.incoming_call_alert_until_ms;
+  const remaining=Number.isSafeInteger(deadline)?Math.min(60000,deadline-Date.now()):0;
+  alert.hidden=remaining<=0;
+  if(remaining>0) incomingCallAlertTimer=setTimeout(()=>{alert.hidden=true;},remaining);
+}
 function updateLine(status){
   const b=status?.broker, button=el('recover-line');
   el('line-panel').hidden=!status?.voice_enabled;
@@ -325,6 +334,7 @@ function reset(){
   for(const id of ['search','contact-search','call-search','call-filter','dial-number','direction','peer','compose-peer','compose-text'])el(id).value='';
   syncComposeBars();
   updateLine(null);updateSMSReceive(null);
+  updateIncomingCallAlert(null);
   el('empty-calls').hidden=false;el('mode-badge').textContent='只读';el('dial-hint').textContent='拨号功能尚未启用';
   el('peer').replaceChildren(new Option('全部会话',''));el('peer').signature=null;el('thread-person').signature=null;
   el('filters').hidden=true;el('filters-toggle').setAttribute('aria-expanded','false');el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');

@@ -237,7 +237,20 @@ func runContext(parent context.Context, o options) error {
 						db.SetLiveAlert(service.Notify)
 						ui.SetPush(service)
 						go func() { defer close(pushDone); service.Run(pushCtx, db.UnreadCount) }()
-						defer func() { stopPush(); <-pushDone; _ = service.Close() }()
+						var callPushDone chan struct{}
+						if cfg.CallWebPush {
+							app.callPush = service
+							callPushDone = make(chan struct{})
+							go func() { defer close(callPushDone); service.RunCalls(pushCtx) }()
+						}
+						defer func() {
+							stopPush()
+							<-pushDone
+							if callPushDone != nil {
+								<-callPushDone
+							}
+							_ = service.Close()
+						}()
 					}
 				}
 				if cfg.HistoryProfile != "" {
@@ -256,13 +269,14 @@ func runContext(parent context.Context, o options) error {
 						smsReceive = "mock"
 					}
 					return map[string]any{
-						"transport":          cfg.Mode,
-						"broker":             health,
-						"recovery_available": app.recoveryAvailable(health),
-						"capabilities":       app.hub.Capabilities(),
-						"voice_enabled":      app.dialAllowed() || app.incomingActionsAllowed(),
-						"sms_receive":        smsReceive,
-						"sms_send":           allowSMSSend,
+						"transport":                    cfg.Mode,
+						"broker":                       health,
+						"recovery_available":           app.recoveryAvailable(health),
+						"capabilities":                 app.hub.Capabilities(),
+						"voice_enabled":                app.dialAllowed() || app.incomingActionsAllowed(),
+						"sms_receive":                  smsReceive,
+						"incoming_call_alert_until_ms": app.callAlertUntilMS(),
+						"sms_send":                     allowSMSSend,
 					}
 				})
 				web = ui
@@ -427,6 +441,8 @@ type gatewayRuntime struct {
 	oneShotConfirmed  bool
 	incomingMu        sync.Mutex
 	incomingHandled   string
+	callPush          callPushNotifier
+	callAlert         atomic.Pointer[ringAlert]
 
 	line          sync.Mutex
 	accepted      atomic.Uint64
@@ -888,15 +904,17 @@ func (r *gatewayRuntime) rejectIncoming(ctx context.Context, event gateway.Incom
 
 var errIncomingEventChanged = errors.New("incoming event changed during SIP route")
 
-func (r *gatewayRuntime) recordCallHistory(direction, status, peer string, started time.Time, duration time.Duration) {
+func (r *gatewayRuntime) recordCallHistory(direction, status, peer string, started time.Time, duration time.Duration) bool {
 	if r.hub == nil || r.hub.Store == nil {
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if _, err := r.hub.Store.RecordCall(ctx, direction, status, peer, started, duration); err != nil {
 		r.log.Warn("call record persist failed")
+		return false
 	}
+	return true
 }
 
 func (r *gatewayRuntime) watchIncomingEvent(ctx context.Context, event gateway.IncomingCall, onCaller func(string), cancel context.CancelFunc) <-chan error {
@@ -906,6 +924,8 @@ func (r *gatewayRuntime) watchIncomingEvent(ctx context.Context, event gateway.I
 		defer func() { done <- result }()
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
+		var alert *ringAlert
+		defer func() { r.clearCallAlert(alert) }()
 		for {
 			current, err := r.broker.IncomingCall(ctx)
 			if err != nil {
@@ -915,13 +935,16 @@ func (r *gatewayRuntime) watchIncomingEvent(ctx context.Context, event gateway.I
 				}
 				return
 			}
+			if err = incomingEventTransition(event, current); err != nil {
+				result = err
+				cancel()
+				return
+			}
 			if current.Caller != "" && onCaller != nil {
 				onCaller(current.Caller)
 			}
-			if current.Generation != event.Generation || current.State != "ringing" || current.EventID != event.EventID {
-				result = errIncomingEventChanged
-				cancel()
-				return
+			if alert == nil {
+				alert = r.startCallAlert(ctx)
 			}
 			select {
 			case <-ctx.Done():
@@ -955,8 +978,8 @@ func awaitIncomingCaller(ctx context.Context, event gateway.IncomingCall, poll f
 			}
 			return "", err
 		}
-		if current.EventID != event.EventID || current.Generation != event.Generation || current.State != "ringing" {
-			return "", errIncomingEventChanged
+		if err = incomingEventTransition(event, current); err != nil {
+			return "", err
 		}
 		if validDialNumber(current.Caller) {
 			return current.Caller, nil
@@ -1007,8 +1030,9 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	}
 	callStatus := "failed"
 	var callDuration time.Duration
+	var confirmedMissed bool
 	defer func() {
-		r.recordCallHistory("in", callStatus, getCaller(), ringStarted, callDuration)
+		r.recordIncomingHistory(callStatus, getCaller(), ringStarted, callDuration, confirmedMissed)
 	}()
 
 	var poll func(context.Context) (gateway.IncomingCall, error)
@@ -1019,6 +1043,7 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	if err != nil {
 		if errors.Is(err, errIncomingEventChanged) {
 			callStatus = "missed"
+			confirmedMissed = errors.Is(err, errIncomingEventEnded)
 		} else {
 			r.record(err)
 		}
@@ -1049,6 +1074,7 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 	if err != nil {
 		if errors.Is(watchErr, errIncomingEventChanged) {
 			callStatus = "missed"
+			confirmedMissed = errors.Is(watchErr, errIncomingEventEnded)
 			r.log.Info("incoming caller ended before SIP answer")
 			return
 		}
@@ -1079,6 +1105,7 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 		}
 		if errors.Is(watchErr, errIncomingEventChanged) {
 			callStatus = "missed"
+			confirmedMissed = errors.Is(watchErr, errIncomingEventEnded)
 			r.log.Info("incoming caller ended during SIP answer")
 		} else {
 			r.record(watchErr)

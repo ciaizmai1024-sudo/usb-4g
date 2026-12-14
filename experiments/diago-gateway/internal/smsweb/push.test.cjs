@@ -45,3 +45,20 @@ test('click opens only the gateway home, or focuses an already open home window'
   assert.equal(closed,2);
   assert.equal(focused,1);
 });
+
+test('incoming and missed notifications stay generic, replace one tag, and never mutate SMS badges', async () => {
+  const w = worker();
+  const data = value => ({data:{json:()=>value}});
+  await w.fire('push', data({kind:'call_ringing',expires_ms:Date.now()+5000,number:'PRIVATE',url:'https://untrusted.test'}));
+  await w.fire('push', data({kind:'call_ringing',expires_ms:Date.now()-5000}));
+  await w.fire('push', data({kind:'call_ringing',expires_ms:Date.now()+60000}));
+  await w.fire('push', data({kind:'unknown_call'}));
+  await w.fire('push', data({kind:'call_missed',body:'PRIVATE',unread:7}));
+  assert.equal(w.notifications.length,2);
+  assert.equal(w.notifications[0][2],'usb4g-call');
+  assert.equal(w.notifications[1][2],'usb4g-call');
+  assert.match(w.notifications[0][1],/检测到来电/);
+  assert.match(w.notifications[1][1],/未接/);
+  assert.deepEqual(w.badges,[]);
+  assert.equal(JSON.stringify(w.notifications).includes('PRIVATE'),false);
+});

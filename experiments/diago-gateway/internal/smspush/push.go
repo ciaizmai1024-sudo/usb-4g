@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-// Package smspush sends best-effort, generic Web Push alerts for live SMS.
+// Package smspush sends best-effort, generic Web Push alerts for SMS and calls.
 // It never reads message bodies or controls the modem.
 package smspush
 
@@ -41,6 +41,7 @@ type Service struct {
 	private       *os.File
 	state         state
 	pending       chan struct{}
+	callPending   chan callAlert
 	client        webpush.HTTPClient
 	warn          func(string)
 }
@@ -75,7 +76,7 @@ func Open(path, contact string, warn func(string)) (_ *Service, err error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return nil, errors.New("Web Push storage is already in use")
 	}
-	srv := &Service{path: path, contact: contact, private: lock, pending: make(chan struct{}, 1), client: providerClient(), warn: warn}
+	srv := &Service{path: path, contact: contact, private: lock, pending: make(chan struct{}, 1), callPending: make(chan callAlert, 16), client: providerClient(), warn: warn}
 	data, err := openPrivate(path, unix.O_RDONLY|unix.O_NONBLOCK)
 	if errors.Is(err, os.ErrNotExist) {
 		srv.state.PrivateKey, srv.state.PublicKey, err = webpush.GenerateVAPIDKeys()
@@ -277,11 +278,18 @@ func (s *Service) deliver(ctx context.Context, unread func(context.Context) (int
 		if ctx.Err() != nil {
 			return
 		}
-		s.send(ctx, payload, state, subscription)
+		s.send(ctx, payload, state, subscription, deliveryOptions{topic: "usb4g-sms", ttl: alertTTL, urgency: webpush.UrgencyNormal})
 	}
 }
 
-func (s *Service) send(ctx context.Context, payload []byte, keys state, sub webpush.Subscription) {
+type deliveryOptions struct {
+	topic   string
+	ttl     int
+	urgency webpush.Urgency
+	expires time.Time
+}
+
+func (s *Service) send(ctx context.Context, payload []byte, keys state, sub webpush.Subscription, options deliveryOptions) {
 	for attempt := 0; attempt < 2; attempt++ {
 		if ctx.Err() != nil {
 			return
@@ -298,9 +306,16 @@ func (s *Service) send(ctx context.Context, payload []byte, keys state, sub webp
 		if !active {
 			return
 		}
+		ttl := options.ttl
+		if !options.expires.IsZero() {
+			ttl = min(ttl, int(time.Until(options.expires)/time.Second))
+			if ttl < 1 || ctx.Err() != nil {
+				return
+			}
+		}
 		res, err := webpush.SendNotificationWithContext(ctx, payload, &sub, &webpush.Options{
-			HTTPClient: s.client, Subscriber: s.contact, Topic: "usb4g-sms", TTL: alertTTL,
-			RecordSize: 256, Urgency: webpush.UrgencyNormal,
+			HTTPClient: s.client, Subscriber: s.contact, Topic: options.topic, TTL: ttl,
+			RecordSize: 256, Urgency: options.urgency,
 			VAPIDPublicKey: keys.PublicKey, VAPIDPrivateKey: keys.PrivateKey,
 		})
 		if err != nil {

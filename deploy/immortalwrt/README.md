@@ -4,6 +4,8 @@
 
 安装前应核对模板、配置、证书和数据库挂载，保存现有 init 脚本及兼容 schema 的可执行文件，并安排业务中断窗口。两个服务分别使用 START 95/96；模板不会安装、启用或启动服务。禁止在 modem 已由其他进程占用时启动第二个 AT owner。数据恢复、重启及回滚须单独验收；旧版本可能不支持现有数据库 schema。
 
+网页 App 主屏幕安装、HTTPS 来源条件及验收参见 [PWA 安装说明](../../docs/web-app-install.md)。
+
 静态 ARM64 编译（在 `experiments/diago-gateway` 下）：
 
 ```sh

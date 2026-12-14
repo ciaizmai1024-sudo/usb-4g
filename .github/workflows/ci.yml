@@ -57,6 +57,16 @@ jobs:
       - run: go vet ./...
       - run: go test -p 1 -timeout 150s -count=1 ./...
 
+  web-assets:
+    name: Web frontend and PWA tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: node --test experiments/diago-gateway/internal/smsweb/*.test.cjs
+
   go-race:
     name: Go race detector (amd64)
     runs-on: ubuntu-latest

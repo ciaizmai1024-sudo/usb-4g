@@ -129,6 +129,12 @@ func (web *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 404, "not_found")
 			return
 		}
+		switch r.URL.Path {
+		case "/manifest.webmanifest":
+			w.Header().Set("Content-Type", "application/manifest+json")
+		case "/pwa.js", "/sw.js":
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		}
 		web.static.ServeHTTP(w, r)
 		return
 	}
@@ -334,7 +340,8 @@ func (web *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 func staticPath(p string) bool {
 	switch p {
-	case "/", "/app.js", "/style.css", "/manifest.webmanifest", "/icon.svg":
+	case "/", "/app.js", "/style.css", "/manifest.webmanifest", "/icon.svg",
+		"/pwa.js", "/sw.js", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png":
 		return true
 	}
 	return false

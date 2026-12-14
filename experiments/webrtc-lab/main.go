@@ -62,6 +62,12 @@ func run() error {
 		}
 		defer fixture.close()
 		media.mock = fixture
+		incoming, err := newIncoming(media, fixture)
+		if err != nil {
+			return errors.New("mock SIP REGISTER failed")
+		}
+		defer incoming.close()
+		media.incoming = incoming
 	}
 	defer media.close()
 	handler, err := newLabHTTP(*listen, pw, media)
@@ -190,7 +196,15 @@ func (h *labHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result(w, 200, map[string]any{"csrf": h.mac("csrf", owner), "mock_sip": h.media.mock != nil})
 		return
 	}
-	if r.Method != "POST" || (r.URL.Path != "/api/offer" && r.URL.Path != "/api/end") {
+	if h.media.incoming != nil && r.Method == "GET" && r.URL.Path == "/api/ring" {
+		if owner == "" {
+			result(w, 403, map[string]string{"error": "session"})
+			return
+		}
+		result(w, 200, map[string]string{"id": h.media.pending(owner)})
+		return
+	}
+	if r.Method != "POST" || (r.URL.Path != "/api/offer" && r.URL.Path != "/api/end" && r.URL.Path != "/api/ring" && r.URL.Path != "/api/reject" && r.URL.Path != "/api/answer") {
 		http.NotFound(w, r)
 		return
 	}
@@ -206,6 +220,55 @@ func (h *labHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	dec.DisallowUnknownFields()
 	request, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
+	if r.URL.Path == "/api/ring" || r.URL.Path == "/api/reject" || r.URL.Path == "/api/answer" {
+		if h.media.incoming == nil {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/ring":
+			var empty struct{}
+			if dec.Decode(&empty) != nil || dec.Decode(new(any)) != io.EOF {
+				result(w, 400, map[string]string{"error": "invalid_input"})
+				return
+			}
+			ring, err := h.media.simulateIncoming(request, owner, defaultRing)
+			if err != nil {
+				mockRingError(w, err)
+				return
+			}
+			result(w, 200, map[string]string{"id": ring.id})
+		case "/api/reject":
+			var in struct {
+				ID string `json:"id"`
+			}
+			if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF || len(in.ID) != 32 {
+				result(w, 400, map[string]string{"error": "invalid_id"})
+				return
+			}
+			if err := h.media.rejectIncoming(owner, in.ID); err != nil {
+				mockRingError(w, err)
+				return
+			}
+			result(w, 200, map[string]bool{"ok": true})
+		case "/api/answer":
+			var in struct {
+				ID  string `json:"id"`
+				SDP string `json:"sdp"`
+			}
+			if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF || len(in.ID) != 32 {
+				result(w, 400, map[string]string{"error": "invalid_input"})
+				return
+			}
+			answer, err := h.media.offerIncoming(request, owner, in.ID, in.SDP)
+			if err != nil {
+				mockRingError(w, err)
+				return
+			}
+			result(w, 200, answer)
+		}
+		return
+	}
 	if r.URL.Path == "/api/offer" {
 		var offer struct {
 			SDP string `json:"sdp"`
@@ -242,4 +305,15 @@ func result(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+func mockRingError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errBusy):
+		result(w, 409, map[string]string{"error": "busy"})
+	case errors.Is(err, errNotFound):
+		result(w, 404, map[string]string{"error": "not_found"})
+	default:
+		result(w, 400, map[string]string{"error": "mock_ring_unavailable"})
+	}
 }

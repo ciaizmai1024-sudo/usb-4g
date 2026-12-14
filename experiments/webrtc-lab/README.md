@@ -1,11 +1,11 @@
-# Phase 5A/5C：本机 WebRTC 与模拟 SIP 回声
+# Phase 5：本机 WebRTC 与模拟 SIP 实验
 
 独立实验模块，不改树莓派或 ImmortalWrt 的生产网关、依赖、SIP 联系人、AT 口和通话围栏。没有可填写的 SIP 服务器、账号或电话号码。不开公网端口，不接触真实电话，声音不录音落盘。
 
 ## 本机怎么试
 
 1. 准备一个权限 0600 的本机实验密码文件，写入一行至少 16 字符的随机密码。不要提交或复用生产账号口令。
-2. 在此目录运行 `GOWORK=off go run . -password-file /path/to/local-password`，默认仍是直接 WebRTC 回声。加 `-mock-sip` 后改为内置的 UDP SIP、Digest 和 RTP 替身网关。
+2. 在此目录运行 `GOWORK=off go run . -password-file /path/to/local-password`，默认仍是直接 WebRTC 回声。加 `-mock-sip` 后启用内置的 UDP SIP、Digest 和 RTP 替身网关，以及本机模拟来电。
 3. 在同一台电脑打开 `http://127.0.0.1:18989`。用户名是 `lab`，密码用刚才的文件内容。点击后才会请求麦克风，建议戴耳机。点结束或关页停止，最长一分钟。不要添加反向代理、VPS 转发或公网端口；浏览器不产生本机 ICE 候选时，这个回环实验不会连接。
 
 WebRTC 只用单路 PCMU/8 kHz；浏览器信令使用受限环回、口令、会话 Cookie、同源和 CSRF。模拟 INVITE 只有在浏览器 WebRTC 已连通且发出实际音频后才开始；按同一实验会话独占线路，导向合成标识，经过 Digest 校验和 ACK。双方 RTP 只接收已协商的环回源端口及 160 字节 PCMU 帧。正常停用/已连通媒体断开后发送 BYE，释放媒体后才能开始下一会话。
@@ -14,4 +14,10 @@ WebRTC 只用单路 PCMU/8 kHz；浏览器信令使用受限环回、口令、�
 
 `GOWORK=off go test -race ./...` 中，真实的 Go WebRTC 对端发出 160 字节测试 PCMU 并接收逐字节一致的回声。替身的 SIP/RTP 计数证明经过挑战、认证 INVITE、接通、双向 RTP 和一次 BYE，而不是绕回默认的 WebRTC 直接回声。也检查了同一线路拒绝并行请求、其他会话不可结束及不允许非回环媒体地址/其他编解码。
 
-**仅证明呼出方向的协议与媒体路径。** 没有现网 SIP REGISTER、并行来电 Contact 选择、浏览器来电接听，也没有真实电话。云端 Chromium 的本机 ICE 候选仍未完成实际验证；Go WebRTC 替身通过不等于浏览器媒体通过。真正接入必须使用现有网关作为唯一号码策略、租约和 AT 操作方；还需验证入站 REGISTER、同一来电只接一次，以及有适当 HTTPS、ICE/TURN 的浏览器媒体。
+### 本机模拟来电
+
+启用 `-mock-sip` 时，实验页面对应的合成身份先向内置替身完成 Digest REGISTER。点击「产生本机模拟来电」才会由替身发出 SIP INVITE，并只在发起的登录会话中显示。可选择接听或拒接。接听点击才请求麦克风，等 WebRTC 有音频后才在 SIP 确认接听。拒接、来电方取消和 15 秒不接都会收尾；同一会话不能重复接听，另一会话不能接听或拒接，铃响和媒体期间其他呼出不能抢占。
+
+测试还验证真实的替身 REGISTER、INVITE/180/200/ACK/BYE、入站双向 RTP、外来会话隔离、重复接听、拒接/CANCEL/超时和信令同源-CSRF 检查。
+
+**仅证明替身环境。** 未访问现有网关 SIP Contact 或真实账号，没有替换真实来电路由，也没有拨打电话。云端 Chromium 仍未完成本机 ICE 候选验证；Go WebRTC 替身通过不等于实际浏览器通过。接入真实网关、与已有 SIP 客户端竞争时只接通一次、HTTPS/TURN 和 iPhone 真机验证需另行完成。

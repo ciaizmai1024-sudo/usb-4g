@@ -147,3 +147,76 @@ func TestInboundAutoFreeSweepsStartupAndCMTIAndHardwareSend(t *testing.T) {
 		t.Fatal("hub did not stop")
 	}
 }
+
+func TestAutoFreeStartupRescansAfterDeleteRejected(t *testing.T) {
+	h, store, profile := autoFreeTestHub(t)
+	m := fakemodem.New(fakemodem.Options{InitialPDU: true, Stored: []string{streamingPDU}, CMGDFailures: 1})
+	ctx, _ := startHub(t, h, m, false)
+	eventually(t, func() bool { return h.InboundReceiveStatus() == "monitoring" })
+	deletes, lastScan := 0, -1
+	for i, cmd := range m.Commands() {
+		switch cmd {
+		case "AT+CMGL=4":
+			lastScan = i
+		case "AT+CMGD=1":
+			if lastScan < 0 {
+				t.Fatal("retried a cached delete without a fresh scan")
+			}
+			lastScan = -1
+			deletes++
+		}
+	}
+	if deletes != 2 {
+		t.Fatalf("delete attempts = %d; commands: %v", deletes, m.Commands())
+	}
+	ok, err := store.HasHistoryRecord(ctx, profile, "SM", 1, streamingPDU)
+	if err != nil || !ok {
+		t.Fatalf("archived raw record not preserved: %v", err)
+	}
+}
+
+func TestAutoFreeLiveDeleteRejectedFencesGeneration(t *testing.T) {
+	h, store, profile := autoFreeTestHub(t)
+	m := fakemodem.New(fakemodem.Options{InitialPDU: true, CMGRPDU: streamingPDU, CMGDFailures: 1})
+	ctx, done := startHub(t, h, m, false)
+	eventually(t, func() bool { return h.InboundReceiveStatus() == "monitoring" })
+	if err := m.Inject(ctx, "\r\n+CMTI: \"SM\",7\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("rejected delete was not fenced")
+	}
+	ok, err := store.HasHistoryRecord(ctx, profile, "SM", 7, streamingPDU)
+	if err != nil || !ok {
+		t.Fatalf("archived raw record not preserved: %v", err)
+	}
+	needs, _, err := store.InboundSyncState(ctx, profile)
+	if err != nil || !needs {
+		t.Fatalf("reconciliation gap not persisted: %v", err)
+	}
+}
+
+func autoFreeTestHub(t *testing.T) (*Hub, *smsstore.Store, string) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := smsstore.Open(ctx, filepath.Join(dir, "sms.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.PrepareInboundSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	profile := strings.Repeat("c", 64)
+	h := &Hub{Store: store}
+	if err := h.ConfigureStoredInboundOptions(ctx, profile, true); err != nil {
+		t.Fatal(err)
+	}
+	return h, store, profile
+}

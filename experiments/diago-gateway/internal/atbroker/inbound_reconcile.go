@@ -3,10 +3,11 @@ package atbroker
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"time"
 )
 
-// inboundReconcileResult intentionally contains only counters and completion
-// state. A scan failure never schedules another scan.
+// inboundReconcileResult intentionally contains only counters and completion state.
 type inboundReconcileResult struct {
 	Replayed     int
 	Saved        int
@@ -15,14 +16,49 @@ type inboundReconcileResult struct {
 	ReceiveTotal int
 }
 
-// ReconcileStoredInbound is an explicitly authorized single scan for the
-// displayed generation. It never runs automatically or deletes/sends SMS.
+// ReconcileStoredInbound replays and scans one generation. SIM release is
+// possible only when the operator opted into automatic release.
 func (h *Hub) ReconcileStoredInbound(ctx context.Context, generation string) error {
 	if generation == "" || !h.inboundSync {
 		return ErrOffline
 	}
 	_, err := h.reconcileInboundPinned(ctx, h.inboundProfile, true, generation)
 	return err
+}
+
+// Retry from a fresh modem scan, never by reissuing a cached slot deletion.
+func (h *Hub) retryStoredInbound(ctx context.Context, generation string) {
+	const maxFailures = 3
+	failures := 0
+	for ctx.Err() == nil {
+		s := h.session(generation)
+		if s == nil {
+			return
+		}
+		err := ErrBusy
+		if !s.controller.busyForSMS() {
+			attempt, cancel := context.WithTimeout(ctx, 60*time.Second)
+			err = h.ReconcileStoredInbound(attempt, generation)
+			cancel()
+		}
+		if err == nil || errors.Is(err, ErrOffline) || ctx.Err() != nil {
+			return
+		}
+		delay := 10 * time.Second
+		if !errors.Is(err, ErrBusy) {
+			failures++
+			slog.Warn("stored SMS reconciliation incomplete", "attempt", failures, "automatic_retry", failures < maxFailures)
+			if failures == maxFailures {
+				return // status remains needs_scan; operator can request another scan
+			}
+			delay = time.Second << (failures - 1)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
 }
 
 func (h *Hub) reconcileInbound(ctx context.Context, profile string, allowScan bool) (inboundReconcileResult, error) {

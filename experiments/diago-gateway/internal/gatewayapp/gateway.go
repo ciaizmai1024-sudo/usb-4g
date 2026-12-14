@@ -33,6 +33,7 @@ import (
 	"example.com/usb4g/diago-gateway/internal/atbroker"
 	"example.com/usb4g/diago-gateway/internal/config"
 	"example.com/usb4g/diago-gateway/internal/sip/registrar"
+	"example.com/usb4g/diago-gateway/internal/smspush"
 	"example.com/usb4g/diago-gateway/internal/smsstore"
 	"example.com/usb4g/diago-gateway/internal/smsweb"
 	"github.com/emiago/diago"
@@ -223,6 +224,21 @@ func runContext(parent context.Context, o options) error {
 				ui, err := smsweb.New(db, cfg.WebVerifierFile, allowSMSSend)
 				if err != nil {
 					return err
+				}
+				if cfg.SMSWebPushContact != "" {
+					service, pushErr := smspush.Open(cfg.DatabasePath+".webpush.json", cfg.SMSWebPushContact, func(reason string) {
+						log.Warn("SMS Web Push", "reason", reason)
+					})
+					if pushErr != nil {
+						log.Warn("SMS Web Push disabled: private sidecar unavailable")
+					} else {
+						pushCtx, stopPush := context.WithCancel(ctx)
+						pushDone := make(chan struct{})
+						db.SetLiveAlert(service.Notify)
+						ui.SetPush(service)
+						go func() { defer close(pushDone); service.Run(pushCtx, db.UnreadCount) }()
+						defer func() { stopPush(); <-pushDone; _ = service.Close() }()
+					}
 				}
 				if cfg.HistoryProfile != "" {
 					ui.SetHistoryImport(func(ctx context.Context) (any, error) { return importAndBackup(ctx, app.hub, db, cfg) })

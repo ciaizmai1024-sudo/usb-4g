@@ -12,7 +12,7 @@ function worker(onlineFetch) {
   vm.runInNewContext(read('sw.js'), {
     URL, Response, fetch: onlineFetch,
     self: {location: {origin}, addEventListener(type, fn) {
-      assert.equal(type, 'fetch');
+      if (type !== 'fetch') return;
       handler = fn;
     }}
   });

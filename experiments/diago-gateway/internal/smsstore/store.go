@@ -94,6 +94,7 @@ type Store struct {
 	closeOnce sync.Once
 	closeErr  error
 	revision  atomic.Uint64
+	liveAlert func() // configured before SMS ingestion starts
 }
 
 // Open takes a single-process lock and refuses a writable/shared directory or

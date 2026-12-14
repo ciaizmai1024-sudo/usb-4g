@@ -61,7 +61,7 @@ func (s *session) routeInboundStored(notice string) {
 			defer cancel()
 			switch pdu.Type {
 			case sms.PDUTypeDeliver:
-				if _, err = s.store.SaveHistoryDelivery(persist, s.inboundProfile, record.Raw, fmt.Sprintf("SM:%d", index)); err != nil {
+				if _, err = s.store.SaveLiveHistoryDelivery(persist, s.inboundProfile, record.Raw, fmt.Sprintf("SM:%d", index)); err != nil {
 					return err
 				}
 			case sms.PDUTypeStatusReport:

@@ -23,7 +23,9 @@ import (
 	"sync"
 	"time"
 
+	"example.com/usb4g/diago-gateway/internal/smspush"
 	"example.com/usb4g/diago-gateway/internal/smsstore"
+	webpush "github.com/SherClockHolmes/webpush-go"
 )
 
 //go:embed assets/*
@@ -49,6 +51,7 @@ type Web struct {
 	recoverLine         func(string) bool
 	historyImport       func(context.Context) (any, error)
 	syncInbound         func(context.Context, string) error
+	push                *smspush.Service
 }
 
 // SetModemStatus attaches an in-memory snapshot provider, never an AT command.
@@ -60,6 +63,9 @@ func (web *Web) SetHistoryImport(f func(context.Context) (any, error)) { web.his
 
 // SetInboundSync attaches one explicitly confirmed, generation-bound scan.
 func (web *Web) SetInboundSync(f func(context.Context, string) error) { web.syncInbound = f }
+
+// SetPush attaches the optional privately configured sender before serving.
+func (web *Web) SetPush(service *smspush.Service) { web.push = service }
 
 func Verifier(password string) (string, error) {
 	// The minimum is a floor against empty/trivial secrets, not a strength
@@ -238,6 +244,47 @@ func (web *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/session":
 		respond(w, 200, map[string]any{"csrf": a.token, "send_enabled": web.allowSend})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/push":
+		if web.push == nil {
+			respond(w, 200, map[string]bool{"enabled": false})
+			return
+		}
+		unread, err := web.store.UnreadCount(r.Context())
+		if err != nil {
+			fail(w, 503, "push_unavailable")
+			return
+		}
+		respond(w, 200, map[string]any{"enabled": true, "public_key": web.push.PublicKey(), "unread": unread})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/push/register":
+		if web.push == nil {
+			fail(w, 404, "push_disabled")
+			return
+		}
+		var subscription webpush.Subscription
+		if !decode(w, r, &subscription) {
+			return
+		}
+		if err := web.push.Register(subscription); err != nil {
+			fail(w, 400, "push_registration_failed")
+			return
+		}
+		respond(w, 200, map[string]bool{"ok": true})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/push/remove":
+		if web.push == nil {
+			fail(w, 404, "push_disabled")
+			return
+		}
+		var subscription struct {
+			Endpoint string `json:"endpoint"`
+		}
+		if !decode(w, r, &subscription) {
+			return
+		}
+		if err := web.push.Remove(subscription.Endpoint); err != nil {
+			fail(w, 400, "push_removal_failed")
+			return
+		}
+		respond(w, 200, map[string]bool{"ok": true})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sms/messages":
 		var before int64
 		if raw := r.URL.Query().Get("before"); raw != "" {

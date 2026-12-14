@@ -32,6 +32,25 @@ func (s *Store) SaveHistoryDelivery(ctx context.Context, source, wire, positionK
 	return s.saveDelivery(ctx, source, wire, positionKey)
 }
 
+// SetLiveAlert installs a nonblocking notification hook before ingestion starts.
+func (s *Store) SetLiveAlert(alert func()) { s.liveAlert = alert }
+
+// SaveLiveHistoryDelivery shares the existing inbox deduplication with
+// recovery/import but alerts only on a newly committed complete live message.
+func (s *Store) SaveLiveHistoryDelivery(ctx context.Context, source, wire, positionKey string) (bool, error) {
+	saved, err := s.SaveHistoryDelivery(ctx, source, wire, positionKey)
+	if err == nil && saved && s.liveAlert != nil {
+		s.liveAlert()
+	}
+	return saved, err
+}
+
+func (s *Store) UnreadCount(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE direction='in' AND unread=1`).Scan(&n)
+	return n, err
+}
+
 func (s *Store) saveDelivery(ctx context.Context, source, wire, positionKey string) (bool, error) {
 	if source == "" || len(source) > 96 || len(wire) > 1024 {
 		return false, errors.New("invalid inbound profile or PDU size")

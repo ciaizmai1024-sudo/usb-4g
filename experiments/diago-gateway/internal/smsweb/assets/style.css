@@ -7,3 +7,8 @@
 .login{max-width:24rem;margin:clamp(2rem,12vh,6rem) auto 0}.login p{color:var(--muted)}.identity{display:grid;place-items:center;width:3rem;height:3rem;border-radius:1rem;background:var(--avatar);color:var(--blue);margin-bottom:1rem}.primary{border-radius:.7rem;background:var(--bubble);color:white;padding:.65rem 1rem;min-height:44px}.login .primary{width:100%;margin-top:.8rem}.status{background:var(--surface);border-radius:.7rem;padding:.65rem;color:var(--ink);max-width:45rem}
 @media(min-width:900px){main{max-width:64rem}#app{max-width:64rem}#tab-sms #conversation-view{max-width:54rem;margin:auto}.thread-head,.thread,.readonly-bar,.compose-bar,.compose-peer{max-width:58rem;margin-left:auto;margin-right:auto}}
 @media(orientation:landscape) and (max-height:480px){:root{--bar:3.45rem}.tabs button{display:flex;align-items:center;justify-content:center;gap:.4rem}.keypad{gap:.4rem}.keypad button{width:3rem}}
+
+#push-devices-dialog{width:min(90vw,28rem);max-height:82vh;overflow:auto;padding:1rem;border:1px solid var(--line);border-radius:1rem;background:var(--surface);color:var(--ink)}
+#push-devices-dialog::backdrop{background:#0006}
+#push-device-list li{display:flex;align-items:center;justify-content:space-between;gap:.8rem;padding:.45rem 0;border-top:1px solid var(--line)}
+#push-device-list small{display:block;color:var(--muted);margin-top:.25rem}

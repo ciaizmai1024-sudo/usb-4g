@@ -9,7 +9,7 @@ permissions: read-all
 jobs:
   python-library:
     name: Python SMS library
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USB4G_CI_SELF_HOSTED_X64 == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","linux","x64","usb4g-ci"]') || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,7 +20,7 @@ jobs:
 
   python-broker:
     name: Isolated AT broker harness
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USB4G_CI_SELF_HOSTED_X64 == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","linux","x64","usb4g-ci"]') || '["ubuntu-latest"]') }}
     defaults:
       run:
         working-directory: experiments/diago-gateway
@@ -35,7 +35,7 @@ jobs:
 
   go-build-test:
     name: Go tests (go ${{ matrix.go-version }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USB4G_CI_SELF_HOSTED_X64 == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","linux","x64","usb4g-ci"]') || '["ubuntu-latest"]') }}
     strategy:
       matrix:
         # 1.24 is the Diago module's stated minimum; 1.27.4 is the pinned
@@ -59,7 +59,7 @@ jobs:
 
   web-assets:
     name: Web frontend and PWA tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USB4G_CI_SELF_HOSTED_X64 == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","linux","x64","usb4g-ci"]') || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -69,7 +69,7 @@ jobs:
 
   go-race:
     name: Go race detector (amd64)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USB4G_CI_SELF_HOSTED_X64 == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","linux","x64","usb4g-ci"]') || '["ubuntu-latest"]') }}
     defaults:
       run:
         working-directory: experiments/diago-gateway
@@ -86,7 +86,7 @@ jobs:
 
   go-cross:
     name: cross build ${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.goarm }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USB4G_CI_SELF_HOSTED_X64 == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","linux","x64","usb4g-ci"]') || '["ubuntu-latest"]') }}
     strategy:
       matrix:
         include:
@@ -123,7 +123,7 @@ jobs:
 
   arm64-smoke:
     name: ARM64 native build and CLI smoke (no modem)
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ fromJSON((vars.USB4G_CI_SELF_HOSTED_ARM64 == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","linux","arm64","usb4g-ci"]') || '["ubuntu-24.04-arm"]') }}
     defaults:
       run:
         working-directory: experiments/diago-gateway
@@ -142,7 +142,7 @@ jobs:
 
   legacy-sip-gateway:
     name: Legacy SIP regression (Go 1.27.4)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USB4G_CI_SELF_HOSTED_X64 == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","linux","x64","usb4g-ci"]') || '["ubuntu-latest"]') }}
     defaults:
       run:
         working-directory: experiments/sip-gateway

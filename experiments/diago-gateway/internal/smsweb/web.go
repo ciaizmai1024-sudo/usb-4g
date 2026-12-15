@@ -254,7 +254,7 @@ func (web *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 503, "push_unavailable")
 			return
 		}
-		respond(w, 200, map[string]any{"enabled": true, "public_key": web.push.PublicKey(), "unread": unread})
+		respond(w, 200, map[string]any{"enabled": true, "public_key": web.push.PublicKey(), "unread": unread, "device_revision": web.push.Revision()})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/push/register":
 		if web.push == nil {
 			fail(w, 404, "push_disabled")
@@ -264,8 +264,46 @@ func (web *Web) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !decode(w, r, &subscription) {
 			return
 		}
-		if err := web.push.Register(subscription); err != nil {
+		device, err := web.push.RegisterDevice(subscription)
+		if err != nil {
 			fail(w, 400, "push_registration_failed")
+			return
+		}
+		respond(w, 200, map[string]any{"ok": true, "device": device})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/push/devices":
+		if web.push == nil {
+			fail(w, 404, "push_disabled")
+			return
+		}
+		respond(w, 200, web.push.Devices())
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/push/check-in":
+		if web.push == nil {
+			fail(w, 404, "push_disabled")
+			return
+		}
+		var sub webpush.Subscription
+		if !decode(w, r, &sub) {
+			return
+		}
+		device, err := web.push.CheckIn(sub)
+		if err != nil {
+			fail(w, 400, "push_check_in_failed")
+			return
+		}
+		respond(w, 200, map[string]any{"device": device})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/push/devices/revoke":
+		if web.push == nil {
+			fail(w, 404, "push_disabled")
+			return
+		}
+		var in struct {
+			ID string `json:"id"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		if err := web.push.Revoke(in.ID); err != nil {
+			fail(w, 400, "push_removal_failed")
 			return
 		}
 		respond(w, 200, map[string]bool{"ok": true})
@@ -525,6 +563,10 @@ func (web *Web) events(w http.ResponseWriter, r *http.Request, expiry time.Time)
 		return err == nil && ctl.Flush() == nil
 	}
 	last := web.store.Revision()
+	var lastPush uint64
+	if web.push != nil {
+		lastPush = web.push.Revision()
+	}
 	var lastModem string
 	if web.modemStatus != nil {
 		data, _ := json.Marshal(web.modemStatus())
@@ -554,7 +596,13 @@ func (web *Web) events(w http.ResponseWriter, r *http.Request, expiry time.Time)
 				lastModem = next
 			}
 			beats++
-			if n != last || modemChanged {
+			pushChanged := false
+			if web.push != nil {
+				next := web.push.Revision()
+				pushChanged = next != lastPush
+				lastPush = next
+			}
+			if n != last || modemChanged || pushChanged {
 				if !write("event: refresh\ndata: {}\n\n") {
 					return
 				}

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
@@ -29,9 +30,9 @@ const maxStateSize = 32 << 10
 const alertTTL = 180
 
 type state struct {
-	PublicKey  string                 `json:"public"`
-	PrivateKey string                 `json:"private"`
-	Devices    []webpush.Subscription `json:"devices"`
+	PublicKey  string       `json:"public"`
+	PrivateKey string       `json:"private"`
+	Devices    []enrollment `json:"devices"`
 }
 
 // Service is constructed once before web requests and modem events start.
@@ -42,6 +43,8 @@ type Service struct {
 	state         state
 	pending       chan struct{}
 	callPending   chan callAlert
+	leases        map[*deliveryLease]enrollment
+	revision      atomic.Uint64
 	client        webpush.HTTPClient
 	warn          func(string)
 }
@@ -76,7 +79,7 @@ func Open(path, contact string, warn func(string)) (_ *Service, err error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return nil, errors.New("Web Push storage is already in use")
 	}
-	srv := &Service{path: path, contact: contact, private: lock, pending: make(chan struct{}, 1), callPending: make(chan callAlert, 16), client: providerClient(), warn: warn}
+	srv := &Service{path: path, contact: contact, private: lock, pending: make(chan struct{}, 1), callPending: make(chan callAlert, 16), leases: make(map[*deliveryLease]enrollment), client: providerClient(), warn: warn}
 	data, err := openPrivate(path, unix.O_RDONLY|unix.O_NONBLOCK)
 	if errors.Is(err, os.ErrNotExist) {
 		srv.state.PrivateKey, srv.state.PublicKey, err = webpush.GenerateVAPIDKeys()
@@ -95,6 +98,9 @@ func Open(path, contact string, warn func(string)) (_ *Service, err error) {
 	raw, err := io.ReadAll(io.LimitReader(data, maxStateSize+1))
 	if err != nil || len(raw) > maxStateSize || json.Unmarshal(raw, &srv.state) != nil || !validState(srv.state) {
 		return nil, errors.New("invalid Web Push storage")
+	}
+	if err = srv.migrateDevices(); err != nil {
+		return nil, errors.New("cannot migrate Web Push device metadata")
 	}
 	return srv, nil
 }
@@ -125,12 +131,21 @@ func validState(s state) bool {
 	if subtle.ConstantTimeCompare([]byte(s.PublicKey), []byte(base64.RawURLEncoding.EncodeToString(ecdhKey.PublicKey().Bytes()))) != 1 {
 		return false
 	}
-	seen := make(map[string]bool)
-	for _, sub := range s.Devices {
-		if validateSubscription(sub) != nil || seen[sub.Endpoint] {
+	endpoints := make(map[string]bool)
+	ids := make(map[string]bool)
+	for _, d := range s.Devices {
+		if validateSubscription(d.Subscription) != nil || endpoints[d.Endpoint] || d.LastSeenMS < 0 {
 			return false
 		}
-		seen[sub.Endpoint] = true
+		endpoints[d.Endpoint] = true
+		if d.ID != "" {
+			if !validDeviceID(d.ID) || ids[d.ID] {
+				return false
+			}
+			ids[d.ID] = true
+		} else if d.LastSeenMS != 0 {
+			return false
+		}
 	}
 	return true
 }
@@ -168,6 +183,7 @@ func (s *Service) persist(next state) error {
 	// Rename committed: memory must reflect the new file even if syncing its
 	// directory is unsupported or fails. Log the durability warning separately.
 	s.state = next
+	s.revision.Add(1)
 	if dir, err := os.Open(filepath.Dir(s.path)); err != nil {
 		s.warning("cannot open Web Push directory for sync")
 	} else {
@@ -175,53 +191,6 @@ func (s *Service) persist(next state) error {
 			s.warning("Web Push directory sync failed")
 		}
 		_ = dir.Close()
-	}
-	return nil
-}
-
-func (s *Service) Register(sub webpush.Subscription) error {
-	if err := validateSubscription(sub); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next := s.state
-	next.Devices = append([]webpush.Subscription(nil), next.Devices...)
-	for i, prev := range next.Devices {
-		if prev.Endpoint == sub.Endpoint {
-			if sub == prev {
-				return nil
-			}
-			next.Devices[i] = sub
-			return s.persist(next)
-		}
-	}
-	if len(next.Devices) >= maxDevices {
-		return errors.New("Web Push device limit reached")
-	}
-	next.Devices = append(next.Devices, sub)
-	return s.persist(next)
-}
-
-func (s *Service) Remove(endpoint string) error {
-	if _, err := endpointURL(endpoint); err != nil {
-		return err
-	}
-	return s.remove(endpoint, nil)
-}
-
-// Remove only the stale version if an endpoint was replaced during delivery.
-func (s *Service) remove(endpoint string, stale *webpush.Subscription) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i, prev := range s.state.Devices {
-		if prev.Endpoint != endpoint || stale != nil && prev != *stale {
-			continue
-		}
-		next := s.state
-		next.Devices = append([]webpush.Subscription(nil), next.Devices[:i]...)
-		next.Devices = append(next.Devices, s.state.Devices[i+1:]...)
-		return s.persist(next)
 	}
 	return nil
 }
@@ -257,7 +226,7 @@ func (s *Service) Run(ctx context.Context, unread func(context.Context) (int, er
 func (s *Service) deliver(ctx context.Context, unread func(context.Context) (int, error)) {
 	s.mu.Lock()
 	state := s.state
-	state.Devices = append([]webpush.Subscription(nil), state.Devices...)
+	state.Devices = append([]enrollment(nil), state.Devices...)
 	s.mu.Unlock()
 	if len(state.Devices) == 0 {
 		return
@@ -289,21 +258,12 @@ type deliveryOptions struct {
 	expires time.Time
 }
 
-func (s *Service) send(ctx context.Context, payload []byte, keys state, sub webpush.Subscription, options deliveryOptions) {
+func (s *Service) send(ctx context.Context, payload []byte, keys state, device enrollment, options deliveryOptions) {
 	for attempt := 0; attempt < 2; attempt++ {
 		if ctx.Err() != nil {
 			return
 		}
-		s.mu.Lock()
-		active := false
-		for _, current := range s.state.Devices {
-			if current == sub {
-				active = true
-				break
-			}
-		}
-		s.mu.Unlock()
-		if !active {
+		if !s.isActive(device) {
 			return
 		}
 		ttl := options.ttl
@@ -313,14 +273,14 @@ func (s *Service) send(ctx context.Context, payload []byte, keys state, sub webp
 				return
 			}
 		}
-		res, err := webpush.SendNotificationWithContext(ctx, payload, &sub, &webpush.Options{
-			HTTPClient: s.client, Subscriber: s.contact, Topic: options.topic, TTL: ttl,
+		res, err := webpush.SendNotificationWithContext(ctx, payload, &device.Subscription, &webpush.Options{
+			HTTPClient: dispatchClient{service: s, device: device}, Subscriber: s.contact, Topic: options.topic, TTL: ttl,
 			RecordSize: 256, Urgency: options.urgency,
 			VAPIDPublicKey: keys.PublicKey, VAPIDPrivateKey: keys.PrivateKey,
 		})
 		if err != nil {
 			// Unknown transport outcome: don't resend something possibly accepted.
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && !errors.Is(err, errDeviceRevoked) && s.isActive(device) {
 				s.warning("Web Push request failed")
 			}
 			return
@@ -328,7 +288,7 @@ func (s *Service) send(ctx context.Context, payload []byte, keys state, sub webp
 		_ = res.Body.Close()
 		switch {
 		case res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusGone:
-			if err := s.remove(sub.Endpoint, &sub); err != nil {
+			if err := s.removeMatching(func(current enrollment) bool { return current.sameDelivery(device) }); err != nil {
 				s.warning("expired Web Push subscription could not be removed")
 			}
 			return

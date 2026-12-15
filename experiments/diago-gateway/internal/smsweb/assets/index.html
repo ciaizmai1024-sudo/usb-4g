@@ -28,8 +28,15 @@
 <section id="login-view" class="login"><span class="identity"><svg><use href="#message"/></svg></span><h1>信息</h1><p>登录家庭通信网关</p><form id="login"><label for="password">管理密码</label><input id="password" name="password" type="password" autocomplete="current-password" required><button class="primary">登录</button></form><div id="pwa-login" hidden><button id="pwa-install-login" class="text-button" type="button" hidden>安装 USB‑4G</button><details id="pwa-help-login" hidden><summary>安装到主屏幕</summary><p>在 Safari 中打开分享菜单，选择「添加到主屏幕」。如果看到「作为网页 App 打开」，请保持开启。</p></details></div></section>
 <p id="status" role="status" class="status" hidden></p>
 <div id="app" hidden>
-  <div class="global-menu"><span id="mode-badge" class="badge">只读</span><div class="menu-wrap"><button class="icon-button" id="menu-toggle" aria-label="更多选项" aria-expanded="false" aria-controls="account-menu">···</button><div id="account-menu" class="account-menu" hidden><button id="pwa-install-menu" class="menu-item" type="button" hidden>安装 USB‑4G</button><details id="pwa-help-menu" hidden><summary class="menu-item">安装到主屏幕</summary><p>在 Safari 中打开分享菜单，选择「添加到主屏幕」。如果看到「作为网页 App 打开」，请保持开启。</p></details><button id="sms-push-toggle" type="button" class="menu-item" hidden>开启网关通知</button><button id="logout" class="menu-item">退出登录</button></div></div></div>
+  <div class="global-menu"><span id="mode-badge" class="badge">只读</span><div class="menu-wrap"><button class="icon-button" id="menu-toggle" aria-label="更多选项" aria-expanded="false" aria-controls="account-menu">···</button><div id="account-menu" class="account-menu" hidden><button id="pwa-install-menu" class="menu-item" type="button" hidden>安装 USB‑4G</button><details id="pwa-help-menu" hidden><summary class="menu-item">安装到主屏幕</summary><p>在 Safari 中打开分享菜单，选择「添加到主屏幕」。如果看到「作为网页 App 打开」，请保持开启。</p></details><button id="sms-push-toggle" type="button" class="menu-item" hidden>开启网关通知</button><button id="push-devices-open" class="menu-item" type="button" hidden>推送设备管理</button><button id="logout" class="menu-item">退出登录</button></div></div></div>
   <p id="incoming-call-alert" class="status" role="status" hidden>网关正在转接来电，请通过已注册的电话客户端接听。</p>
+  <dialog id="push-devices-dialog" aria-labelledby="push-devices-title">
+    <form method="dialog"><button type="submit" class="text-button">关闭</button></form>
+    <h2 id="push-devices-title">推送设备</h2>
+    <p>撤销只停用该设备的新推送；不退出登录，也不能撤回已发出的通知。</p>
+    <p id="push-device-result" role="status"></p>
+    <ul id="push-device-list"></ul>
+  </dialog>
   <section id="tab-sms">
     <div id="conversation-view">
       <div class="utility"><button id="new-sms" class="text-button" type="button" hidden>写短信</button></div>

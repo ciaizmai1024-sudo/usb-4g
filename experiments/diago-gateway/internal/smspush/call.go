@@ -88,7 +88,7 @@ func (s *Service) deliverCall(ctx context.Context, alert callAlert) {
 	}
 	s.mu.Lock()
 	keys := s.state
-	keys.Devices = append([]webpush.Subscription(nil), keys.Devices...)
+	keys.Devices = append([]enrollment(nil), keys.Devices...)
 	s.mu.Unlock()
 	payload := callPayload(alert)
 	for _, sub := range keys.Devices {

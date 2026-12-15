@@ -80,6 +80,6 @@ window.addEventListener('pagehide',()=>{if(live) finish(live,'测试结束');});
 if(!window.isSecureContext||!navigator.mediaDevices||!window.RTCPeerConnection){
   status('需用支持 WebRTC 的浏览器打开本机地址');
 }else{
-  api('session').then(data=>{csrf=data.csrf;status('已就绪，点击按钮才会启用麦克风');ready();})
+  api('session').then(data=>{csrf=data.csrf;if(data.mock_sip) el('mode').textContent='已启用本机模拟 SIP 转发。回声经过替身 SIP/RTP，不接触任何电话线路。';status('已就绪，点击按钮才会启用麦克风');ready();})
     .catch(()=>status('未通过本机实验认证'));
 }

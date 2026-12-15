@@ -11,7 +11,16 @@ require (
 )
 
 require (
+	github.com/gobwas/httphead v0.1.0 // indirect
+	github.com/gobwas/pool v0.2.1 // indirect
+	github.com/gobwas/ws v1.3.2 // indirect
+	golang.org/x/sync v0.16.0 // indirect
+)
+
+require (
+	github.com/emiago/sipgo v1.7.2
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/icholy/digest v1.2.0
 	github.com/pion/datachannel v1.6.4 // indirect
 	github.com/pion/dtls/v3 v3.1.16 // indirect
 	github.com/pion/interceptor v0.1.53 // indirect

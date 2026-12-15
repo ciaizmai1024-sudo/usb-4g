@@ -39,13 +39,17 @@ type lab struct {
 	app      context.Context
 	api      *webrtc.API
 	active   *probe
+	mock     *mockSIP
 	stopping bool
 }
 type probe struct {
-	id, owner string
-	pc        *webrtc.PeerConnection
-	stop      context.CancelFunc
-	done      chan struct{}
+	id, owner   string
+	pc          *webrtc.PeerConnection
+	stop        context.CancelFunc
+	done        chan struct{}
+	mediaMu     sync.Mutex
+	mediaClosed bool
+	mockDone    chan struct{}
 }
 
 // Only the known loopback address is needed. Limiting the interface
@@ -239,6 +243,20 @@ func (l *lab) offer(request context.Context, owner, raw string) (answer offerAns
 			stop()
 			return
 		}
+		if f := l.mock; f != nil {
+			p.mediaMu.Lock()
+			if p.mediaClosed || p.mockDone != nil {
+				p.mediaMu.Unlock()
+				return
+			}
+			closed := make(chan struct{})
+			p.mockDone = closed
+			p.mediaMu.Unlock()
+			defer close(closed)
+			defer stop()
+			_ = f.bindCall(run, in, dest)
+			return
+		}
 		interval, packets := time.Now(), 0
 		for {
 			packet, _, e := in.ReadRTP()
@@ -291,7 +309,14 @@ func (l *lab) lifecycle(ctx context.Context, connected <-chan struct{}, p *probe
 		<-ctx.Done()
 	}
 	p.stop()
+	p.mediaMu.Lock()
+	p.mediaClosed = true
+	joined := p.mockDone
+	p.mediaMu.Unlock()
 	_ = p.pc.Close()
+	if joined != nil {
+		<-joined
+	}
 	l.mu.Lock()
 	if l.active == p {
 		l.active = nil

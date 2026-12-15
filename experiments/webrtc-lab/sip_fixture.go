@@ -30,13 +30,15 @@ var localIPv4 = net.IPv4(127, 0, 0, 1)
 var errMockSIP = errors.New("mock SIP call did not complete")
 
 type mockSIP struct {
-	socket   *net.UDPConn
-	ua       *sipgo.UserAgent
-	password string
-	nonce    string
-	closing  chan struct{}
-	active   atomic.Bool
-	stats    struct {
+	socket       *net.UDPConn
+	ua           *sipgo.UserAgent
+	password     string
+	nonce        string
+	closing      chan struct{}
+	active       atomic.Bool
+	registration registeredMock
+	inStats      incomingStats
+	stats        struct {
 		challenges, answered, received, returned, hangups atomic.Uint64
 	}
 }
@@ -81,6 +83,7 @@ func newMockSIP() (*mockSIP, error) {
 		return nil, err
 	}
 	dialogs := sipgo.NewDialogServerCache(client, sip.ContactHeader{Address: sip.Uri{User: mockSIPTarget, Host: "127.0.0.1", Port: socket.LocalAddr().(*net.UDPAddr).Port}})
+	server.OnRegister(f.receiveRegister)
 	server.OnInvite(func(r *sip.Request, tx sip.ServerTransaction) { f.invite(dialogs, r, tx) })
 	server.OnAck(func(r *sip.Request, tx sip.ServerTransaction) { _ = dialogs.ReadAck(r, tx) })
 	server.OnBye(func(r *sip.Request, tx sip.ServerTransaction) {
@@ -151,10 +154,11 @@ func (f *mockSIP) invite(dialogs *sipgo.DialogServerCache, r *sip.Request, tx si
 		return
 	}
 	f.stats.answered.Add(1)
-	// The echo fixture never records speech; it returns each permitted payload.
-	// Closing the dialog or fixture unblocks the UDP receive.
 	until, cancel := context.WithTimeout(d.Context(), maxCall+2*time.Second)
 	defer cancel()
+	f.echoLocalRTP(until, media, target, &f.stats.received, &f.stats.returned)
+}
+func (f *mockSIP) echoLocalRTP(until context.Context, media *net.UDPConn, target *net.UDPAddr, rx, tx *atomic.Uint64) {
 	stopRead := context.AfterFunc(until, func() { _ = media.Close() })
 	defer stopRead()
 	buffer := make([]byte, 512)
@@ -170,13 +174,14 @@ func (f *mockSIP) invite(dialogs *sipgo.DialogServerCache, r *sip.Request, tx si
 		if packet.Unmarshal(buffer[:n]) != nil || packet.Version != 2 || packet.PayloadType != 0 || len(packet.Payload) != 160 {
 			continue
 		}
-		f.stats.received.Add(1)
+		rx.Add(1)
 		if _, e = media.WriteToUDP(buffer[:n], target); e != nil {
 			return
 		}
-		f.stats.returned.Add(1)
+		tx.Add(1)
 	}
 }
+
 func localSDP(port int) []byte {
 	return []byte(fmt.Sprintf("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=usb4g-local-fake\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\n", port))
 }
@@ -278,9 +283,12 @@ func (f *mockSIP) bindCall(ctx context.Context, in *webrtc.TrackRemote, out *web
 		_ = d.Bye(cleanup)
 	}()
 	bound.Stop()
+	return relaySIP(ctx, d.Context(), media, other, in, out)
+}
+func relaySIP(ctx, remote context.Context, media *net.UDPConn, other *net.UDPAddr, in *webrtc.TrackRemote, out *webrtc.TrackLocalStaticRTP) error {
 	run, stop := context.WithCancel(ctx)
 	defer stop()
-	remoteEnded := context.AfterFunc(d.Context(), stop)
+	remoteEnded := context.AfterFunc(remote, stop)
 	defer remoteEnded()
 	finishRTP := context.AfterFunc(run, func() { _ = media.Close(); _ = in.SetReadDeadline(time.Now()) })
 	defer finishRTP()

@@ -11,6 +11,11 @@
 <p id="mode">只回放你的麦克风声音，不拨号、不接听，也不连接任何 4G 模组。请戴耳机防止啸叫，最长一分钟。</p>
 <button id="start" disabled>开启麦克风并测试</button>
 <button id="stop" disabled>结束测试</button>
+<section id="incoming" hidden>
+<button id="ring" type="button">产生本机模拟来电</button>
+<button id="answer" type="button" disabled>同意接听并开启麦克风</button>
+<button id="reject" type="button" disabled>拒接模拟来电</button>
+</section>
 <p id="status" role="status">正在初始化</p>
 <audio id="speaker" controls autoplay></audio>
 </body>

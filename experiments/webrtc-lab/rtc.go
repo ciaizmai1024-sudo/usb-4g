@@ -40,6 +40,8 @@ type lab struct {
 	api      *webrtc.API
 	active   *probe
 	mock     *mockSIP
+	incoming *localIncoming
+	ringing  *ringingCall
 	stopping bool
 }
 type probe struct {
@@ -50,6 +52,7 @@ type probe struct {
 	mediaMu     sync.Mutex
 	mediaClosed bool
 	mockDone    chan struct{}
+	ring        *ringingCall
 }
 
 // Only the known loopback address is needed. Limiting the interface
@@ -182,13 +185,23 @@ func localOffer(raw string) (string, error) {
 	return string(rawOffer), nil
 }
 
-func (l *lab) offer(request context.Context, owner, raw string) (answer offerAnswer, err error) {
+func (l *lab) offer(request context.Context, owner, raw string) (offerAnswer, error) {
+	return l.offerMedia(request, owner, raw, nil)
+}
+func (l *lab) offerIncoming(request context.Context, owner, id, raw string) (offerAnswer, error) {
+	ring, err := l.getRinging(owner, id)
+	if err != nil {
+		return offerAnswer{}, err
+	}
+	return l.offerMedia(request, owner, raw, ring)
+}
+func (l *lab) offerMedia(request context.Context, owner, raw string, ring *ringingCall) (answer offerAnswer, err error) {
 	offer, e := localOffer(raw)
 	if request.Err() != nil || owner == "" || e != nil {
 		return answer, errOffer
 	}
 	l.mu.Lock()
-	if l.stopping || l.app.Err() != nil || l.active != nil {
+	if l.stopping || l.app.Err() != nil || l.active != nil || l.ringing != ring || ring != nil && (ring.claimed || ring.ctx.Err() != nil) {
 		l.mu.Unlock()
 		return answer, errBusy
 	}
@@ -205,6 +218,10 @@ func (l *lab) offer(request context.Context, owner, raw string) (answer offerAns
 	run, stop := context.WithTimeout(l.app, maxCall)
 	p := &probe{id: hex.EncodeToString(token[:]), owner: owner, pc: media, stop: stop, done: make(chan struct{})}
 	l.active = p
+	if ring != nil {
+		ring.claimed = true
+		p.ring = ring
+	}
 	l.mu.Unlock()
 	connected := make(chan struct{})
 	var once sync.Once
@@ -216,6 +233,10 @@ func (l *lab) offer(request context.Context, owner, raw string) (answer offerAns
 			stop()
 		}
 	})
+	if ring != nil {
+		detachRing := context.AfterFunc(ring.ctx, stop)
+		context.AfterFunc(run, func() { detachRing() })
+	}
 	go l.lifecycle(run, connected, p)
 	detachRequest := context.AfterFunc(request, stop)
 	defer func() {
@@ -241,6 +262,39 @@ func (l *lab) offer(request context.Context, owner, raw string) (answer offerAns
 	media.OnTrack(func(in *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		if !strings.EqualFold(in.Codec().MimeType, webrtc.MimeTypePCMU) {
 			stop()
+			return
+		}
+		if ring != nil {
+			p.mediaMu.Lock()
+			if p.mediaClosed || p.mockDone != nil {
+				p.mediaMu.Unlock()
+				return
+			}
+			closed := make(chan struct{})
+			p.mockDone = closed
+			p.mediaMu.Unlock()
+			defer close(closed)
+			defer stop()
+			media := incomingDecision{ctx: run, audioIn: in, audioOut: dest, finished: make(chan struct{})}
+			select {
+			case <-ring.ctx.Done():
+				return
+			case <-run.Done():
+				ring.cancel()
+				return
+			case ring.decision <- media:
+			}
+			select {
+			case <-ring.ctx.Done():
+			case <-media.finished:
+			case <-run.Done():
+				select {
+				case <-media.finished:
+				case <-ring.ctx.Done():
+				case <-time.After(3 * time.Second):
+					ring.cancel()
+				}
+			}
 			return
 		}
 		if f := l.mock; f != nil {
@@ -313,6 +367,9 @@ func (l *lab) lifecycle(ctx context.Context, connected <-chan struct{}, p *probe
 	p.mediaClosed = true
 	joined := p.mockDone
 	p.mediaMu.Unlock()
+	if p.ring != nil && joined == nil {
+		p.ring.cancel()
+	}
 	_ = p.pc.Close()
 	if joined != nil {
 		<-joined
@@ -337,9 +394,19 @@ func (l *lab) close() {
 	l.mu.Lock()
 	l.stopping = true
 	p := l.active
+	ring := l.ringing
 	l.mu.Unlock()
+	if ring != nil {
+		ring.cancel()
+	}
 	if p != nil {
 		p.stop()
 		<-p.done
+	}
+	if ring != nil {
+		select {
+		case <-ring.done:
+		case <-time.After(3 * time.Second):
+		}
 	}
 }

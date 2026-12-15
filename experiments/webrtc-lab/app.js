@@ -1,8 +1,14 @@
 'use strict';
 const el = id => document.getElementById(id);
 const status = msg => { el('status').textContent = msg; };
-let csrf = '', live = null, busy = false;
-const ready = () => { el('start').disabled = !csrf || busy || !!live; el('stop').disabled = !live; };
+let csrf = '', live = null, busy = false, ringID = '', ringTimer = null;
+const ready = () => {
+  el('start').disabled = !csrf || busy || !!live || !!ringID;
+  el('stop').disabled = !live;
+  el('ring').disabled = !csrf || busy || !!live || !!ringID;
+  el('answer').disabled = !ringID || busy || !!live;
+  el('reject').disabled = !ringID || busy || !!live;
+};
 async function api(path, body, signal, keepalive=false) {
   const init={cache:'no-store',signal,keepalive};
   if(body!==undefined) Object.assign(init,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body)});
@@ -42,7 +48,7 @@ function gather(pc,signal) {
     signal.aborted ? abort() : check();
   });
 }
-el('start').onclick=async()=>{
+async function runRTC(incoming=''){
   if(!csrf||busy||live) return;
   const run={abort:new AbortController(),id:'',timer:null,pc:null,stream:null};
   live=run;busy=true;ready();
@@ -67,19 +73,47 @@ el('start').onclick=async()=>{
     status('正在协商本机回声');
     await pc.setLocalDescription(await pc.createOffer());
     await gather(pc,run.abort.signal);
-    const answer=await api('offer',{sdp:pc.localDescription.sdp},run.abort.signal);
+    const sdp=pc.localDescription.sdp;
+    const answer=incoming?await api('answer',{id:incoming,sdp},run.abort.signal):await api('offer',{sdp},run.abort.signal);
+    if(incoming && ringID===incoming) clearRing();
     if(live!==run){await sendEnd(answer.id);return;}
     run.id=answer.id;
     await pc.setRemoteDescription({type:'answer',sdp:answer.sdp});
   }catch(e){
     if(live===run) finish(run,e.message==='busy'?'已有测试正在进行':e.name==='NotAllowedError'?'麦克风未授权':'回声测试未连接');
   }finally{busy=false;ready();}
+}
+function clearRing(){
+  ringID=''; clearInterval(ringTimer); ringTimer=null; ready();
+}
+el('start').onclick=()=>void runRTC();
+el('answer').onclick=()=>{if(ringID) void runRTC(ringID);};
+el('reject').onclick=async()=>{
+  if(!ringID||busy||live) return;
+  const id=ringID; busy=true; ready();
+  try{await api('reject',{id}); if(ringID===id){clearRing(); status('已拒接模拟来电');}}
+  catch{if(ringID===id)status('模拟来电已结束或暂时无法拒接');}
+  finally{busy=false;ready();}
+};
+el('ring').onclick=async()=>{
+  if(busy||live||ringID) return;
+  busy=true;ready();
+  try{
+    ringID=(await api('ring',{})).id;
+    status('有一通本机模拟来电，接听前不会启用麦克风');
+    ringTimer=setInterval(async()=>{
+      if(busy||live||!ringID)return;
+      const expected=ringID;
+      try{if((await api('ring')).id!==expected&&ringID===expected){clearRing();status('模拟来电已结束');}}catch{}
+    },600);
+  }catch{status('本机模拟来电无法建立或线路忙');}
+  finally{busy=false;ready();}
 };
 el('stop').onclick=()=>{if(live) finish(live,'你已结束测试');};
 window.addEventListener('pagehide',()=>{if(live) finish(live,'测试结束');});
 if(!window.isSecureContext||!navigator.mediaDevices||!window.RTCPeerConnection){
   status('需用支持 WebRTC 的浏览器打开本机地址');
 }else{
-  api('session').then(data=>{csrf=data.csrf;if(data.mock_sip) el('mode').textContent='已启用本机模拟 SIP 转发。回声经过替身 SIP/RTP，不接触任何电话线路。';status('已就绪，点击按钮才会启用麦克风');ready();})
+  api('session').then(data=>{csrf=data.csrf;if(data.mock_sip){el('mode').textContent='已启用本机模拟 SIP 转发和来电，不接触任何电话线路。';el('incoming').hidden=false;}status('已就绪，点击按钮才会启用麦克风');ready();})
     .catch(()=>status('未通过本机实验认证'));
 }

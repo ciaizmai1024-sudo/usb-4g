@@ -14,10 +14,13 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-func TestMockPeerSendsAndReceivesPCMU(t *testing.T)  { testMockPeer(t, false, false) }
-func TestMockSIPDigestPCMUAndBye(t *testing.T)       { testMockPeer(t, true, false) }
-func TestMockSIPPeerDisconnectCleansUp(t *testing.T) { testMockPeer(t, true, true) }
-func testMockPeer(t *testing.T, viaSIP, dropPeer bool) {
+func TestMockPeerSendsAndReceivesPCMU(t *testing.T)  { testMockPeer(t, false, false, false) }
+func TestMockSIPDigestPCMUAndBye(t *testing.T)       { testMockPeer(t, true, false, false) }
+func TestMockSIPPeerDisconnectCleansUp(t *testing.T) { testMockPeer(t, true, true, false) }
+func TestMockRegisteredIncomingBrowserAnswersOneCall(t *testing.T) {
+	testMockPeer(t, true, false, true)
+}
+func testMockPeer(t *testing.T, viaSIP, dropPeer, inbound bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	l, e := newLab(ctx)
@@ -31,6 +34,17 @@ func testMockPeer(t *testing.T, viaSIP, dropPeer bool) {
 		}
 		defer fixture.close()
 		l.mock = fixture
+	}
+	if inbound {
+		fixture, e := newIncoming(l, l.mock)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer fixture.close()
+		l.incoming = fixture
+		if l.mock.registration.count.Load() != 1 {
+			t.Fatal("synthetic SIP REGISTER not completed")
+		}
 	}
 	defer l.close()
 	api, e := rtcAPI(false)
@@ -69,7 +83,54 @@ func testMockPeer(t *testing.T, viaSIP, dropPeer bool) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	answer, e := l.offer(ctx, "browser-a", pc.LocalDescription().SDP)
+	var answer offerAnswer
+	if inbound {
+		ring, err := l.simulateIncoming(ctx, "browser-a", defaultRing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.pending("browser-a") != ring.id || l.pending("browser-b") != "" {
+			t.Fatal("pending call owner mismatch")
+		}
+		if _, err = l.offerIncoming(ctx, "browser-b", ring.id, pc.LocalDescription().SDP); err != errNotFound {
+			t.Fatal("foreign answer allowed", err)
+		}
+		if _, err = l.offer(ctx, "browser-b", pc.LocalDescription().SDP); err != errBusy {
+			t.Fatal("outbound bypassed pending ring reservation", err)
+		}
+		type result struct {
+			answer offerAnswer
+			err    error
+		}
+		results := make(chan result, 2)
+		start := make(chan struct{})
+		offer := pc.LocalDescription().SDP
+		for i := 0; i < 2; i++ {
+			go func() {
+				<-start
+				a, err := l.offerIncoming(ctx, "browser-a", ring.id, offer)
+				results <- result{a, err}
+			}()
+		}
+		close(start)
+		won, lost := 0, 0
+		for i := 0; i < 2; i++ {
+			result := <-results
+			if result.err == nil {
+				answer = result.answer
+				won++
+			} else if result.err == errBusy {
+				lost++
+			} else {
+				t.Fatal(result.err)
+			}
+		}
+		if won != 1 || lost != 1 {
+			t.Fatal("expected exactly one accept", won, lost)
+		}
+	} else {
+		answer, e = l.offer(ctx, "browser-a", pc.LocalDescription().SDP)
+	}
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -81,6 +142,9 @@ func testMockPeer(t *testing.T, viaSIP, dropPeer bool) {
 	}
 	if e = l.end("browser-b", answer.ID); e != errNotFound {
 		t.Fatal("wrong session ended media", e)
+	}
+	if inbound && l.mock.inStats.accepted.Load() != 0 {
+		t.Fatal("SIP answered before WebRTC media")
 	}
 	if viaSIP && l.mock.stats.challenges.Load() != 0 {
 		t.Fatal("SIP signaling preceded browser media")
@@ -110,7 +174,16 @@ func testMockPeer(t *testing.T, viaSIP, dropPeer bool) {
 			}
 			select {
 			case <-done:
-				if viaSIP {
+				if inbound {
+					st := &l.mock.inStats
+					until := time.Now().Add(time.Second)
+					for st.hangups.Load() == 0 && time.Now().Before(until) {
+						time.Sleep(time.Millisecond)
+					}
+					if st.ringing.Load() != 1 || st.accepted.Load() != 1 || st.received.Load() == 0 || st.returned.Load() == 0 || st.hangups.Load() != 1 {
+						t.Fatalf("wanted one incoming SIP answer and BYE plus two-way RTP: %d %d %d %d %d", st.ringing.Load(), st.accepted.Load(), st.received.Load(), st.returned.Load(), st.hangups.Load())
+					}
+				} else if viaSIP {
 					st := &l.mock.stats
 					until := time.Now().Add(time.Second)
 					for st.hangups.Load() == 0 && time.Now().Before(until) {
@@ -227,5 +300,149 @@ func TestSyntheticSIPRejectsExternalAndWrongCodec(t *testing.T) {
 		if _, err := readLocalSDP([]byte(s)); err == nil {
 			t.Fatal("mock routed unsupported SDP")
 		}
+	}
+}
+
+func TestRegisteredMockIncomingRejectionCancellationAndExpiry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	l, e := newLab(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f, e := newMockSIP()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.close()
+	l.mock = f
+	fixture, e := newIncoming(l, f)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer fixture.close()
+	l.incoming = fixture
+	defer l.close()
+	ring, e := l.simulateIncoming(ctx, "owner", defaultRing)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = l.rejectIncoming("other", ring.id); e != errNotFound {
+		t.Fatal(e)
+	}
+	if e = l.rejectIncoming("owner", ring.id); e != nil {
+		t.Fatal(e)
+	}
+	waitRing(t, ctx, ring)
+	if f.inStats.rejected.Load() != 1 || f.inStats.accepted.Load() != 0 {
+		t.Fatal("rejection did not send one final without accepting")
+	}
+	ring, e = l.simulateIncoming(ctx, "owner", defaultRing)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ring.cancel()
+	waitRing(t, ctx, ring)
+	until := time.Now().Add(time.Second)
+	for f.inStats.cancelled.Load() == 0 && time.Now().Before(until) {
+		time.Sleep(time.Millisecond)
+	}
+	if f.inStats.cancelled.Load() != 1 || f.inStats.accepted.Load() != 0 {
+		t.Fatal("CANCEL did not retire ringing call")
+	}
+	ring, e = l.simulateIncoming(ctx, "owner", 200*time.Millisecond)
+	if e != nil {
+		t.Fatal(e)
+	}
+	waitRing(t, ctx, ring)
+	if f.inStats.expired.Load() != 1 || f.inStats.accepted.Load() != 0 || l.pending("owner") != "" {
+		t.Fatal("expiry did not retire ringing call")
+	}
+}
+func waitRing(t *testing.T, ctx context.Context, ring *ringingCall) {
+	t.Helper()
+	select {
+	case <-ring.done:
+	case <-ctx.Done():
+		t.Fatal("ring did not release", ctx.Err())
+	}
+}
+
+func TestIncomingHTTPRequiresOwnerAndCSRF(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	l, e := newLab(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f, e := newMockSIP()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.close()
+	l.mock = f
+	in, e := newIncoming(l, f)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer in.close()
+	l.incoming = in
+	defer l.close()
+	const origin = "http://127.0.0.1:18989"
+	h, e := newLabHTTP("127.0.0.1:18989", "synthetic-incoming-test", l)
+	if e != nil {
+		t.Fatal(e)
+	}
+	call := func(method, path, body, remoteOrigin, csrf string, c *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, origin+"/api/"+path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:10000"
+		req.SetBasicAuth("lab", "synthetic-incoming-test")
+		if c != nil {
+			req.AddCookie(c)
+		}
+		if method == "POST" {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", remoteOrigin)
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	value := func(w *httptest.ResponseRecorder, name string) string {
+		t.Helper()
+		var m map[string]json.RawMessage
+		if e := json.Unmarshal(w.Body.Bytes(), &m); e != nil {
+			t.Fatal(e)
+		}
+		var v string
+		if e := json.Unmarshal(m[name], &v); e != nil {
+			t.Fatal(e)
+		}
+		return v
+	}
+	first := call("GET", "session", "", "", "", nil)
+	second := call("GET", "session", "", "", "", nil)
+	c1, c2 := first.Result().Cookies()[0], second.Result().Cookies()[0]
+	x1, x2 := value(first, "csrf"), value(second, "csrf")
+	if w := call("POST", "ring", "{}", origin, "", c1); w.Code != 403 {
+		t.Fatal("missing CSRF allowed", w.Code)
+	}
+	if w := call("POST", "ring", "{}", "http://example.test", x1, c1); w.Code != 403 {
+		t.Fatal("cross-origin allowed", w.Code)
+	}
+	result := call("POST", "ring", "{}", origin, x1, c1)
+	token := value(result, "id")
+	if result.Code != 200 || len(token) != 32 {
+		t.Fatal("mock ring did not initialize", result.Code)
+	}
+	if w := call("GET", "ring", "", "", "", c2); w.Code != 200 || value(w, "id") != "" {
+		t.Fatal("foreign session saw ring", w.Code)
+	}
+	if w := call("POST", "answer", `{"id":"`+token+`","sdp":"invalid"}`, origin, x2, c2); w.Code != 404 {
+		t.Fatal("foreign browser reached answer negotiation", w.Code)
+	}
+	if w := call("POST", "reject", `{"id":"`+token+`"}`, origin, x1, c1); w.Code != 200 {
+		t.Fatal("owner could not reject", w.Code)
 	}
 }

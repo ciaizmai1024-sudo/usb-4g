@@ -1113,7 +1113,7 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 		return
 	}
 
-	answered := false
+	var answered *answeredIncoming
 	bridgeStarted := false
 	var modem gateway.ModemAudio
 	defer func() {
@@ -1135,14 +1135,8 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 			}
 			_ = dialog.Close()
 		}
-		if answered {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			cleanupErr := r.cell.Hangup(cleanupCtx)
-			if cleanupErr == nil {
-				cleanupErr = r.cell.ConfirmIdleAfterHangup(cleanupCtx)
-			}
-			cleanupCancel()
-			if cleanupErr != nil {
+		if answered != nil {
+			if cleanupErr := answered.finish(); cleanupErr != nil {
 				r.record(cleanupErr)
 			}
 		}
@@ -1158,11 +1152,11 @@ func (r *gatewayRuntime) handleIncoming(ctx context.Context, event gateway.Incom
 		r.rejectIncoming(ctx, event, "voice window answer budget used")
 		return
 	}
-	if err = r.cell.AnswerIncoming(ctx, event); err != nil {
+	answered, err = answerOwnedIncoming(ctx, r.cell, event)
+	if err != nil {
 		r.record(err)
 		return
 	}
-	answered = true
 	r.accepted.Add(1)
 
 	callCtx, cancelCall := context.WithTimeout(ctx, time.Duration(r.cfg.Call.MaxDurationSeconds)*time.Second)
@@ -1260,60 +1254,13 @@ func (r *gatewayRuntime) runOutgoingBridge(ctx context.Context, bridge *gateway.
 	}
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- bridge.Run(bridgeCtx) }()
-	ticker := time.NewTicker(750 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case err := <-done:
-			return err
-		case <-ctx.Done():
-			return <-done
-		case <-ticker.C:
-			monitorCtx, monitorCancel := context.WithTimeout(ctx, time.Duration(r.cfg.Broker.TimeoutMS)*time.Millisecond)
-			ended, err := monitor.OutgoingEnded(monitorCtx)
-			monitorCancel()
-			if err != nil {
-				cancel()
-				<-done
-				return err
-			}
-			if ended {
-				cancel()
-				return <-done
-			}
-		}
-	}
+	return runOwnedVoiceBridge(ctx, bridgeCtx, cancel, bridge.Run, monitor.OutgoingEnded,
+		750*time.Millisecond, time.Duration(r.cfg.Broker.TimeoutMS)*time.Millisecond, returnBridgeResult)
 }
 
 func (r *gatewayRuntime) runIncomingBridge(ctx context.Context, cancel context.CancelFunc, bridge *gateway.AudioBridge) error {
-	done := make(chan error, 1)
-	go func() { done <- bridge.Run(ctx) }()
-	ticker := time.NewTicker(750 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case err := <-done:
-			return err
-		case <-ctx.Done():
-			return <-done
-		case <-ticker.C:
-			monitorCtx, monitorCancel := context.WithTimeout(ctx, time.Duration(r.cfg.Broker.TimeoutMS)*time.Millisecond)
-			ended, err := r.cell.IncomingEnded(monitorCtx)
-			monitorCancel()
-			if err != nil {
-				cancel()
-				<-done
-				return err
-			}
-			if ended {
-				cancel()
-				<-done
-				return nil
-			}
-		}
-	}
+	return runOwnedVoiceBridge(ctx, ctx, cancel, bridge.Run, r.cell.IncomingEnded,
+		750*time.Millisecond, time.Duration(r.cfg.Broker.TimeoutMS)*time.Millisecond, quietRemoteEnd)
 }
 
 // dialog runs one SIP session. The cellular path is single line and one shot;

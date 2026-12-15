@@ -2,6 +2,10 @@
 const el = id => document.getElementById(id);
 const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
 const state = {csrf:'', session:0, events:null, busy:false, pending:false, pushInfo:null, pushRegistration:null, pushSubscription:null, pushBusy:false, messages:[], contacts:[], calls:[], voiceEnabled:false, sendEnabled:false, peer:null, tab:'sms', scroll:0};
+// In-memory only: a lost HTTP response must not turn the same draft into
+// a new send. Do not put message text or phone numbers in browser storage.
+const pendingSMS = new Map();
+let sendingSMS = false;
 const byTime = (a,b) => b.event_ms - a.event_ms || b.id - a.id;
 const day = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'long', day:'numeric'});
 const clock = new Intl.DateTimeFormat('zh-CN', {hour:'2-digit', minute:'2-digit'});
@@ -344,7 +348,7 @@ function signed(info){
   void refresh();
 }
 el('login').onsubmit=async e=>{e.preventDefault();const form=e.currentTarget;try{signed(await api('login',{password:form.elements.password.value}));}catch(e){fail(e);}finally{form.reset();}};
-el('logout').onclick=async()=>{try{await api('logout',{});reset();notice();}catch(e){fail(e);}};
+el('logout').onclick=async()=>{try{await api('logout',{});pendingSMS.clear();reset();notice();}catch(e){fail(e);}};
 el('menu-toggle').onclick=()=>{const menu=el('account-menu'), open=menu.hidden;menu.hidden=!open;el('menu-toggle').setAttribute('aria-expanded',String(open));};
 document.addEventListener('click',e=>{if(!e.target.closest('.menu-wrap')){el('account-menu').hidden=true;el('menu-toggle').setAttribute('aria-expanded','false');}});
 el('filters-toggle').onclick=()=>{const open=el('filters').hidden;el('filters').hidden=!open;el('filters-toggle').setAttribute('aria-expanded',String(open));};
@@ -354,19 +358,36 @@ el('new-sms').onclick=()=>openThread('');
 el('compose-text').onkeydown=e=>{if(e.key==='Enter' && !e.shiftKey && !e.isComposing){e.preventDefault();el('compose-bar').requestSubmit();}};
 el('compose-bar').onsubmit=async e=>{
   e.preventDefault();
-  const target=(state.peer===''?el('compose-peer').value:state.peer).trim(), text=el('compose-text').value.trim();
+  if(sendingSMS || !state.sendEnabled)return;
+  const activePeer=state.peer, draft=el('compose-text'), to=el('compose-peer');
+  const target=(activePeer===''?to.value:activePeer||'').trim(), text=draft.value.trim();
   if(!target || !text){notice('请填写收件人号码和短信内容。');return;}
-  const btn=el('compose-send'), idem=makeIdemKey(), ticket=state.session;
-  btn.disabled=true;
+  const fingerprint=JSON.stringify([target,text]);
+  let idem=pendingSMS.get(fingerprint);
+  if(!idem) {
+    if(pendingSMS.size>=32){notice('待确认短信过多。请先检查发送记录，再重试之前的短信。');return;}
+    idem=makeIdemKey();
+    pendingSMS.set(fingerprint,idem);
+  }
+  const btn=el('compose-send'), ticket=state.session;
+  sendingSMS=true;btn.disabled=true;
   try{
     await api('sms/send',{number:target,text},{'Idempotency-Key':idem});
+    pendingSMS.delete(fingerprint);
     if(ticket!==state.session)return;
-    el('compose-text').value=''; notice();
-    if(state.peer===''){state.peer=target;el('compose-peer-wrap').hidden=true;}
+    if(state.peer===activePeer && draft.value.trim()===text && (activePeer!=='' || to.value.trim()===target)){
+      draft.value='';
+      if(state.peer===''){state.peer=target;el('compose-peer-wrap').hidden=true;}
+    }
+    notice();
     await refresh();
     window.scrollTo(0,document.documentElement.scrollHeight);
-  }catch(err){if(ticket===state.session)fail(err);}
-  finally{btn.disabled=false;}
+  }catch(err){
+    if(ticket===state.session){
+      if(statuses[err.message])fail(err);
+      else notice('发送结果暂未确认。请在此页面重试原内容，不会重复入队。');
+    }
+  }finally{sendingSMS=false;btn.disabled=false;}
 };
 el('mark-read').onclick=async()=>{const button=el('mark-read'), peer=state.peer, ticket=state.session;button.disabled=true;try{for(const m of state.messages.filter(m=>m.peer===peer && m.unread)){if(ticket!==state.session)return;await api('sms/messages/read',{id:m.id});}}catch(e){fail(e);}finally{button.disabled=false;void refresh();}};
 el('contact-search').oninput=renderContacts;el('add-contact').onclick=()=>contactDetail();el('close-contact').onclick=closeContact;

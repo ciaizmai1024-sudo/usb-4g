@@ -185,6 +185,7 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 	}
 	h.serving, h.state = s, "reconciling"
 	h.mu.Unlock()
+	var inboundRecoveryDone chan struct{}
 	defer func() {
 		cancel()
 		h.mu.Lock()
@@ -192,6 +193,9 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 		h.capabilities = nil
 		h.state = "disconnected"
 		h.mu.Unlock()
+		if inboundRecoveryDone != nil {
+			<-inboundRecoveryDone
+		}
 		if s.queue != nil {
 			<-s.queue.done
 		}
@@ -306,11 +310,10 @@ func (h *Hub) Serve(parent context.Context, t atcore.Transport, mock bool, polic
 	h.last, h.ready, h.resync = s.generation, s, false
 	h.mu.Unlock()
 	if s.inboundSync && s.inboundAutoFree {
-		gen := s.generation
+		inboundRecoveryDone = make(chan struct{})
 		go func() {
-			rctx, rcancel := context.WithTimeout(ctx, 60*time.Second)
-			defer rcancel()
-			_ = h.ReconcileStoredInbound(rctx, gen)
+			defer close(inboundRecoveryDone)
+			h.retryStoredInbound(ctx, s.generation)
 		}()
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)

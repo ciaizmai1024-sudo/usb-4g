@@ -7,7 +7,7 @@
 在源代码上应用 `smsatbox-multipart.patch` 后自包含构建为 `linux-arm`。
 本机是 64 位内核、32 位 armhf 用户空间，不能直接运行 arm64 包。
 
-## 当前运行方式
+## 历史实验的运行方式
 
 - 程序：`/opt/smsatbox/smsatbox`
 - 数据库：`/var/lib/smsatbox/smsatbox.db`
@@ -31,7 +31,7 @@ ML307A 实测在来电时使用 `+CLCC` 上报号码，而上游只处理 `+CLIP
 Web 发送功能、实时新短信接收及此无号码来电兜底尚需另外做真机端到端验证；不要仅凭状态页在线判断已送达。
 
 `SMSATBOX` 会在日志中输出短信内容，请将 systemd 日志视为敏感信息。程序会独占 AT 口：
-如需使用 `usb4g` 命令，先停止两个服务，完成后再启动：
+如需使用[旧 Python 短信工具](../docs/legacy-python-sms.md)，先停止两个服务，完成后再启动：
 
 ```sh
 sudo systemctl stop smsatbox smsatbox-bridge

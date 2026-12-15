@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -11,8 +12,7 @@ import (
 	"example.com/usb4g/diago-gateway/internal/sms"
 )
 
-// Experimental opt-in path: direct delivery and report handling are not yet
-// integrated, and no production recovery scan entry point exists.
+// routeInboundStored handles a SIM-stored delivery or status report.
 func (s *session) routeInboundStored(notice string) {
 	match := storedNotice.FindStringSubmatch(notice)
 	if match == nil || s.store == nil {
@@ -65,7 +65,9 @@ func (s *session) routeInboundStored(notice string) {
 					return err
 				}
 			case sms.PDUTypeStatusReport:
-				_ = s.store.ApplyReport(persist, s.generation, pdu)
+				if err = s.store.ApplyReport(persist, s.generation, pdu); err != nil {
+					return errors.New("stored SMS report could not be persisted")
+				}
 			default:
 				return errors.New("stored inbound PDU type is not supported")
 			}
@@ -73,7 +75,10 @@ func (s *session) routeInboundStored(notice string) {
 				return err
 			}
 			if s.inboundAutoFree {
-				_ = s.deleteVerifiedStoredSlot(ctx, s.inboundProfile, index, record.Raw)
+				if err = s.deleteVerifiedStoredSlot(ctx, s.inboundProfile, index, record.Raw); err != nil {
+					slog.Warn("archived SIM slot release failed; requesting SMS reconciliation")
+					return err
+				}
 			}
 			s.eventMu.Lock()
 			s.reads++

@@ -19,6 +19,7 @@ type Options struct {
 	CMGLPauseAfter int
 	CMGLPause      <-chan struct{}
 	CMGLDropFinal  bool
+	CMGDFailures   int    // initial single-slot deletes rejected by the fake
 	CMGRPDU        string // optional synthetic response body for CMGR tests
 	CNMIResponse   string // optional synthetic read-only settings response
 }
@@ -225,6 +226,10 @@ func (m *Modem) respond(ctx context.Context, cmd string) error {
 	case cmd == "ATH" || cmd == "AT+CHUP":
 		m.call = ""
 	case strings.HasPrefix(cmd, "AT+CMGD="):
+		if m.options.CMGDFailures > 0 {
+			m.options.CMGDFailures--
+			final = "ERROR"
+		}
 	default:
 		final = "ERROR"
 	}

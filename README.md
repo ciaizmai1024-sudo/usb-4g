@@ -28,7 +28,7 @@ GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=fa
 
 以下保留早期 Ubuntu/Pi 实验记录；其中“未验证”等描述反映当时的证据，不覆盖上面的 ImmortalWrt 当前状态。
 
-- `usb4g/`：Python AT 引擎、短信 PDU/文本收发、GSM 7-bit/UCS-2、长短信分段与拼接、状态报告解析、CLI。
+- [旧 Python 短信工具](docs/legacy-python-sms.md)：保留给历史 UART/USB 串口及 SMSATBOX 维护，不是生产网关依赖。
 - `deploy/`：SMSATBOX 串口桥、systemd 模板及上游多段短信补丁；桥独占 AT 口并阻止 `AT+CMGD`，以保护 SIM 原件。**这是需要按目标系统检查和配置的模板，不要直接覆盖现有部署。**
 - `experiments/sip-gateway/`：旧 sipgo 实验（LAN SIP/PCMU 回声、协调器、AT 排队、重采样），保留作回归/回滚基线，不是当前主入口。
 - 能力证据矩阵（源码 / 离线测试 / 真机 / 真实通话）见 [docs/STATUS-MATRIX.md](docs/STATUS-MATRIX.md)；Diago 迁移审计与阶段记录见 [docs/diago/](docs/diago/)。
@@ -45,28 +45,17 @@ GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=fa
 5. SIP 回声只能在可信局域网使用；SIP Digest 和 RTP 明文，不适合公网或紧急呼叫。私有诊断音频路径不是标准 USB Audio。
 6. 系统曾反复欠压和 USB 断连，可能导致电话无法确认挂断或恢复音频。此快照不包含自动硬件修复方案。
 
-## 安装与使用
+## 命令行与测试
 
-需要 Python 3.10+ 与 `pyserial`：
-
-```sh
-python3 -m pip install -e .
-python3 -m usb4g --help
-python3 -m usb4g ports
-python3 -m usb4g sms encode 13888888888 '离线测试'
-```
-
-`ports` 不发送短信，但自动探测 AT 端口和其他操作可能写串口。不要在 SMSATBOX 已占用时运行需要模组访问的命令；先了解 `deploy/README.md` 的单一所有者原则。所有示例号码仅作格式演示，禁止未经授权发送。
-
-## 测试
+当前统一 CLI 是 [Go `cmd/usb4g`](experiments/diago-gateway/cmd/usb4g)，用法见 [Go 数据与短信说明](docs/GO-DATA-SMS.md)。以下从仓库根目录执行，不需要模组：
 
 ```sh
-python3 -m unittest discover -s tests -t .
-cd experiments/diago-gateway && python3 -m unittest -q test_atbroker test_real_preflight test_at_compatibility
-cd experiments/sip-gateway && python3 -m unittest -v test_at_scheduler
+(cd experiments/diago-gateway && GOWORK=off go run ./cmd/usb4g help)
 make verify-go vet-go test-go build-go
 make test-workspace-go  # 额外验证 workspace 的联合依赖图；可能选择更新的共享依赖
 ```
+
+旧 Python CLI 及模拟 AT broker 测试仍由 CI 验证，见 [兼容测试说明](docs/legacy-python-sms.md)。
 
 Go 模块迁移入口见仓库根 `go.work` 和 `Makefile`。CI 对各模块使用 `GOWORK=off`，分别验证各自声明的依赖图；当前 workspace 联合图会选 sipgo v1.7.5，不能把它与已标记的硬件拨号构建依赖等同。
 

@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>USB‑4G 本机 WebRTC 回声实验</title>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<h1>本机 WebRTC 回声实验</h1>
+<p>只回放你的麦克风声音，不拨号、不接听，也不连接任何 4G 模组。请戴耳机防止啸叫，最长一分钟。</p>
+<button id="start" disabled>开启麦克风并测试</button>
+<button id="stop" disabled>结束测试</button>
+<p id="status" role="status">正在初始化</p>
+<audio id="speaker" controls autoplay></audio>
+</body>
+</html>
